@@ -1749,7 +1749,7 @@ mod tests {
         let out = std::thread::spawn(move || {
             // SAFETY: gives this thread a table of its own; no other's
             // descriptors are closed.
-            assert_eq!(unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_UNSHARE as i32) }, 0);
+            assert_eq!(unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, libc::CLOSE_RANGE_UNSHARE) }, 0);
             std::process::Command::new(exe).args(&args).env(ALONE, mark).output()
         })
         .join()
