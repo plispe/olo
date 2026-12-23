@@ -1,0 +1,194 @@
+#!/usr/bin/python3
+"""Olo as a second session on Chimera's login screen, beside GNOME.
+
+  tools/chimera-session check                     what a login would miss (reads only)
+  tools/chimera-session install [--dry-run]       put Olo in ~/.local/opt/olo and add its entry
+  tools/chimera-session uninstall [--dry-run]     take both away
+
+  --from DIR   the programs' folder (target/chimera-local/build/release)
+  --root DIR   a staging folder in place of /, for trying install and uninstall
+
+Run it as yourself. Olo has a folder of its own, so nothing of yours is
+mixed with it. The entry is /usr/share/wayland-sessions/olo.desktop. Only
+writing and removing it needs root, asked for with doas. No other entry,
+GDM setting, PAM file or service changes. The settings Olo makes in
+~/.config/olo stay after uninstall.
+
+Exits 1 when a login would fail or nothing could be done.
+"""
+import argparse, os, pathlib, re, shutil, socket, subprocess, sys, tempfile
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+LOCAL = REPO / "target/chimera-local"
+MARK = "X-Olo-Installer=chimera-session"
+# Without these there is no desktop. The rest start with a login (REAL_SHELL
+# in crates/session/src/lib.rs) or lock it.
+NEEDED = ["olo-session", "olo-app-server", "olo-wlproxy", "olo-deskbar", "olo-tracker"]
+SERVICES = ["olo-greeter", "olo-polkit-agent", "olo-notifications", "olo-portal", "olo-pool", "olo-supervisor",
+            "olo-doctor", "olo-airpods", "olo-phoned", "olo-voice", "olo-diskbackup", "olo-calendar", "olo-todo",
+            "olo-mail", "olo-passwords", "olo-secrets", "olo-terminal", "olo-remote-desktop"]
+DATA = ["accents", "brand", "fonts", "ocr", "words", "icons/svg", "wallpapers"]
+
+
+def output(*command):
+    try:
+        env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+        done = subprocess.run(command, capture_output=True, text=True, env=env, timeout=30)
+        return done.stdout + done.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+class Tool:
+    def __init__(self, args):
+        self.args, self.root = args, pathlib.Path(args.root or "/")
+        self.dest = pathlib.Path.home() / ".local/opt/olo"
+        self.staged = self.at(self.dest)
+        self.entry = self.at("/usr/share/wayland-sessions/olo.desktop")
+        self.problems = 0
+
+    def at(self, path):
+        return self.root / str(path).lstrip("/")
+
+    def say(self, ok, what, fix=""):
+        print("ok      " if ok else "MISSING ", what, "" if ok or not fix else f"({fix})")
+        self.problems += not ok
+        return ok
+
+    # What the programs in `folder` need.
+    def programs(self, folder):
+        names = [n for n in NEEDED if not os.access(folder / n, os.X_OK)]
+        self.say(not names, f"programs in {folder}", ", ".join(names))
+        absent = [n for n in SERVICES if not os.access(folder / n, os.X_OK)]
+        if absent:
+            print("note     not built, so not started at login:", ", ".join(absent))
+        lacking = {}
+        for name in NEEDED + SERVICES:
+            if (folder / name).is_file():
+                for lib in re.findall(r"Error loading shared library ([^:\s]+)", output("ldd", folder / name)):
+                    lacking.setdefault(lib, []).append(name)
+        for lib, users in sorted(lacking.items()):
+            package = re.match(r"(\S+)-[^-]+-r\d+$", (output("apk", "search", "--no-network", "-x", f"so:{lib}").split() or [""])[0])
+            self.say(False, f"{lib}, needed by {', '.join(users)}", f"doas apk add {package[1]}" if package else "")
+        if not lacking:
+            self.say(True, "shared libraries")
+
+    def check(self):
+        installed = (self.staged / "bin").is_dir()
+        self.programs(self.staged / "bin" if installed else self.args.source)
+        text = self.entry.read_text() if self.entry.is_file() else ""
+        runs = re.search(r"^Exec=(.*)$", text, re.M)
+        self.say(bool(runs) and os.access(self.at(runs[1]), os.X_OK), f"session entry {self.entry}", "tools/chimera-session install")
+        gdm = self.at("/etc/gdm/custom.conf")
+        off = gdm.is_file() and re.search(r"^\s*WaylandEnable\s*=\s*false", gdm.read_text(), re.M | re.I)
+        self.say(not off, "Wayland sessions allowed by GDM", f"WaylandEnable=false in {gdm}")
+        seat = output("loginctl", "show-seat", "seat0")
+        self.say("Id=seat0" in seat, "elogind", "it doesn't answer for seat0")
+        cards = sorted(self.at("/dev/dri").glob("card*"))
+        self.say("CanGraphical=yes" in seat and bool(cards), "graphics on seat0", "no /dev/dri/card*" if not cards else "CanGraphical is not yes")
+        run = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        with socket.socket(socket.AF_UNIX) as bus:
+            bus.settimeout(5)
+            self.say(bus.connect_ex(str(run / "bus")) == 0, f"user bus at {run / 'bus'}", "is the user's dinit dbus service running?")
+        print(f"{self.problems} missing." if self.problems else "Ready for a login on this computer. The graphics card itself is only tested by one.")
+
+    def ours(self):
+        """Refuses to touch an entry or folder something else made."""
+        if self.entry.exists() and MARK not in self.entry.read_text():
+            sys.exit(f"{self.entry} isn't this tool's. Nothing was changed.")
+        if self.staged.exists() and not (self.staged / "chimera-session").is_file():
+            sys.exit(f"{self.staged} isn't this tool's. Nothing was changed.")
+
+    def as_root(self, *command):
+        if os.access(self.entry.parent, os.W_OK):
+            subprocess.run(command, check=True)
+        else:
+            subprocess.run(["doas", *command], check=True)
+
+    def install(self):
+        self.ours()
+        source = self.args.source
+        self.programs(source)
+        if self.problems:
+            sys.exit("Nothing was installed.")
+        if not self.entry.parent.is_dir():
+            sys.exit(f"No {self.entry.parent}. Nothing was installed.")
+        programs = sorted(p for p in source.glob("olo-*") if "." not in p.name and p.is_file() and os.access(p, os.X_OK))
+        entry = re.sub(r"^TryExec=.*\n", "", (REPO / "data/session/olo.desktop").read_text(), flags=re.M)
+        entry = re.sub(r"^Exec=.*$", lambda _: f"Exec={self.dest}/bin/olo-session", entry, flags=re.M).rstrip() + f"\n{MARK}\n"
+        size = sum(p.stat().st_size for p in programs) >> 20
+        print(f"{len(programs)} programs ({size} MB) and Olo's data go to {self.staged}")
+        print(f"the entry goes to {self.entry}")
+        if self.args.dry_run:
+            return print("Dry run: nothing was written.")
+        new, old = (self.staged.with_name(f".olo.{n}") for n in ("new", "old"))
+        for left in (new, old):
+            shutil.rmtree(left, ignore_errors=True)
+        (new / "bin").mkdir(parents=True)
+        for p in programs:
+            shutil.copy2(p, new / "bin")
+        self.data(new / "share/olo")
+        # Deskbar offers this folder's newer builds.
+        (new / "share/olo/build-dir").write_text(f"{source}\n")
+        (new / "chimera-session").write_text("Made by tools/chimera-session, which also removes this folder.\n")
+        if self.staged.exists():
+            self.staged.rename(old)
+        new.rename(self.staged)
+        shutil.rmtree(old, ignore_errors=True)
+        # Last, so the login screen never offers half an Olo.
+        with tempfile.NamedTemporaryFile("w", suffix=".desktop") as f:
+            f.write(entry)
+            f.flush()
+            self.as_root("install", "-m", "644", f.name, str(self.entry))
+        print("Installed. Choose Olo Desktop on the login screen. GDM remembers the session you last chose.")
+
+    def data(self, share):
+        themes = [f"themes/{t.name}/icons" for t in (REPO / "data/themes").iterdir() if (t / "icons").is_dir()]
+        pointers = 0
+        for name in DATA + themes:
+            for folder in (REPO / "data" / name, LOCAL / "data" / name):
+                for f in folder.rglob("*") if folder.is_dir() else ():
+                    if not f.is_file():
+                        continue
+                    with open(f, "rb") as start:
+                        if start.read(24) == b"version https://git-lfs.":
+                            pointers += 1
+                            continue
+                    to = share / name / f.relative_to(folder)
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(f, to)
+        if pointers:
+            print(f"note     {pointers} files were left out, as only their Git LFS pointers are here")
+
+    def uninstall(self):
+        self.ours()
+        there = [p for p in (self.entry, self.staged) if p.exists()]
+        if not there:
+            return print("Olo isn't installed here.")
+        for p in there:
+            print("remove", p)
+        if self.args.dry_run:
+            return print("Dry run: nothing was removed.")
+        if self.entry.exists():
+            self.as_root("rm", "-f", str(self.entry))
+        if self.staged.exists():
+            shutil.rmtree(self.staged)
+        print("Removed. Your settings in ~/.config/olo were kept.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("action", choices=["check", "install", "uninstall"])
+    p.add_argument("--from", dest="source", type=lambda d: pathlib.Path(d).resolve(), default=LOCAL / "build/release")
+    p.add_argument("--root", type=lambda d: str(pathlib.Path(d).resolve()))
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args()
+    if os.getuid() == 0:
+        sys.exit("Run this as yourself.")
+    tool = Tool(args)
+    getattr(tool, args.action)()
+    if args.action == "check":
+        sys.exit(1 if tool.problems else 0)
+
+
+main()
