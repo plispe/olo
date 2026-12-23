@@ -2324,6 +2324,9 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
     fn send_frames(&mut self, output: &Output, frame_target: Time<Monotonic>) {
         let time: Duration = frame_target.into();
         let throttle = Some(Duration::from_secs(1));
+        // (Read before the layer map or a surface is locked: a resize locks
+        // the pointer first and then those.)
+        let pointer_here = self.space.output_geometry(output).is_some_and(|area| area.to_f64().contains(self.pointer.current_location()));
         self.space.elements().for_each(|window| {
             if self.space.outputs_for_element(window).contains(output) {
                 // (One come to the front of its group, shown once it has
@@ -2351,13 +2354,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         // and then only one a second. Use the display under the pointer.
         let send_at_pointer = |surface: &WlSurface, visible: bool| {
             smithay::desktop::utils::send_frames_surface_tree(surface, output, time, throttle, |s, states| {
-                surface_primary_scanout_output(s, states).or_else(|| {
-                    if !visible || self.lock.locked() {
-                        return None;
-                    }
-                    let area = self.space.output_geometry(output)?;
-                    area.to_f64().contains(self.pointer.current_location()).then(|| output.clone())
-                })
+                surface_primary_scanout_output(s, states).or_else(|| (visible && pointer_here && !self.lock.locked()).then(|| output.clone()))
             });
         };
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
