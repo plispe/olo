@@ -30,10 +30,10 @@ pub const RATE: u32 = 48_000;
 
 pub use olo_protocol::voice::{Mode, Model, Noise, Settings};
 
-static MODEL: &[u8] = include_bytes!("../../../vendor/deep_filter/models/DeepFilterNet3_onnx.tar.gz");
+static MODEL: &[u8] = include_bytes!(concat!(env!("OLO_VOICE_MODELS"), "/DeepFilterNet3_onnx.tar.gz"));
 /// DeepFilterNet3-LL (`Model::LowDelay`): no look-ahead. Its pages are read
 /// only when it's chosen.
-static MODEL_LOW_DELAY: &[u8] = include_bytes!("../../../vendor/deep_filter/models/DeepFilterNet3_ll_onnx.tar.gz");
+static MODEL_LOW_DELAY: &[u8] = include_bytes!(concat!(env!("OLO_VOICE_MODELS"), "/DeepFilterNet3_ll_onnx.tar.gz"));
 
 /// The chain, for one microphone.
 pub struct Voice {

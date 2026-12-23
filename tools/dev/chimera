@@ -22,6 +22,7 @@ export PATH="$CARGO_HOME/bin:$sys/usr/bin:$PATH"
 export LD_LIBRARY_PATH=$lib LIBRARY_PATH=$lib C_INCLUDE_PATH=$sys/usr/include
 export PKG_CONFIG_PATH=$lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$sys
 export RUSTFLAGS="-C target-feature=-crt-static -L native=$lib"
+export OLO_VOICE_MODELS=$root/vendor/deep_filter/models
 export CXXSTDLIB=c++ GHOSTTY_VT_LIB_DIR=$root/vt OLO_DATA=$root/data
 export PYTHONPATH=$lib/python$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')/site-packages
 mkdir -p "$TMPDIR"
@@ -69,14 +70,15 @@ prepare() (
     fi
     rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
     local vt=vendor/ghostty-vt/lib/x86_64-linux-musl/libghostty-vt.a
-    git -c lfs.storage="$root/lfs" lfs fetch -I "$vt,data/wallpapers/4k/olo-dunes*" \
+    local models=vendor/deep_filter/models
+    git -c lfs.storage="$root/lfs" lfs fetch -I "$vt,$models/DeepFilterNet3*onnx.tar.gz,data/wallpapers/4k/olo-dunes*" \
         https://github.com/benmyles/olo.git HEAD
-    mkdir -p "$root/vt" "$OLO_DATA/wallpapers/4k"
+    mkdir -p "$OLO_VOICE_MODELS" "$root/vt" "$OLO_DATA/wallpapers/4k"
     for file in data/*; do
         [[ $file == data/wallpapers ]] || ln -sfn "$PWD/$file" "$OLO_DATA/"
     done
     local hash obj dest
-    for file in "$vt" data/wallpapers/4k/olo-dunes*; do
+    for file in "$vt" "$models"/DeepFilterNet3*onnx.tar.gz data/wallpapers/4k/olo-dunes*; do
         hash=$(git show "HEAD:$file" | awk -F: '/^oid sha256:/ {print $2}')
         [[ $hash =~ ^[0-9a-f]{64}$ ]]
         obj=$root/lfs/objects/${hash:0:2}/${hash:2:2}/$hash
