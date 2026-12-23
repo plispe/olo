@@ -86,9 +86,12 @@ fn how_long() {
         olo_ocr::let_go();
         eprintln!("after a small one read and let go: {} MB", resident());
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // SAFETY: glibc's own report of its heap.
-        let m = unsafe { libc::mallinfo2() };
-        eprintln!("heap: {} MB in use, {} MB free and kept, {} MB mapped apart, arena {} MB", m.uordblks >> 20, m.fordblks >> 20, m.hblkhd >> 20, m.arena >> 20);
+        #[cfg(target_env = "gnu")]
+        {
+            // SAFETY: glibc's own report of its heap.
+            let m = unsafe { libc::mallinfo2() };
+            eprintln!("heap: {} MB in use, {} MB free and kept, {} MB mapped apart, arena {} MB", m.uordblks >> 20, m.fordblks >> 20, m.hblkhd >> 20, m.arena >> 20);
+        }
         eprintln!(
             "two seconds on: {} MB; smaps: {}",
             resident(),

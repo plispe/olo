@@ -109,6 +109,7 @@ type Done = (WeakOutput, Key, Result<Strips, String>);
 /// the memory pictures took (once a new one has replaced the old).
 enum Job {
     Load(WeakOutput, Key),
+    #[cfg(target_env = "gnu")]
     Trim,
 }
 
@@ -123,6 +124,7 @@ pub struct Loader {
 fn work(jobs: mpsc::Receiver<Job>, done: channel::Sender<Done>) {
     while let Ok(job) = jobs.recv() {
         let mut todo: Vec<(WeakOutput, Key)> = Vec::new();
+        #[cfg(target_env = "gnu")]
         let mut trim = false;
         for job in std::iter::once(job).chain(jobs.try_iter()) {
             match job {
@@ -130,6 +132,7 @@ fn work(jobs: mpsc::Receiver<Job>, done: channel::Sender<Done>) {
                     todo.retain(|(o, _)| *o != output);
                     todo.push((output, key));
                 }
+                #[cfg(target_env = "gnu")]
                 Job::Trim => trim = true,
             }
         }
@@ -327,6 +330,7 @@ impl<B: Backend + 'static> AnvilState<B> {
                 info!(output = output.name(), path = %key.path.display(), "wallpaper ready");
                 // The picture replaced is freed: the worker gives the memory
                 // back (off the loop, which that would hold up a moment).
+                #[cfg(target_env = "gnu")]
                 if let Some(jobs) = &self.wallpaper.jobs {
                     let _ = jobs.send(Job::Trim);
                 }

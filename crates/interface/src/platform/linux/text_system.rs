@@ -511,6 +511,7 @@ impl PlatformTextSystem for OloTextSystem {
         }
         // Thousands of small blocks freed: back to the system, not kept
         // by the allocator for later.
+        #[cfg(target_env = "gnu")]
         // SAFETY: glibc's malloc_trim takes no pointers.
         unsafe { libc::malloc_trim(0) };
     }
