@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""The file, screenshot and open requests other programs make of Olo.
+
+  TSESSION_DIR=DIR portal-check NAME
+
+Runs in a tsession started with --session --shell, with olo-portal,
+olo-screenshot and olo-styled-edit built (`tools/dev/chimera portal`).
+A program outside Olo asks the system's xdg-desktop-portal, on the
+session's own bus, with olo-portal behind it: to choose a file, to name
+one to save, for a picture of the screen and to open a text file.
+(Screen sharing: share-check.) Exits 1 if a check fails.
+"""
+import os, subprocess, sys, time
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+from desktop_check import ENTER, ESC, Desktop, wait
+
+D = Desktop(sys.argv[1])
+BIN = os.path.join(os.environ["CARGO_TARGET_DIR"], "debug")
+NAME, PATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+bus = Gio.DBusConnection.new_for_address_sync(D.env["DBUS_SESSION_BUS_ADDRESS"], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+
+
+def ask(interface, method, *args, **options):
+    """Makes a request; returns the list its answer lands in."""
+    token = f"check{time.monotonic_ns()}"
+    answer = []
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    bus.signal_subscribe(NAME, "org.freedesktop.portal.Request", "Response", f"{PATH}/request/{sender}/{token}", None, 0,
+                         lambda *a: answer.append(a[5].unpack()))
+    kinds = "".join(a.get_type_string() for a in args)
+    options["handle_token"] = GLib.Variant("s", token)
+    values = GLib.Variant.new_tuple(*args, GLib.Variant("a{sv}", options))
+    fds = Gio.UnixFDList.new_from_array([os.dup(args[1].get_handle())]) if "h" in kinds else None
+    if fds:
+        values = GLib.Variant.new_tuple(args[0], GLib.Variant("h", 0), values.get_child_value(2))
+    bus.call_with_unix_fd_list_sync(NAME, PATH, f"org.freedesktop.portal.{interface}", method, values, None, 0, 10000, fds, None)
+    return answer
+
+
+def answered(answer, seconds=10):
+    context = GLib.MainContext.default()
+    def test():
+        while context.iteration(False):
+            pass
+        return answer
+    return (wait(test, seconds) or [(None, {})])[0]
+
+
+def dialog():
+    return wait(lambda: next((w for w in D.windows() if w["app_id"] == "olo.portal" and not w.get("settling")), None))
+
+
+def press_item(w, name, role="Row"):
+    """Clicks the `role` called `name` in window `w`. (A row's name is all its columns.)"""
+    def place():
+        for tree in D.app(w["pid"], tree=True):
+            for n in tree["nodes"]:
+                if n["role"] == role and f"{n.get('name')} ".startswith(f"{name} ") and not n.get("offscreen"):
+                    return w["content"]["x"] + n["x"] + n["width"] / 2, w["content"]["y"] + n["y"] + n["height"] / 2
+    at = wait(place)
+    if not at:
+        D.shot("missing.png")
+        sys.exit(f"no {name} in {w['title']}: {[(n['role'], n.get('name')) for t in D.app(w['pid'], tree=True) for n in t['nodes']]}")
+    D.click(*at)
+
+
+def main():
+    folder = os.path.join(D.env["HOME"], "Papers")
+    os.makedirs(folder)
+    notes = os.path.join(folder, "notes.txt")
+    with open(notes, "w") as f:
+        f.write("Olo on Chimera\n")
+    # As a login writes them (olo-session's graphical.rs). A test session doesn't.
+    apps = os.path.join(D.env.get("XDG_DATA_HOME") or os.path.join(D.env["HOME"], ".local/share"), "applications")
+    os.makedirs(apps, exist_ok=True)
+    with open(os.path.join(apps, "olo.styled-edit.desktop"), "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName=StyledEdit\nExec={BIN}/olo-styled-edit %F\nMimeType=text/plain;\n")
+    with open(os.path.join(apps, "mimeinfo.cache"), "w") as f:
+        f.write("[MIME Cache]\ntext/plain=olo.styled-edit.desktop;\n")
+    portals = os.path.join(D.dir, "portals")
+    os.makedirs(portals)
+    with open(os.path.join(portals, "olo.portal"), "w") as f:
+        kinds = ("FileChooser", "Screenshot", "AppChooser", "Access", "Settings")
+        f.write("[portal]\nDBusName=org.freedesktop.impl.portal.desktop.olo\nInterfaces=" + "".join(f"org.freedesktop.impl.portal.{k};" for k in kinds) + "\n")
+    with open(os.path.join(portals, "olo-portals.conf"), "w") as f:
+        f.write("[preferred]\ndefault=olo\n")
+    env = {**{k: v for k, v in D.env.items() if isinstance(v, str)}, "XDG_CURRENT_DESKTOP": "Olo", "XDG_DESKTOP_PORTAL_DIR": portals}
+    has = lambda name: lambda: bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (name,)), None, 0, 5000, None).unpack()[0]
+    ran = []
+    try:
+        for command, name in (([os.path.join(BIN, "olo-portal"), "--bus", D.env["DBUS_SESSION_BUS_ADDRESS"]], "org.freedesktop.impl.portal.desktop.olo"),
+                              (["/usr/lib/xdg-permission-store"], "org.freedesktop.impl.portal.PermissionStore"),
+                              (["/usr/lib/xdg-desktop-portal"], NAME)):
+            log = open(os.path.join(D.dir, os.path.basename(command[0]) + ".log"), "w")
+            ran.append(subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT))
+            D.check(f"{os.path.basename(command[0])} starts", wait(has(name), 10))
+        requests(folder, notes)
+    finally:
+        for p in reversed(ran):
+            p.terminate()
+    D.finish()
+
+
+def requests(folder, notes):
+    text = lambda s: GLib.Variant("s", s)
+    here = GLib.Variant("ay", folder.encode() + b"\0")
+
+    answer = ask("FileChooser", "OpenFile", text(""), text("Pick a paper"), current_folder=here)
+    w = dialog()
+    D.check("choosing a file shows Olo's panel", w, D.windows())
+    press_item(w, "notes.txt")
+    D.shot("open.png")
+    D.key(ENTER)
+    code, said = answered(answer)
+    D.check("  the file chosen goes back", (code, said.get("uris")) == (0, [f"file://{notes}"]), (code, said))
+
+    answer = ask("FileChooser", "OpenFile", text(""), text("Pick another"), current_folder=here)
+    D.check("  and a second panel opens", dialog())
+    D.key(ESC)
+    D.check("  Escape cancels", answered(answer)[0] == 1)
+
+    answer = ask("FileChooser", "SaveFile", text(""), text("Save the paper"), current_folder=here, current_name=text("draft.txt"))
+    D.check("naming a file to save shows Olo's panel", dialog())
+    time.sleep(0.3)
+    D.shot("save.png")
+    D.key(ENTER)
+    code, said = answered(answer)
+    D.check("  its new path goes back", (code, said.get("uris")) == (0, [f"file://{folder}/draft.txt"]), (code, said))
+
+    answer = ask("Screenshot", "Screenshot", text(""), interactive=GLib.Variant("b", False))
+    w = dialog()
+    D.check("a program asking for a screenshot needs permission", w and w["title"] == "Permission", D.windows())
+    time.sleep(0.3)
+    D.shot("permission.png")
+    press_item(w, "Allow", "Button")
+    code, said = answered(answer, 15)
+    picture = GLib.filename_from_uri(said["uri"])[0] if said.get("uri") else ""
+    D.check("  and then has its picture", code == 0 and os.path.getsize(picture) > 10000 and picture.startswith(D.env["HOME"]), (code, said))
+
+    with open(notes) as f:
+        answer = ask("OpenURI", "OpenFile", text(""), GLib.Variant("h", f.fileno()))
+    w = dialog()
+    D.check("opening a text file asks what with", w and w["title"] == "Open With", D.windows())
+    press_item(w, "StyledEdit")
+    D.shot("open-with.png")
+    D.key(ENTER)
+    D.check("  the choice goes back", answered(answer)[0] == 0)
+    opened = wait(lambda: next((w for w in D.windows() if "notes.txt" in w["title"]), None), 10)
+    D.shot("opened.png")
+    D.check("  and StyledEdit opens it", opened and "styled" in opened["app_id"], D.windows())
+
+
+main()

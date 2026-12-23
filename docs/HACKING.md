@@ -8526,6 +8526,11 @@ desktop's own home (`tools/dev/tracker-check`).
 (`tools/dev/pw-sandbox`): choosing an output, its volume, mute, and that
 the start-up sound reaches it.
 
+`bash tools/dev/chimera portal` checks what other programs ask of Olo
+through xdg-desktop-portal: choosing and saving a file, a screenshot and
+opening a file (`tools/dev/portal-check`), then sharing a window and the
+screen (`tools/dev/share-check`). It takes under two minutes.
+
 Release archives for musl end in `ARCH-musl.tar.zst`. An Olo on Chimera
 takes only those (`olo_release::arch`), and no install puts programs in
 place whose dynamic loader this computer doesn't have. With only glibc

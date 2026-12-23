@@ -8,8 +8,8 @@ cd "$(dirname "$0")/../.."
     exit 1
 }
 case ${1:-} in
-    prepare|build|test|firefox|tracker|dinit|audio) ;;
-    *) echo "Usage: bash tools/dev/chimera prepare|build|test|firefox|tracker|dinit|audio" >&2; exit 2 ;;
+    prepare|build|test|firefox|tracker|portal|dinit|audio) ;;
+    *) echo "Usage: bash tools/dev/chimera prepare|build|test|firefox|tracker|portal|dinit|audio" >&2; exit 2 ;;
 esac
 root=$PWD/target/chimera-local
 export CARGO_HOME=$root/cargo RUSTUP_HOME=$root/rustup TMPDIR=$root/tmp
@@ -127,13 +127,15 @@ heard = array.array("h", wave.open(sys.argv[1]).readframes(-1))
 peak = max(map(abs, heard), default=0)
 print(f"the start-up sound peaked at {peak} of 32767")
 sys.exit(peak < 100)' "$pw/heard.wav" ;;
-    firefox|tracker)
+    firefox|tracker|portal)
+        [[ $1 != portal ]] || cargo build --locked -p olo-portal -p olo-screenshot
         TSESSION_DIR=$(mktemp -d "$root/session.XXXXXX")
         export TSESSION_DIR
         echo "Pictures and logs: $TSESSION_DIR"
         /usr/bin/python3 tools/dev/tsession start port 2560x1600 --session --shell --owner "$$"
         trap '/usr/bin/python3 tools/dev/tsession stop port' EXIT
-        /usr/bin/python3 "tools/dev/$1-check" port ;;
+        /usr/bin/python3 "tools/dev/$1-check" port
+        [[ $1 != portal ]] || TMPDIR=/var/tmp /usr/bin/python3 tools/dev/share-check ;;
     test)
         TSESSION_DIR=$(mktemp -d "$root/session.XXXXXX")
         export TSESSION_DIR
