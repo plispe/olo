@@ -8,8 +8,8 @@ cd "$(dirname "$0")/../.."
     exit 1
 }
 case ${1:-} in
-    prepare|build|test|firefox|tracker|portal|dinit|audio) ;;
-    *) echo "Usage: bash tools/dev/chimera prepare|build|test|firefox|tracker|portal|dinit|audio" >&2; exit 2 ;;
+    prepare|build|release|test|firefox|tracker|portal|dinit|audio) ;;
+    *) echo "Usage: bash tools/dev/chimera prepare|build|release|test|firefox|tracker|portal|dinit|audio" >&2; exit 2 ;;
 esac
 root=$PWD/target/chimera-local
 export CARGO_HOME=$root/cargo RUSTUP_HOME=$root/rustup TMPDIR=$root/tmp
@@ -95,6 +95,11 @@ case $1 in
         if command -v jato >/dev/null; then builder=jato; fi
         "$builder" build --locked -p app_server -p olo-bus -p olo-session -p olo-wlproxy -p olo-deskbar \
             -p olo-tracker -p olo-deskcalc -p olo-terminal -p olo-preferences -p olo-styled-edit ;;
+    release)
+        # Every program, for tools/chimera-session. Rex and Armada go without
+        # the helpers they put on other hosts, which need Zig.
+        export OLO_REX_LINK_SKIP=1 OLO_ARMADAD_SKIP=1
+        nice -n 10 cargo build --release --locked --workspace -j "$(( ($(nproc) + 1) * 5 / 8 ))" ;;
     dinit)
         scratch=$(mktemp -d "$root/dinit.XXXXXX")
         echo "Logs: $scratch/home"

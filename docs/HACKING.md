@@ -8547,7 +8547,9 @@ olo-session has the bus start xdg-desktop-portal through
 configuration, and ends the portals of a session that is over.
 
 `tools/chimera-session check` names what a login on this computer would
-miss. Its `install` puts a release build in `~/.local/opt/olo` and an
+miss. `bash tools/dev/chimera release` builds every program for it, but
+leaves out the helpers Rex and Armada put on other hosts, which need Zig.
+Its `install` puts them in `~/.local/opt/olo` without line tables, and an
 entry beside GNOME's on the login screen, and `uninstall` removes both.
 Try either with `--dry-run`, or in a staging folder with `--root`.
 

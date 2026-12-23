@@ -17,6 +17,7 @@ GDM setting, PAM file or service changes. The settings Olo makes in
 Exits 1 when a login would fail or nothing could be done.
 """
 import argparse, os, pathlib, re, shutil, socket, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 LOCAL = REPO / "target/chimera-local"
@@ -117,7 +118,7 @@ class Tool:
         entry = re.sub(r"^TryExec=.*\n", "", (REPO / "data/session/olo.desktop").read_text(), flags=re.M)
         entry = re.sub(r"^Exec=.*$", lambda _: f"Exec={self.dest}/bin/olo-session", entry, flags=re.M).rstrip() + f"\n{MARK}\n"
         size = sum(p.stat().st_size for p in programs) >> 20
-        print(f"{len(programs)} programs ({size} MB) and Olo's data go to {self.staged}")
+        print(f"{len(programs)} programs ({size} MB with their debugging data, which stays behind) and Olo's data go to {self.staged}")
         print(f"the entry goes to {self.entry}")
         if self.args.dry_run:
             return print("Dry run: nothing was written.")
@@ -125,8 +126,8 @@ class Tool:
         for left in (new, old):
             shutil.rmtree(left, ignore_errors=True)
         (new / "bin").mkdir(parents=True)
-        for p in programs:
-            shutil.copy2(p, new / "bin")
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda p: self.program(p, new / "bin" / p.name), programs))
         self.data(new / "share/olo")
         # Deskbar offers this folder's newer builds.
         (new / "share/olo/build-dir").write_text(f"{source}\n")
@@ -141,6 +142,13 @@ class Tool:
             f.flush()
             self.as_root("install", "-m", "644", f.name, str(self.entry))
         print("Installed. Choose Olo Desktop on the login screen. GDM remembers the session you last chose.")
+
+    def program(self, source, to):
+        # Without line tables, as tools/release.sh ships them: 12 GB is 3.
+        # The build keeps them. What strip can't read is copied as it is.
+        if subprocess.run(["strip", "--strip-debug", "-o", to, source], capture_output=True).returncode:
+            shutil.copyfile(source, to)
+        shutil.copystat(source, to)
 
     def data(self, share):
         themes = [f"themes/{t.name}/icons" for t in (REPO / "data/themes").iterdir() if (t / "icons").is_dir()]
