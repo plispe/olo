@@ -5,9 +5,8 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Začni u [#7](https://github.com/plispe/olo/issues/7).** V testovacím sestavení
-chybí spustitelný soubor `olo-wlproxy`. Nejdřív ověř, jestli jeho doplnění
-vyřeší zaseknutí externího klienta. Postup je níže.
+**Pokračuj u [#8](https://github.com/plispe/olo/issues/8).** Zaseknutí externích
+klientů z [#7](https://github.com/plispe/olo/issues/7) je vyřešené, viz níže.
 
 ## Repozitář a pracovní postup
 
@@ -59,32 +58,22 @@ lokální experimenty. Při novém klonování nebudou k dispozici.
   `chimera42`, ověří odpověď a ukončí sezení. Vypíše cestu k `desktop.png`.
   Vedle snímku najdeš `desks/port/app_server.log`. Při posledním běhu
   prošla kontrola rozložení Deskbaru, plochy a Terminalu. Neověřuje dostupnost
-  všech služeb ani fungování externích klientů.
+  všech služeb.
 
-## První úkol pro dalšího agenta
+## Externí klienti Waylandu
 
-Samostatný kompozitor obsloužil `wayland-info`. Při spuštění přes
-`--session --shell` klient čekal bez odpovědi. V posledním logu bylo
-`could not start olo-wlproxy: No such file or directory` a poté
-`olo-wlproxy started (pid 0)`. Druhý řádek neznamená úspěch. Viz
-`start_proxy` v [crates/session/src/lib.rs](../crates/session/src/lib.rs)
-a [crates/wlproxy](../crates/wlproxy/Cargo.toml).
+Klient z #7 čekal, protože sestavení vynechalo `olo-wlproxy` a na veřejném
+socketu sezení nikdo nepřijímal spojení. Příkaz `build` teď proxy sestaví.
+Když ji `olo-session` nedokáže spustit, předá veřejný socket kompozitoru.
+Příkaz `test` ověří proces proxy a spustí `wayland-info` s limitem 5 sekund.
+Chybějící proxy při startu i za běhu hlídají testy
+v [crates/session/tests/reload.rs](../crates/session/tests/reload.rs).
 
-1. V dočasném testu využij prostředí a úklid z `tools/dev/chimera test`.
-   Přidej `wayland-utils` do lokální přípravy, pokud chybí `wayland-info`.
-   Příkazy spouštěj uvnitř stejného testovacího skriptu s vlastním
-   `TSESSION_DIR`. Používej `/usr/bin/python3 tools/dev/tsession`.
-2. Porovnej samostatný kompozitor a sezení s `--session --shell`.
-   Přes `ts run port timeout 5 wayland-info` spusť klienta v testovacím
-   prostředí. `ts run` vrací řízení po spuštění. Zkontroluj výstup a návratový
-   kód samotného klienta, například přes krátký shellový obal v testu.
-   Ověř, že klient používá veřejný socket sezení, ne přímý socket Olo.
-3. Přidej `-p olo-wlproxy` do příkazu pro sestavení, zopakuj oba případy
-   a ověř skutečný PID proxy, výpis rozhraní `wl_compositor` a `xdg_wm_base`
-   i ukončení klienta s kódem 0. Pokud problém trvá, porovnej logy před
-   další úpravou. Přidej regresní test s časovým limitem.
-4. Výsledek zaznamenej do #7. Teprve pak navazuj Firefoxem a správou
-   oken v [#8](https://github.com/plispe/olo/issues/8). Olo podporuje jen Wayland.
+Dalším krokem je Firefox a správa oken v #8. Olo podporuje jen Wayland.
+
+Čtyři testy knihovny `olo-session` na musl čekají na FIFO a po 75 sekundách
+selžou. Selhávají i bez změn z #7. Příčinu popisuje
+[#22](https://github.com/plispe/olo/issues/22).
 
 ## Co už prošlo a co zbývá
 
