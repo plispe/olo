@@ -160,15 +160,19 @@ struct Written {
     portals: bool,
 }
 
-fn write_files(config: &Path, data: &Path, runtime: &Path) -> std::io::Result<Written> {
+fn write_files(config: &Path, data: &Path, runtime: &Path, systemd: bool) -> std::io::Result<Written> {
     // The ones from before the rename (a new session is never Tabula).
     let _ = std::fs::remove_file(config.join("xdg-desktop-portal").join("tabula-portals.conf"));
-    let _ = std::fs::remove_file(config.join("systemd").join("user").join(OLD_TARGET));
     let conf = put(&config.join("xdg-desktop-portal").join("olo-portals.conf"), PORTALS)?;
     let backend = put(&data.join("xdg-desktop-portal").join("portals").join("olo.portal"), OLO_PORTAL)?;
     let backend = put(&data.join("xdg-desktop-portal").join("portals").join("olo-secrets.portal"), OLO_SECRETS_PORTAL)? || backend;
-    let drop_in = put(&portal_drop_in(runtime), PORTAL_DROP_IN)? | put(&gio_drop_in_path(runtime), &gio_drop_in())?;
-    let unit = put(&config.join("systemd").join("user").join(TARGET), TARGET_UNIT)? || drop_in;
+    let (unit, drop_in) = if systemd {
+        let _ = std::fs::remove_file(config.join("systemd").join("user").join(OLD_TARGET));
+        let drop_in = put(&portal_drop_in(runtime), PORTAL_DROP_IN)? | put(&gio_drop_in_path(runtime), &gio_drop_in())?;
+        (put(&config.join("systemd").join("user").join(TARGET), TARGET_UNIT)? || drop_in, drop_in)
+    } else {
+        (false, false)
+    };
     if let Some(bin_dir) = crate::exe().parent() {
         // (An error setting up other programs' file associations is
         // logged, and sign-in goes on.)
@@ -323,7 +327,11 @@ pub(crate) fn unreachable(path: &Path) -> Option<(&Path, &'static str, std::io::
 /// start find our display.
 pub fn start() {
     let Some((config, data)) = homes() else { return };
-    let written = match write_files(&config, &data, &crate::runtime_dir()) {
+    let systemd = olo_system::env::has_systemd_user_manager().unwrap_or_else(|e| {
+        log(format!("could not check for a systemd user manager: {e}"));
+        false
+    });
+    let written = match write_files(&config, &data, &crate::runtime_dir(), systemd) {
         Ok(w) => w,
         Err(e) => return log(format!("could not set up the graphical session: {e}")),
     };
@@ -332,20 +340,22 @@ pub fn start() {
     {
         log(format!("could not reload systemd units: {e}"));
     }
-    if let Err(e) = olo_system::env::start_unit(TARGET, true) {
+    if systemd && let Err(e) = olo_system::env::start_unit(TARGET, true) {
         log(format!("could not start {TARGET}: {e}"));
     }
     // A portal started before (by an app) still has the old backends.
-    if written.portals
+    if systemd && written.portals
         && let Err(e) = olo_system::env::try_restart_unit("xdg-desktop-portal.service")
     {
         log(format!("could not restart xdg-desktop-portal: {e}"));
     }
     if let Some(bin) = crate::exe().parent() {
-        take_dconf(bin, &crate::runtime_dir());
+        take_dconf(bin, &crate::runtime_dir(), systemd);
         name_file_manager(bin, &crate::runtime_dir());
     }
-    stop_gvfs();
+    if systemd {
+        stop_gvfs();
+    }
 }
 
 /// gvfs's daemons, started before the session (at login systemd starts
@@ -466,12 +476,12 @@ fn reload_bus() {
 /// stopped, so the next change starts Olo's. By its unit's state, not
 /// the bus name: just started, GNOME's hadn't taken the name yet and
 /// was left running.
-fn take_dconf(bin: &Path, runtime: &Path) {
+fn take_dconf(bin: &Path, runtime: &Path, systemd: bool) {
     let Some(new) = name(&DCONF, bin, runtime) else { return };
     if new {
         reload_bus();
     }
-    if olo_system::env::user_unit_active("dconf.service") {
+    if systemd && olo_system::env::user_unit_active("dconf.service") {
         log("GNOME's dconf-service was started: stopped, Olo's answers from the next change");
         if let Err(e) = olo_system::env::start_unit("dconf.service", false) {
             log(format!("could not stop dconf.service: {e}"));
@@ -522,6 +532,9 @@ pub fn stop() {
     let _ = std::fs::remove_file(gio_drop_in_path(&crate::runtime_dir()));
     step_down();
     let _ = std::fs::remove_file(crate::runtime_dir().join(olo_xdg::legacy::OLD).join("gtk-4.0.css"));
+    if !olo_system::env::has_systemd_user_manager().unwrap_or(false) {
+        return;
+    }
     if let Err(e) = olo_system::env::start_unit(TARGET, false) {
         log(format!("could not stop {TARGET}: {e}"));
     }
@@ -571,7 +584,7 @@ mod tests {
             if kept {
                 std::fs::write(&mirror, list).unwrap();
             }
-            if let Err(e) = write_files(&config, &data, &runtime) {
+            if let Err(e) = write_files(&config, &data, &runtime, true) {
                 wrong.push(format!("{case}: the setup stopped: {e}"));
             } else if !config.join("systemd/user").join(TARGET).exists() {
                 wrong.push(format!("{case}: no unit"));
@@ -661,6 +674,21 @@ mod tests {
     }
 
     #[test]
+    fn portals_without_systemd() {
+        let scratch = crate::test_dir::new("session-dinit-");
+        let dir = scratch.path();
+        let (config, data, runtime) = (dir.join("config"), dir.join("data"), dir.join("run"));
+        let first = write_files(&config, &data, &runtime, false).unwrap();
+        assert!(first.portals && !first.unit);
+        assert!(config.join("xdg-desktop-portal/olo-portals.conf").is_file());
+        assert!(data.join("xdg-desktop-portal/portals/olo.portal").is_file());
+        assert!(!config.join("systemd").exists());
+        assert!(!runtime.join("systemd").exists());
+        let again = write_files(&config, &data, &runtime, false).unwrap();
+        assert!(!again.portals && !again.unit);
+    }
+
+    #[test]
     fn files_are_written_once() {
         let scratch = crate::test_dir::new("session-files-");
         let dir = scratch.path();
@@ -668,10 +696,10 @@ mod tests {
         // Others are given the choices kept in the config folder given.
         std::fs::create_dir_all(config.join("olo")).unwrap();
         std::fs::write(config.join("olo/default-apps.list"), "[Default Applications]\nx-test/chosen=chosen.desktop;\n").unwrap();
-        let first = write_files(&config, &data, &runtime).unwrap();
+        let first = write_files(&config, &data, &runtime, true).unwrap();
         assert!(std::fs::read_to_string(config.join("olo-mimeapps.list")).unwrap().contains("\nx-test/chosen=chosen.desktop;\n"));
         assert!(first.unit && first.portals);
-        let again = write_files(&config, &data, &runtime).unwrap();
+        let again = write_files(&config, &data, &runtime, true).unwrap();
         assert!(!again.unit && !again.portals);
         let unit = std::fs::read_to_string(config.join("systemd/user/olo-session.target")).unwrap();
         assert!(unit.contains("BindsTo=graphical-session.target"));

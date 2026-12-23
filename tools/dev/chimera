@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Build and test a private Olo desktop on Chimera x86_64.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+. /etc/os-release
+[[ $ID == chimera && $(uname -m) == x86_64 && $EUID != 0 ]] || {
+    echo "Run this as a regular user on x86_64 Chimera." >&2
+    exit 1
+}
+case ${1:-} in
+    prepare|build|test) ;;
+    *) echo "Usage: bash tools/dev/chimera prepare|build|test" >&2; exit 2 ;;
+esac
+root=$PWD/target/chimera-local
+export CARGO_HOME=$root/cargo RUSTUP_HOME=$root/rustup TMPDIR=$root/tmp
+export CARGO_TARGET_DIR=$root/build CARGO_PROFILE_DEV_DEBUG=0
+RUSTUP_TOOLCHAIN=$(awk -F'"' '/^channel = / {print $2}' rust-toolchain.toml)
+export RUSTUP_TOOLCHAIN
+sys=$root/sys
+lib=$sys/usr/lib
+export PATH="$CARGO_HOME/bin:$sys/usr/bin:$PATH"
+export LD_LIBRARY_PATH=$lib LIBRARY_PATH=$lib C_INCLUDE_PATH=$sys/usr/include
+export PKG_CONFIG_PATH=$lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$sys
+export RUSTFLAGS="-C target-feature=-crt-static -L native=$lib"
+export CXXSTDLIB=c++ GHOSTTY_VT_LIB_DIR=$root/vt OLO_DATA=$root/data
+export PYTHONPATH=$lib/python$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')/site-packages
+mkdir -p "$TMPDIR"
+
+prepare() (
+    work=$(mktemp -d "$root/prepare.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    # Fetch signed APKs into a fresh directory. Leave the host APK database alone.
+    apk fetch -o "$work" nasm patchelf git-lfs libgcc-chimera python-pillow \
+        wayland-devel libxkbcommon-devel libinput-devel udev-devel mesa-gbm-devel \
+        libglvnd-devel libdrm-devel libseat libseat-devel pixman-devel libdisplay-info-devel \
+        freetype-devel harfbuzz-devel fontconfig-devel xz-devel bzip2-devel pipewire-devel \
+        elfutils-devel zstd-devel libexpat-devel pcre2-devel glib-devel libpng-devel \
+        brotli-devel libevdev-devel libwacom-devel elogind-devel libxml2-devel \
+        libpciaccess-devel linux-headers graphite2-devel
+    mkdir "$work/sys"
+    apk extract --no-chown --destination "$work/sys" "$work"/*.apk
+    # Development symlinks refer to versioned libraries on the host.
+    local file link
+    for file in "$work/sys/usr/lib/"*.so; do
+        [[ -L $file && ! -e $file ]] || continue
+        link=$(readlink "$file")
+        if [[ $link != */* && -f /usr/lib/$link ]]; then
+            ln -s "/usr/lib/$link" "$work/sys/usr/lib/$link"
+        fi
+    done
+    # Chimera's versioned runtime loads rustc. At link time use Clang's
+    # actual builtins directory and LLVM unwinder, as libgcc-chimera-devel does.
+    printf 'INPUT(%s -lunwind)\n' "$(cc --print-libgcc-file-name)" > "$work/sys/usr/lib/libgcc_s.so"
+    # Tracker links C++ objects compiled by Clang against Chimera's libc++.
+    echo 'INPUT(-lc++ -lc++abi)' > "$work/sys/usr/lib/libstdc++.so"
+    if [[ -d $sys ]]; then mv "$sys" "$work/previous"; fi
+    if ! mv "$work/sys" "$sys"; then
+        if [[ -d $work/previous ]]; then mv "$work/previous" "$sys"; fi
+        exit 1
+    fi
+
+    if [[ ! -x $CARGO_HOME/bin/rustup ]]; then
+        local url=https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-musl/rustup-init
+        (cd "$work"
+         curl -fsSLo rustup-init "$url"
+         curl -fsSL "$url.sha256" | sha256sum -c -
+         chmod +x rustup-init
+         ./rustup-init -y --no-modify-path --default-host x86_64-unknown-linux-musl --default-toolchain none)
+    fi
+    rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    local vt=vendor/ghostty-vt/lib/x86_64-linux-musl/libghostty-vt.a
+    git -c lfs.storage="$root/lfs" lfs fetch -I "$vt,data/wallpapers/4k/olo-dunes*" \
+        https://github.com/benmyles/olo.git HEAD
+    mkdir -p "$root/vt" "$OLO_DATA/wallpapers/4k"
+    for file in data/*; do
+        [[ $file == data/wallpapers ]] || ln -sfn "$PWD/$file" "$OLO_DATA/"
+    done
+    local hash obj dest
+    for file in "$vt" data/wallpapers/4k/olo-dunes*; do
+        hash=$(git show "HEAD:$file" | awk -F: '/^oid sha256:/ {print $2}')
+        [[ $hash =~ ^[0-9a-f]{64}$ ]]
+        obj=$root/lfs/objects/${hash:0:2}/${hash:2:2}/$hash
+        echo "$hash  $obj" | sha256sum -c -
+        dest=$root/$file
+        [[ $file != "$vt" ]] || dest=$root/vt/libghostty-vt.a
+        ln -sfn "$obj" "$dest"
+    done
+)
+case $1 in
+    prepare) prepare ;;
+    build)
+        builder=cargo
+        if command -v jato >/dev/null; then builder=jato; fi
+        "$builder" build --locked -p app_server -p olo-bus -p olo-session -p olo-deskbar \
+            -p olo-tracker -p olo-deskcalc -p olo-terminal ;;
+    test)
+        TSESSION_DIR=$(mktemp -d "$root/session.XXXXXX")
+        export TSESSION_DIR
+        ts() { /usr/bin/python3 tools/dev/tsession "$@"; }
+        ts start port 2560x1600 --session --shell --owner "$$"
+        trap 'ts stop port' EXIT
+        ts run port "$CARGO_TARGET_DIR/debug/olo-terminal" -e /bin/sh -c \
+            'echo "Olo on Chimera Linux"; touch "$1.ready"; read -r answer; echo "$answer" > "$1"; sleep 30' sh "$TSESSION_DIR/answer"
+        for i in {1..100}; do
+            [[ -f $TSESSION_DIR/answer.ready ]] && break
+            sleep 0.1
+        done
+        [[ -f $TSESSION_DIR/answer.ready ]] || { echo "Terminal did not start in $TSESSION_DIR" >&2; exit 1; }
+        sleep 0.3
+        ts type port chimera42
+        ts key port 28
+        for i in {1..50}; do
+            [[ -s $TSESSION_DIR/answer ]] && break
+            sleep 0.1
+        done
+        ts shot port "$TSESSION_DIR/desktop.png"
+        ts review port --all
+        grep -Fx chimera42 "$TSESSION_DIR/answer" ;;
+esac

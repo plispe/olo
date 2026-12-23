@@ -6,10 +6,19 @@ use std::collections::HashMap;
 
 use crate::{Result, bus};
 
+/// Ask the session bus without activating a service. Chimera runs dinit
+/// for the user and still needs the D-Bus activation environment.
+pub fn has_systemd_user_manager() -> Result<bool> {
+    bus::call(bus::session()?, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", &("org.freedesktop.systemd1",))
+}
+
 pub fn update_activation_environment(vars: &[(&str, &str)]) -> Result<()> {
     let conn = bus::session()?;
     let map: HashMap<&str, &str> = vars.iter().copied().collect();
     bus::call::<_, ()>(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "UpdateActivationEnvironment", &(map,))?;
+    if !has_systemd_user_manager()? {
+        return Ok(());
+    }
     let assignments: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
     bus::call::<_, ()>(conn, "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "SetEnvironment", &(assignments,))
 }

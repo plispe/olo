@@ -8492,13 +8492,29 @@ for a 3-second `sleep`.
 * Never replace an installed binary by writing over it (install to a temporary
   name and rename, as `tools/install-session.sh` does).
 
-On Chimera Linux, run `bash tools/setup.sh --check` to check build
-prerequisites. It reads the local APK index and reports missing command
-and pkg-config providers, the pinned Rust toolchain and the musl Ghostty
-archive. It exits with status 1 if anything is missing. Fetch the Git LFS
-objects from the original repository (`git lfs pull upstream` in a fork
-with that remote). The check skips mold because only the GNU targets
-select it. Session setup and installation on Chimera are still pending.
+On an x86_64 Chimera desktop with Clang, libc++, Git, Bash, curl, Python 3,
+pkg-config, Mesa and the usual Wayland runtime libraries, run these from
+the repository root as a regular user:
+
+```sh
+bash tools/dev/chimera prepare
+bash tools/dev/chimera build
+bash tools/dev/chimera test
+```
+
+The first command downloads signed APKs, the pinned Rust nightly, the
+musl Ghostty archive and the Dunes wallpapers into `target/chimera-local`.
+The build uses that directory for Cargo and the linker search path.
+It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc and
+Terminal. The test starts a private headless desktop, sends text through
+Terminal to its shell, takes a screenshot and stops the session. It prints
+the path to the screenshot. No step installs a login entry or updates the
+host's APK database. Use a short checkout path without spaces so the
+session's Unix socket names fit.
+
+`bash tools/setup.sh --check` checks the current shell for the full
+workspace's build tools, including Zig. It does not inspect the private
+build directory. The headless subset above does not require Zig.
 
 On a fresh Fedora machine (Fedora 44 or 45, x86_64 or aarch64,
 Workstation or atomic), `tools/setup.sh` says what it's on (the release,
