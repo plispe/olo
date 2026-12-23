@@ -59,7 +59,7 @@ pub fn try_read_text(path: &Path, limit: u64) -> io::Result<String> {
 
 fn open_with_limit(path: &Path, limit: u64) -> io::Result<(File, u64)> {
     // O_PATH pins the inode without starting a device or waiting for a FIFO.
-    let pinned = OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path)?;
+    let pinned = olo_files::file::open_path(path, libc::O_PATH)?;
     let meta = pinned.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));

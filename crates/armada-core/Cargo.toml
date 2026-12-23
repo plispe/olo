@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+olo-files.workspace = true
 olo-armada-elevation-wire = { path = "../armada-elevation-wire" }
 olo-armada-proto.workspace = true
 olo-screen-fill-wire.workspace = true

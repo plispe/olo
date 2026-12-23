@@ -5,7 +5,7 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#22](https://github.com/plispe/olo/issues/22).** Externí klienti
+**Pokračuj u [#19](https://github.com/plispe/olo/issues/19).** Externí klienti
 ([#7](https://github.com/plispe/olo/issues/7)) i Firefox a správa oken
 ([#8](https://github.com/plispe/olo/issues/8)) fungují, viz níže.
 
@@ -75,9 +75,10 @@ psaní, schránku i do Terminalu, popup, změnu velikosti, dlaždice, zvětšen�
 a zavření. Trvá asi 20 sekund. Chimerovský `timeout` čeká i na všechny potomky
 spuštěného programu, proto si kontrola hlídá čas sama. Olo podporuje jen Wayland.
 
-Čtyři testy knihovny `olo-session` na musl čekají na FIFO a po 75 sekundách
-selžou. Selhávají i bez změn z #7. Příčinu popisuje
-[#22](https://github.com/plispe/olo/issues/22).
+Na musl standardní knihovna zahodí `O_PATH` předané přes `custom_flags`. Soubory
+proto s `O_PATH` otevírej přes `olo_files::file::open_path`
+([#22](https://github.com/plispe/olo/issues/22)). Testy balíčku `olo-armada-core`
+potřebují vyšší limit otevřených souborů, například `ulimit -n 4096`.
 
 ## Co už prošlo a co zbývá
 

@@ -144,7 +144,7 @@ fn text_of(code: &'static str) -> &'static str {
 
 fn read_catalog_file(path: &Path) -> Option<String> {
     // Inspect the inode without invoking a device's open routine.
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH).open(path).ok()?;
+    let pinned = olo_files::file::open_path(path, libc::O_PATH).ok()?;
     if !pinned.metadata().ok()?.is_file() {
         return None;
     }

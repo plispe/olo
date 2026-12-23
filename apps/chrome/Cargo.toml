@@ -9,6 +9,7 @@ name = "olo-chrome"
 path = "src/main.rs"
 
 [dependencies]
+olo-files.workspace = true
 olo-crash.workspace = true
 olo-sync.workspace = true
 olo-net = { workspace = true, features = ["ureq"] }

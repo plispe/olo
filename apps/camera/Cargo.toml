@@ -10,6 +10,7 @@ name = "olo-camera"
 path = "src/main.rs"
 
 [dependencies]
+olo-files.workspace = true
 olo-camera.workspace = true
 olo-crash.workspace = true
 olo-kit.workspace = true

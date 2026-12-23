@@ -269,8 +269,8 @@ fn socket_file(path: &Path) -> Option<(u64, u64)> {
 /// An inherited listener keeps its name and inode. Touch the socket to send
 /// IN_ATTRIB to those clients, even when the folder has no other changes.
 pub fn wake_old_waiters(path: &Path, file: (u64, u64)) {
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
-    let Ok(fd) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) else { return };
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let Ok(fd) = olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW) else { return };
     let Ok(m) = fd.metadata() else { return };
     if m.file_type().is_socket() && (m.dev(), m.ino()) == file {
         // SAFETY: AT_EMPTY_PATH targets the checked descriptor even if the

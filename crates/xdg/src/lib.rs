@@ -899,8 +899,7 @@ pub(crate) struct Held(std::fs::File);
 /// text file. A link is none, wherever it leads, and nor is a FIFO, which
 /// isn't waited for.
 pub(crate) fn hold(path: &Path) -> std::io::Result<Option<(Held, String)>> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let held = match std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path) {
+    let held = match olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         held => Held(held?),
     };

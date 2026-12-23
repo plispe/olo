@@ -1261,15 +1261,9 @@ fn build_to_start(paths: &Paths, own: PathBuf) -> (PathBuf, Option<std::fs::File
     // (Opened `O_PATH`: nothing of it read, no wait on a pipe put at its
     // name; checked through what was opened, and started through it.
     // Astra, round 3: the open waited on such a pipe for ever.)
-    let pinned = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(&held)
-            .ok()
-            .filter(|f| f.metadata().is_ok_and(|m| m.is_file() && m.uid() == uid() && m.mode() & 0o111 != 0 && id == Some((m.dev(), m.ino()))))
-    };
+    let pinned = olo_files::file::open_path(&held, libc::O_PATH)
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file() && m.uid() == uid() && m.mode() & 0o111 != 0 && id == Some((m.dev(), m.ino()))));
     match pinned {
         Some(file) => {
             use std::os::fd::AsRawFd as _;

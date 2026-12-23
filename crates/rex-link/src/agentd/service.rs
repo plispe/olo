@@ -7438,13 +7438,13 @@ fn retired_as(effective_why: &str, saved: bool, clear_asked: bool, successor: Op
 /// at its name meanwhile (Astra, round 3: the file at the name by then was
 /// started, another than the one checked).
 fn successor_pinned(exe: &std::path::Path, at: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let refused = || "not a helper of this account's own (a program named olo-rex-link…, by its whole path)".to_owned();
     let named = exe.is_absolute() && exe.file_name().is_some_and(|n| n.to_string_lossy().starts_with("olo-rex-link"));
     if !named {
         return Err(refused());
     }
-    let pinned = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_CLOEXEC).open(at).map_err(|e| e.to_string())?;
+    let pinned = olo_files::file::open_path(at, libc::O_PATH).map_err(|e| e.to_string())?;
     let meta = pinned.metadata().map_err(|e| e.to_string())?;
     // SAFETY: geteuid has no preconditions.
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 || meta.uid() != unsafe { libc::geteuid() } {

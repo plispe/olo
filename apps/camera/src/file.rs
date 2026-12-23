@@ -49,7 +49,7 @@ fn identity(dir: &File, name: &CStr) -> Option<(libc::dev_t, libc::ino_t)> {
 
 impl Private {
     fn new(dir: &Path) -> io::Result<Private> {
-        let parent = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(dir)?;
+        let parent = olo_files::file::open_path(dir, libc::O_PATH | libc::O_DIRECTORY)?;
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         for n in 0..100u32 {
             let name = CString::new(format!(".olo-camera-{}-{unique:x}-{n}", std::process::id()))?;

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+olo-files.workspace = true
 # Every archive read and written in Rust, in process (Tracker's Compress
 # and Extract, Quick Look's look inside): zip (and its AES), tar with
 # gzip, bzip2, xz and zstd, 7-Zip (and its AES), RAR (read: RARLAB's own

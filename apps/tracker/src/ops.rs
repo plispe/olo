@@ -217,7 +217,6 @@ struct CheckedSource {
 }
 
 fn trash_sources(sources: &[PathBuf], trash: &Path, home: &Path) -> io::Result<Vec<CheckedSource>> {
-    use std::os::unix::fs::OpenOptionsExt;
 
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, olo_kit::words::tr("Choose separate items outside the Trash. Leave your home folder and folders that contain the Trash in place."));
     let disjoint = |a: &Path, b: &Path| !a.starts_with(b) && !b.starts_with(a);
@@ -238,7 +237,7 @@ fn trash_sources(sources: &[PathBuf], trash: &Path, home: &Path) -> io::Result<V
     let mut checked = Vec::with_capacity(sources.len());
     for p in sources {
         let leaf = p.file_name().ok_or_else(invalid)?;
-        let parent = sfs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(p.parent().ok_or_else(invalid)?)?;
+        let parent = olo_files::file::open_path(p.parent().ok_or_else(invalid)?, libc::O_PATH | libc::O_DIRECTORY)?;
         let handle = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
         let resolved = sfs::read_link(&handle)?;
         let actual = parent.metadata()?;
@@ -1091,7 +1090,6 @@ impl<'a, 'w> Moving<'a, 'w> {
     }
 
     fn publish_to_trash(&mut self, to: &Path) -> Result<File, fs::Moved> {
-        use std::os::unix::fs::OpenOptionsExt;
         let mut held = None;
         let from = self.from;
         let result = self.publish(to, |stage| {
@@ -1103,7 +1101,7 @@ impl<'a, 'w> Moving<'a, 'w> {
                     &child
                 }
             };
-            held = Some(sfs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(at)?);
+            held = Some(olo_files::file::open_path(at, libc::O_PATH | libc::O_NOFOLLOW)?);
             Ok(())
         });
         // A whole copy reached the Trash even if part of the source

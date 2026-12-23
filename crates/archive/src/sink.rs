@@ -52,7 +52,7 @@ fn plain(mode: u32) -> u32 {
 /// something else names too. A reader that wrote nothing there is an
 /// error.
 pub(crate) fn seal(path: &Path) -> io::Result<bool> {
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    let pinned = olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW)?;
     let m = pinned.metadata()?;
     if !m.is_file() || m.nlink() != 1 {
         return Ok(false);
@@ -329,7 +329,7 @@ fn folder(into: &Path) -> &Path {
 
 impl Stage {
     pub(crate) fn new(into: &Path) -> io::Result<Stage> {
-        let into = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(folder(into))?;
+        let into = olo_files::file::open_path(folder(into), libc::O_PATH | libc::O_DIRECTORY)?;
         let dir = tempfile::Builder::new().prefix(".olo-extracting-").permissions(Permissions::from_mode(0o700)).tempdir_in(crate::descriptor_path(&into))?;
         // (With the permissions any new folder gets: when several things
         // come out, this is the folder put in place.)
@@ -476,7 +476,7 @@ impl Walked {
     }
 
     pub(crate) fn with_source(&self, ctl: &Control, write: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result<()> {
-        let pinned = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&self.path)?;
+        let pinned = olo_files::file::open_path(&self.path, libc::O_PATH | libc::O_NOFOLLOW)?;
         self.check_file(&pinned)?;
         let mut file = crate::reopen_regular(&pinned)?;
         drop(pinned);

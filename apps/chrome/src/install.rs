@@ -306,7 +306,7 @@ fn lock_install(root: &Path) -> io::Result<fs::File> {
     let file = match fs::File::options().write(true).create_new(true).mode(0o600).open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let pinned = fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(&path)?;
+            let pinned = olo_files::file::open_path(&path, libc::O_PATH | libc::O_NOFOLLOW)?;
             if !pinned.metadata()?.is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }

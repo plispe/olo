@@ -218,10 +218,9 @@ fn modified_ms(st: &libc::stat) -> Option<i64> {
 
 impl Home {
     pub(crate) fn open(path: &Path) -> std::io::Result<Home> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         // (Home itself may be reached through a link, as `/home` is on some systems: it is
         // the account's own, and taken as it is; only what is in it is held to it.)
-        let fd: OwnedFd = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).open(path)?.into();
+        let fd: OwnedFd = olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY)?.into();
         let real = std::fs::canonicalize(path).ok().filter(|r| r != path);
         Ok(Home { fd: Arc::new(fd), path: path.to_owned(), real })
     }

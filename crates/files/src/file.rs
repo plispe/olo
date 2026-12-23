@@ -11,10 +11,31 @@ use std::{
     path::Path,
 };
 
+/// Open `path` with `flags`, which can include `O_PATH`. On musl
+/// `O_ACCMODE` includes `O_PATH`, and `OpenOptionsExt::custom_flags`
+/// drops those bits, so the standard library opens the file itself there:
+/// it waits on a FIFO and can start a device.
+pub fn open_path(path: impl AsRef<Path>, flags: libc::c_int) -> io::Result<File> {
+    let path = std::ffi::CString::new(path.as_ref().as_os_str().as_bytes())?;
+    loop {
+        // SAFETY: a NUL-terminated path. The flags create no file, so no
+        // mode is read.
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            // SAFETY: a descriptor just opened, owned by nothing else.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Open a regular file for reading, following symlinks. Pin its inode with
 /// `O_PATH` so checking its type cannot open a device or wait for a FIFO.
 pub fn open_regular(path: &Path) -> io::Result<File> {
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH).open(path)?;
+    let pinned = open_path(path, libc::O_PATH)?;
     if !pinned.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
     }
@@ -243,6 +264,19 @@ mod tests {
 
     thread_local! {
         pub(super) static RENAME_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Opened for reading, a FIFO with no writer would hold the caller.
+    #[test]
+    fn a_fifo_is_refused_without_waiting() {
+        let scratch = crate::test_dir::new("file-fifo-");
+        let path = scratch.path().join("pipe");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path in the test's own folder.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, refused) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(open_regular(&path).map(drop).map_err(|e| e.kind())));
+        assert_eq!(refused.recv_timeout(std::time::Duration::from_secs(20)), Ok(Err(io::ErrorKind::InvalidInput)), "the open waited on the FIFO");
     }
 
     #[test]

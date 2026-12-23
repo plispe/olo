@@ -621,7 +621,7 @@ fn file_error(path: &Path, error: std::io::Error) -> String {
 }
 
 fn open_source(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)
+    olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW)
 }
 
 fn held_path(file: &File) -> PathBuf {

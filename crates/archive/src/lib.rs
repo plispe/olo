@@ -420,7 +420,7 @@ pub fn list_file(file: &File, name: &Path, kind: Kind, password: Option<&str>, c
 
 fn open_regular(path: &Path) -> io::Result<File> {
     // O_PATH resolves the name before a readable open can reach a device.
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH).open(path)?;
+    let pinned = olo_files::file::open_path(path, libc::O_PATH)?;
     reopen_regular(&pinned)
 }
 
@@ -630,10 +630,10 @@ pub fn compress(sources: &[PathBuf], format: Format, dest: &Path, password: Opti
     ctl.total(walked.iter().map(|w| w.size).sum());
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Each temporary path drops before the descriptor it uses is closed.
-    let parent_dir = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(parent)?;
+    let parent_dir = olo_files::file::open_path(parent, libc::O_PATH | libc::O_DIRECTORY)?;
     let pinned_parent = descriptor_path(&parent_dir);
     let stage = tempfile::Builder::new().prefix(".olo-compress-").permissions(Permissions::from_mode(0o700)).tempdir_in(&pinned_parent)?;
-    let stage_dir = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(stage.path())?;
+    let stage_dir = olo_files::file::open_path(stage.path(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
     let partial = tempfile::TempPath::try_from_path(descriptor_path(&stage_dir).join("archive"))?;
     let file = File::create_new(&partial)?;
     let made = match format {

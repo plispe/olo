@@ -156,7 +156,7 @@ impl Folder {
     /// not list is written in too.)
     fn open(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt as _;
-        Self::held(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(path)?)
+        Self::held(olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY)?)
     }
 
     /// The folder `name` in it, never through a link.

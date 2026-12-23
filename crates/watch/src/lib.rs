@@ -828,7 +828,7 @@ impl State {
 /// another. With no handle (every descriptor in use), or no /proc,
 /// `d` is watched by path, which needs none, and no inode is said.
 fn add_watch(fd: &OwnedFd, d: &Path) -> Option<(i32, Option<(u64, u64)>)> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let watch = |path: &Path, mask: u32| -> std::io::Result<i32> {
         let c = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: valid fd and NUL-terminated path.
@@ -844,7 +844,7 @@ fn add_watch(fd: &OwnedFd, d: &Path) -> Option<(i32, Option<(u64, u64)>)> {
         // whose items went unheard once its mask was a file's.)
         watch(d, mask | libc::IN_MASK_ADD).map(|wd| (wd, None))
     };
-    let made = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(d) {
+    let made = match olo_files::file::open_path(d, libc::O_PATH) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
         Err(_) => by_path(),
         Ok(file) => file.metadata().and_then(|m| {

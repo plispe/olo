@@ -230,7 +230,7 @@ pub(crate) fn open_regular_file_io(path: &Path) -> io::Result<(File, Metadata)> 
 /// resolves the name without invoking a device's open routine.
 /// [`reopen_regular_file`] reads it.
 pub(crate) fn regular_entry(path: &Path) -> io::Result<(File, Metadata)> {
-    let entry = File::options().read(true).custom_flags(libc::O_PATH).open(path)?;
+    let entry = olo_files::file::open_path(path, libc::O_PATH)?;
     let metadata = entry.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, olo_kit_base::words::tr("This isn’t a file that can be shown.")));

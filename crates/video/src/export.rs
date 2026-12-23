@@ -300,11 +300,11 @@ fn split(dst: &Path) -> std::io::Result<(&Path, &std::ffi::OsStr)> {
 impl Hidden {
     /// Made in `folder`, a path [`split`] gave.
     fn in_folder(folder: &Path, ending: &str) -> std::io::Result<Hidden> {
-        use std::os::{fd::FromRawFd as _, unix::fs::OpenOptionsExt as _};
+        use std::os::fd::FromRawFd as _;
         // (Held, not read: a folder that can be written and searched but
         // not listed is opened too. Its descriptors are the export's
         // alone: none goes on to a program it starts.)
-        let dir: std::os::fd::OwnedFd = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).open(folder)?.into();
+        let dir: std::os::fd::OwnedFd = olo_files::file::open_path(folder, libc::O_PATH | libc::O_DIRECTORY)?.into();
         loop {
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
