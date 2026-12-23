@@ -8492,6 +8492,14 @@ for a 3-second `sleep`.
 * Never replace an installed binary by writing over it (install to a temporary
   name and rename, as `tools/install-session.sh` does).
 
+On Chimera Linux, run `bash tools/setup.sh --check` to check build
+prerequisites. It reads the local APK index and reports missing command
+and pkg-config providers, the pinned Rust toolchain and the musl Ghostty
+archive. It exits with status 1 if anything is missing. Fetch the Git LFS
+objects from the original repository (`git lfs pull upstream` in a fork
+with that remote). The check skips mold because only the GNU targets
+select it. Session setup and installation on Chimera are still pending.
+
 On a fresh Fedora machine (Fedora 44 or 45, x86_64 or aarch64,
 Workstation or atomic), `tools/setup.sh` says what it's on (the release,
 processor, memory, free space, graphics and login screen), installs what's

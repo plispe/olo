@@ -6,6 +6,7 @@
 #
 #   git clone https://github.com/benmyles/olo && cd olo && tools/setup.sh
 #
+# On Chimera, --check reports build prerequisites only. It never installs.
 # Run it as yourself; it asks for sudo when it needs root. It says what
 # machine it's on (Fedora's version, the processor, memory, graphics and
 # login screen), installs what Olo needs (the compilers and libraries it
@@ -97,6 +98,14 @@ have_it() {
         font:*) fc-list "${what//_/ }" family 2>/dev/null | grep -q . ;;
     esac
 }
+if [[ ${ID:-} == chimera ]]; then
+    if (( ! CHECK || MISSING_ONLY )) || [[ $TOOLBOX_WANTED != auto ]]; then
+        fail "On Chimera only tools/setup.sh --check is supported (build dependencies)."
+    fi
+    . tools/check-chimera.sh
+    check_chimera_build
+    exit 0
+fi
 # The packages missing here for what tools/needs.txt lists in the
 # sections named (all when none are).
 missing_here() {
