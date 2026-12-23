@@ -8507,8 +8507,8 @@ The first command downloads signed APKs, the pinned Rust nightly, the
 musl Ghostty archive, both DeepFilterNet models and the Dunes wallpapers
 into `target/chimera-local`.
 The build uses that directory for Cargo and the linker search path.
-It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc, Preferences and
-Terminal. The test starts a private headless desktop, sends text through
+It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc, Preferences,
+StyledEdit and Terminal. The test starts a private headless desktop, sends text through
 Terminal to its shell, takes a screenshot and stops the session. It prints
 the path to the screenshot. No step installs a login entry or updates the
 host's APK database. Use a short checkout path without spaces so the
@@ -8517,6 +8517,10 @@ session's Unix socket names fit.
 With Firefox installed, `bash tools/dev/chimera firefox` checks typing,
 the clipboard, popups, sizing, tiling and closing in a second private
 desktop. Firefox gets a new profile (`tools/dev/firefox-check`).
+
+`bash tools/dev/chimera tracker` checks Tracker the same way: opening a
+folder, copy, rename, the Trash, Undo and opening a file, on files in the
+desktop's own home (`tools/dev/tracker-check`).
 
 `bash tools/setup.sh --check` checks the current shell for the full
 workspace's build tools, including Zig. It does not inspect the private

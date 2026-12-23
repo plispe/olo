@@ -5,9 +5,10 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#19](https://github.com/plispe/olo/issues/19).** Externí klienti
-([#7](https://github.com/plispe/olo/issues/7)) i Firefox a správa oken
-([#8](https://github.com/plispe/olo/issues/8)) fungují, viz níže.
+**Pokračuj u [#20](https://github.com/plispe/olo/issues/20).** Externí klienti
+([#7](https://github.com/plispe/olo/issues/7)), Firefox a správa oken
+([#8](https://github.com/plispe/olo/issues/8)) i soubory v Trackeru
+([#19](https://github.com/plispe/olo/issues/19)) fungují, viz níže.
 
 ## Repozitář a pracovní postup
 
@@ -75,10 +76,20 @@ psaní, schránku i do Terminalu, popup, změnu velikosti, dlaždice, zvětšen�
 a zavření. Trvá asi 20 sekund. Chimerovský `timeout` čeká i na všechny potomky
 spuštěného programu, proto si kontrola hlídá čas sama. Olo podporuje jen Wayland.
 
+Příkaz `bash tools/dev/chimera tracker` ověří v soukromé domovské složce
+otevření složky, kopírování, přejmenování, koš, Undo a otevření souboru ve
+StyledEditu. Kontroluje také, že se nezměnil koš skutečného účtu.
+
 Na musl standardní knihovna zahodí `O_PATH` předané přes `custom_flags`. Soubory
 proto s `O_PATH` otevírej přes `olo_files::file::open_path`
 ([#22](https://github.com/plispe/olo/issues/22)). Testy balíčku `olo-armada-core`
 potřebují vyšší limit otevřených souborů, například `ulimit -n 4096`.
+Plánovač vláken nastavuj přes `olo_app::realtime::set_scheduler`, protože
+`sched_setscheduler` z musl vždy selže ([#23](https://github.com/plispe/olo/issues/23)).
+
+Celý workspace projde `cargo check` kromě `olo-rex-link-carried`, který
+potřebuje Zig. Test sandboxu v `olo-fuzz` hlásí falešný únik, když repozitář
+neleží v `~/src`.
 
 ## Co už prošlo a co zbývá
 
@@ -98,6 +109,6 @@ potřebují vyšší limit otevřených souborů, například `ulimit -n 4096`.
   následně ověř elogind, DRM, vstup a i915 (#10), přihlášení a návrat do
   GNOME (#12) a zamykání i uspání (#16).
 - [#5](https://github.com/plispe/olo/issues/5) sleduje aplikace a balení.
-  Zbývají zvuk (#13), portály (#14), síť (#15), operace v Trackeru (#19),
+  Zbývají zvuk (#13), portály (#14), síť (#15),
   ochrana před přepsáním musl sestavení při aktualizaci (#20) a cports (#17).
   Do vyřešení #20 používej pro tento port vlastní sestavení z větve.

@@ -8,11 +8,12 @@ olo-terminal built. `tools/dev/chimera firefox` starts one. Firefox gets
 a new profile in DIR and shows a local page that puts its state in the
 window title. Pictures go to DIR. Exits 1 if a check fails.
 """
-import os, re, runpy, signal, subprocess, sys, time
+import os, re, sys, time
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-NAME, DIR = sys.argv[1], os.environ["TSESSION_DIR"]
-T = runpy.run_path(os.path.join(HERE, "tsession"), run_name="tsession")
+from desktop_check import CTRL, DOWN, ENTER, ESC, SUPER, Desktop, wait
+
+D = Desktop(sys.argv[1])
+DIR = D.dir
 PAGE = """<!DOCTYPE html><meta charset=utf-8><title>start</title>
 <style>body{margin:20px}input,select{font:18px sans-serif;width:300px;height:40px;display:block;margin:0 0 20px}</style>
 <input id=a autofocus><input id=b><select id=s><option>one<option>two</select>
@@ -21,33 +22,10 @@ for(const e of [a,b,s])e.oninput=u;onresize=u;u()</script>"""
 PREFS = {"browser.aboutwelcome.enabled": "false", "browser.shell.checkDefaultBrowser": "false",
          "datareporting.policy.dataSubmissionEnabled": "false", "termsofuse.bypassNotification": "true",
          "browser.startup.homepage_override.mstone": '"ignore"'}
-CTRL, SUPER, ENTER, DOWN, ESC = 29, 125, 28, 108, 1
-failed = []
-
-
-def ts(*a):
-    subprocess.run([sys.executable, os.path.join(HERE, "tsession"), a[0], NAME, *a[1:]], check=True, stdout=subprocess.DEVNULL)
-
-
-def ipc(**request):
-    reply = T["ipc"](NAME, request)
-    if reply.get("type") == "error":
-        sys.exit(f"{request}: {reply}")
-    return reply
-
-
-def server_pid():
-    """The running app_server, which must outlast the whole check."""
-    log = open(os.path.join(DIR, "desks", NAME, "app_server.log")).read()
-    return re.findall(r"app_server started \(pid (\d+)\)", log)[-1]
-
-
-def windows():
-    return ipc(type="list_windows")["windows"]
 
 
 def firefox():
-    return next((w for w in windows() if "a=" in w["title"]), None)
+    return next((w for w in D.windows() if "a=" in w["title"]), None)
 
 
 def title():
@@ -57,13 +35,6 @@ def title():
 def inner():
     m = re.search(r";w=(\d+)x(\d+);", title())
     return m and (int(m[1]), int(m[2]))
-
-
-def wait(test, seconds=5):
-    end = time.monotonic() + seconds
-    while not (found := test()) and time.monotonic() < end:
-        time.sleep(0.05)
-    return found
 
 
 def settled():
@@ -79,27 +50,7 @@ def settled():
     return last[0]
 
 
-def check(what, ok, seen=""):
-    print("ok  " if ok else "FAIL", what, "" if ok else seen, flush=True)
-    if not ok:
-        failed.append(what)
-
-
-def key(*codes):
-    T["press"](NAME, list(codes))
-
-
-def click(x, y, button=0x110):
-    T["move"](NAME, x, y)
-    for pressed in (True, False):
-        T["synth"](NAME, [{"type": "button", "button": button, "pressed": pressed}])
-        time.sleep(0.05)
-    time.sleep(0.15)
-
-
 def main():
-    signal.alarm(80)  # Ends a run that hangs.
-    server = server_pid()
     profile, page = os.path.join(DIR, "profile"), os.path.join(DIR, "page.html")
     os.mkdir(profile)
     with open(page, "w") as f:
@@ -107,10 +58,10 @@ def main():
     with open(os.path.join(profile, "user.js"), "w") as f:
         f.writelines(f'user_pref("{k}", {v});\n' for k, v in PREFS.items())
     # (The private build's libraries are for Olo's own programs.)
-    ts("run", "MOZ_ENABLE_WAYLAND=1", "LD_LIBRARY_PATH=", "firefox", "--no-remote", "--profile", profile, "file://" + page)
+    D.ts("run", "MOZ_ENABLE_WAYLAND=1", "LD_LIBRARY_PATH=", "firefox", "--no-remote", "--profile", profile, "file://" + page)
     w = wait(firefox, 25)
     if not w:
-        sys.exit(f"Firefox opened no window: {windows()}")
+        sys.exit(f"Firefox opened no window: {D.windows()}")
     wid, pid = w["id"], w["pid"]
     wait(lambda: w["focused"] and inner())
     time.sleep(1)
@@ -119,72 +70,71 @@ def main():
     top = here["y"] + here["height"] - inner()[1]
     row = lambda n: (here["x"] + 150, top + 40 + 60 * n)
 
-    click(*row(0))
-    ts("type", "Hello Olo 42")
-    check("typing", wait(lambda: "a=Hello Olo 42;" in title()), title())
-    key(CTRL, 30), key(CTRL, 46)
-    click(*row(1))
-    key(CTRL, 47)
-    check("copy and paste in the page", wait(lambda: "b=Hello Olo 42;" in title()), title())
-    click(*row(2))
+    D.click(*row(0))
+    D.ts("type", "Hello Olo 42")
+    D.check("typing", wait(lambda: "a=Hello Olo 42;" in title()), title())
+    D.key(CTRL, 30), D.key(CTRL, 46)
+    D.click(*row(1))
+    D.key(CTRL, 47)
+    D.check("copy and paste in the page", wait(lambda: "b=Hello Olo 42;" in title()), title())
+    D.click(*row(2))
     time.sleep(0.5)
-    ts("shot", os.path.join(DIR, "popup.png"))
-    key(DOWN), key(ENTER)
-    check("a choice from a popup list", wait(lambda: "s=two;" in title()), title())
-    click(here["x"] + 400, here["y"] + 500, 0x111)
+    D.shot("popup.png")
+    D.key(DOWN), D.key(ENTER)
+    D.check("a choice from a popup list", wait(lambda: "s=two;" in title()), title())
+    D.click(here["x"] + 400, here["y"] + 500, 0x111)
     time.sleep(0.5)
-    ts("shot", os.path.join(DIR, "menu.png"))
-    key(ESC)
+    D.shot("menu.png")
+    D.key(ESC)
 
     if firefox()["zoomed"]:
-        ipc(type="toggle_zoom", id=wid)
+        D.ipc(type="toggle_zoom", id=wid)
         settled()
-    ipc(type="place", id=wid, frame={"x": 40, "y": 40, "width": 800, "height": 600})
+    D.ipc(type="place", id=wid, frame={"x": 40, "y": 40, "width": 800, "height": 600})
     frame = settled()
-    check("placed at 800x600", (frame["width"], frame["height"]) == (800, 600) and inner()[0] == 800, (frame, inner()))
+    D.check("placed at 800x600", (frame["width"], frame["height"]) == (800, 600) and inner()[0] == 800, (frame, inner()))
     right, bottom = frame["x"] + frame["width"], frame["y"] + frame["height"]
-    ts("drag", str(right + 2), str(bottom + 2), str(right + 102), str(bottom + 52))
+    D.ts("drag", str(right + 2), str(bottom + 2), str(right + 102), str(bottom + 52))
     grown = settled()
-    check("sized by its corner", abs(grown["width"] - 900) < 5 and abs(grown["height"] - 650) < 5 and inner()[0] == grown["width"], (grown, inner()))
+    D.check("sized by its corner", abs(grown["width"] - 900) < 5 and abs(grown["height"] - 650) < 5 and inner()[0] == grown["width"], (grown, inner()))
 
     pasted = os.path.join(DIR, "pasted")
-    ts("run", "olo-terminal", "-e", "/bin/sh", "-c", 'touch "$1.ready"; read -r x; echo "$x" > "$1"; sleep 60', "sh", pasted)
+    D.ts("run", "olo-terminal", "-e", "/bin/sh", "-c", 'touch "$1.ready"; read -r x; echo "$x" > "$1"; sleep 60', "sh", pasted)
     wait(lambda: os.path.exists(pasted + ".ready"), 10)
-    terminal = wait(lambda: next((x for x in windows() if x["id"] != wid and x["focused"]), None))
+    terminal = wait(lambda: next((x for x in D.windows() if x["id"] != wid and x["focused"]), None))
     time.sleep(0.3)
-    key(SUPER, 47)
+    D.key(SUPER, 47)
     time.sleep(0.3)
-    key(ENTER)
+    D.key(ENTER)
     got = wait(lambda: os.path.exists(pasted) and open(pasted).read().strip())
-    check("copied from Firefox, pasted in Terminal", got == "Hello Olo 42", got)
+    D.check("copied from Firefox, pasted in Terminal", got == "Hello Olo 42", got)
 
     halves = [{"id": wid, "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0}, {"id": terminal["id"], "x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0}]
-    ipc(type="arrange", windows=halves)
+    D.ipc(type="arrange", windows=halves)
     half = settled()
-    beside = next(x for x in windows() if x["id"] == terminal["id"])["frame"]
-    check("tiled beside Terminal", half["x"] + half["width"] <= beside["x"] and inner()[0] == half["width"], (half, beside, inner()))
-    ts("shot", os.path.join(DIR, "tiled.png"))
+    beside = next(x for x in D.windows() if x["id"] == terminal["id"])["frame"]
+    D.check("tiled beside Terminal", half["x"] + half["width"] <= beside["x"] and inner()[0] == half["width"], (half, beside, inner()))
+    D.shot("tiled.png")
     for tile in ("tile-right-third", "tile-top-left", "tile-bottom-right"):
-        ipc(type="run_shortcut", id=tile, window=wid)
+        D.ipc(type="run_shortcut", id=tile, window=wid)
         now = settled()
-        check(tile, now != half and inner()[0] == now["width"], (now, inner()))
+        D.check(tile, now != half and inner()[0] == now["width"], (now, inner()))
         half = now
-    ipc(type="toggle_zoom", id=wid)
-    check("zoomed", settled() != half and firefox()["zoomed"], firefox())
-    ipc(type="toggle_zoom", id=wid)
-    check("back from zoom", settled() == half, (half, settled()))
+    D.ipc(type="toggle_zoom", id=wid)
+    D.check("zoomed", settled() != half and firefox()["zoomed"], firefox())
+    D.ipc(type="toggle_zoom", id=wid)
+    D.check("back from zoom", settled() == half, (half, settled()))
 
-    ipc(type="close", id=wid)
-    check("closed", wait(lambda: not firefox(), 10))
+    D.ipc(type="close", id=wid)
+    D.check("closed", wait(lambda: not firefox(), 10))
     # (tsession doesn't reap it: a zombie has ended.)
     def ended():
         try:
             return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] == "Z"
         except OSError:
             return True
-    check("Firefox ended", wait(ended, 10), pid)
-    check("app_server never restarted", server_pid() == server)
-    sys.exit(1 if failed else 0)
+    D.check("Firefox ended", wait(ended, 10), pid)
+    D.finish()
 
 
 main()

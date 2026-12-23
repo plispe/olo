@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Tracker's file operations in a running tsession, in its private home.
+
+  TSESSION_DIR=DIR tracker-check NAME
+
+The session needs --session --shell, with olo-tracker and
+olo-styled-edit built. `tools/dev/chimera tracker` starts one. Checks
+opening a folder, copy and paste, a rename, the Trash, Undo and opening
+a file in StyledEdit, all on files it makes in the session's home. The
+account's own Trash must stay as it was. Exits 1 if a check fails.
+"""
+import os, sys, time
+
+from desktop_check import ENTER, SUPER, Desktop, wait
+
+D = Desktop(sys.argv[1])
+TEXT = "Olo on Chimera\n"
+
+
+def read(*path):
+    try:
+        with open(os.path.join(*path)) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def window(title):
+    return next((w for w in D.windows() if w["title"].startswith(title) and not w.get("settling")), None)
+
+
+def place(folder, name):
+    """Where the item `name` is in the window that shows `folder`."""
+    w = window(os.path.basename(folder))
+    for tree in D.app(w["pid"], tree=True) if w else []:
+        if tree.get("path") == folder:
+            for node in tree["nodes"]:
+                if node["role"] == "ListItem" and node.get("name") == name and not node.get("offscreen"):
+                    c = w["content"]
+                    return c["x"] + node["x"] + node["width"] / 2, c["y"] + node["y"] + node["height"] / 2
+    return None
+
+
+def item(folder, name, times=1):
+    at = wait(lambda: place(folder, name), 8)
+    if not at:
+        D.shot("missing.png")
+        sys.exit(f"no {name} in Tracker's window of {folder}")
+    D.click(*at, times=times)
+
+
+def invoke(folder, command):
+    w = window(os.path.basename(folder))
+    reply = D.app(w["pid"], invoke_in={"surface": w["surface"], "command": command})
+    if not reply.get("ok"):
+        D.check(command, False, reply)
+
+
+def main():
+    home, real = D.env["HOME"], os.path.expanduser("~")
+    if os.path.realpath(home) == os.path.realpath(real):
+        sys.exit("this session has the account's own home")
+    def trash_of(data):
+        return sorted(os.listdir(os.path.join(data, "Trash/files"))) if os.path.isdir(os.path.join(data, "Trash/files")) else []
+    own = trash_of(os.path.join(real, ".local/share"))
+    work, inner = os.path.join(home, "Work"), os.path.join(home, "Work", "Papers")
+    os.makedirs(inner)
+    with open(os.path.join(work, "notes.txt"), "w") as f:
+        f.write(TEXT)
+
+    D.ts("run", "olo-tracker", work)
+    D.check("a folder's window opens", wait(lambda: window("Work"), 15), D.windows())
+    # (In the column view, the default, Paste goes to the column in use.)
+    invoke(work, "view-icons")
+    item(work, "notes.txt")
+    invoke(work, "copy")
+    time.sleep(0.3)
+    item(work, "Papers", times=2)
+    D.check("a double-click goes into a folder", wait(lambda: window("Papers")), D.windows())
+    invoke(inner, "paste")
+    D.check("copy and paste", wait(lambda: read(inner, "notes.txt") == TEXT) and read(work, "notes.txt") == TEXT, os.listdir(inner))
+    invoke(inner, "parent")
+    D.check("Open Parent shows the folder it is in", wait(lambda: window("Work")), D.windows())
+
+    item(work, "notes.txt")
+    invoke(work, "rename")
+    time.sleep(0.3)
+    D.key(SUPER, 30)
+    D.ts("type", "chimera.txt")
+    D.key(ENTER)
+    D.check("rename", wait(lambda: read(work, "chimera.txt") == TEXT) and read(work, "notes.txt") is None, os.listdir(work))
+
+    item(work, "chimera.txt")
+    invoke(work, "trash")
+    trash = [os.path.join(d, "Trash", "files") for d in (D.env.get("XDG_DATA_HOME"), os.path.join(home, ".local/share")) if d]
+    gone = wait(lambda: read(work, "chimera.txt") is None)
+    D.check("move to the session's Trash", gone and any(read(t, "chimera.txt") == TEXT for t in trash), (os.listdir(work), trash))
+    D.shot("trashed.png")
+    invoke(work, "undo")
+    D.check("Undo puts it back", wait(lambda: read(work, "chimera.txt") == TEXT) and not any(read(t, "chimera.txt") for t in trash), os.listdir(work))
+
+    item(work, "chimera.txt", times=2)
+    editor = wait(lambda: next((w for w in D.windows() if "chimera.txt" in w["title"]), None), 10)
+    D.check("a double-click opens it in StyledEdit", editor and "styled" in editor["app_id"], D.windows())
+    time.sleep(0.5)
+    D.shot("opened.png")
+    D.check("the account's own Trash is as it was", trash_of(os.path.join(real, ".local/share")) == own)
+    D.finish()
+
+
+main()
