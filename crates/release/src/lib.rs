@@ -264,9 +264,25 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().tls_config(tls).max_redirects(10).user_agent("Olo").timeout_connect(Some(Duration::from_secs(30))).timeout_per_read(Some(Duration::from_secs(60))).build().into()
 }
 
-/// This computer's architecture, as release files are named.
+/// This computer's architecture, as release files are named:
+/// `x86_64`, or `x86_64-musl` where the C library is musl (Chimera),
+/// which can't run the programs made for glibc.
 pub fn arch() -> &'static str {
-    std::env::consts::ARCH
+    static ARCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ARCH.get_or_init(|| if musl_host() { format!("{}-musl", std::env::consts::ARCH) } else { std::env::consts::ARCH.to_owned() })
+}
+
+/// Whether this computer's C library is musl. A static build (what
+/// olo-rex-link puts on a host) runs on either, so it looks for the
+/// loaders. Fedora can have musl's beside its own.
+fn musl_host() -> bool {
+    let loader = |start: &str| std::fs::read_dir("/lib").is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(start)));
+    cfg!(target_env = "musl") && (!cfg!(target_feature = "crt-static") || (loader("ld-musl-") && !loader("ld-linux") && !Path::new("/lib64/ld-linux-x86-64.so.2").exists()))
+}
+
+/// Whether a release's file `name` is Olo itself for `arch`.
+fn is_archive_for(name: &str, arch: &str) -> bool {
+    name.starts_with("olo-") && name.ends_with(&format!("-{arch}.tar.zst")) && !name.contains("wallpapers")
 }
 
 /// The archive to install: `given` (a URL or a file, its `.sha256`
@@ -523,12 +539,11 @@ fn checksum_asset<'a>(assets: &'a [serde_json::Value], archive: &str) -> Option<
 }
 
 fn collect_listed(api: &str, published: &[&serde_json::Value]) -> Vec<Listed> {
-    let ending = format!("-{}.tar.zst", arch());
     let mut out: Vec<Listed> = published
         .iter()
         .filter_map(|r| {
             let assets = r["assets"].as_array()?;
-            let asset = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("olo-") && n.ends_with(&ending) && !n.contains("wallpapers")))?;
+            let asset = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| is_archive_for(n, arch())))?;
             let archive = asset["name"].as_str()?;
             let sums = checksum_asset(assets, archive)?;
             if !allowed_asset_url(api, asset["browser_download_url"].as_str()?) || !allowed_asset_url(api, sums["browser_download_url"].as_str()?) {
@@ -570,12 +585,11 @@ pub fn list_from(api: &str) -> Result<Vec<Listed>, String> {
 /// and its commit's time asked for from the API at `api`.
 fn release_of(api: &str, v: &serde_json::Value, repo: &str) -> Result<Release, String> {
     let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let ending = format!("-{}.tar.zst", arch());
     let raw_label = v["name"].as_str().filter(|t| !t.is_empty()).or(v["tag_name"].as_str()).unwrap_or("This release of Olo");
     let label = sanitize_text(raw_label, TITLE_MAX_CHARS);
     let archive = assets
         .iter()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("olo-") && n.ends_with(&ending) && !n.contains("wallpapers")))
+        .find(|a| a["name"].as_str().is_some_and(|n| is_archive_for(n, arch())))
         .ok_or_else(|| format!("{label} has nothing for {}", arch()))?;
     let name = archive["name"].as_str().unwrap_or_default().to_owned();
     let sums = checksum_asset(&assets, &name).ok_or_else(|| format!("{label} has no checksum for its archive"))?;
@@ -869,7 +883,36 @@ fn unpack_telling<'a>(archives: &[PathBuf], into: &Path, cancel: &AtomicBool, mu
     if !olo.join("bin/olo-session").is_file() {
         return Err("the archive has no Olo in it".into());
     }
+    if let Some(loader) = loader_of(&olo.join("bin/olo-session")).filter(|l| !l.exists()) {
+        return Err(format!("this Olo is made for another system: its programs need {}, which this computer doesn't have", loader.display()));
+    }
     Ok(olo)
+}
+
+/// The dynamic loader the 64-bit ELF program at `path` names (its C
+/// library's). None for a static program or a script.
+fn loader_of(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::{ffi::OsStrExt as _, fs::FileExt as _};
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 64];
+    file.read_exact_at(&mut head, 0).ok()?;
+    if !head.starts_with(b"\x7fELF\x02\x01") {
+        return None;
+    }
+    let half = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+    let long = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"));
+    let (table, size, count) = (long(&head, 32), half(54), half(56));
+    for n in 0..count {
+        let mut entry = [0u8; 56];
+        file.read_exact_at(&mut entry, table.checked_add(u64::from(n) * u64::from(size))?).ok()?;
+        // PT_INTERP: the loader's path, with its NUL.
+        if entry[..4] == 3u32.to_le_bytes() {
+            let mut name = vec![0u8; usize::try_from(long(&entry, 32)).ok().filter(|l| *l <= 4096)?];
+            file.read_exact_at(&mut name, long(&entry, 8)).ok()?;
+            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.split(|b| *b == 0).next()?)));
+        }
+    }
+    None
 }
 
 /// The version an unpacked Olo is.
@@ -1457,6 +1500,60 @@ mod tests {
         });
         assert!(second.join("bin/olo-session").is_file() && !first.join("bin").exists());
         assert_eq!(installed_in(&second).version.as_deref(), Some("9"));
+    }
+
+    /// A release may have an archive for each C library: only this
+    /// computer's own is taken.
+    #[test]
+    fn a_release_for_another_c_library_is_not_chosen() {
+        let (gnu, musl) = ("olo-2026.12.24-0123abcd-x86_64.tar.zst", "olo-2026.12.24-0123abcd-x86_64-musl.tar.zst");
+        assert!(is_archive_for(gnu, "x86_64") && !is_archive_for(musl, "x86_64"));
+        assert!(is_archive_for(musl, "x86_64-musl") && !is_archive_for(gnu, "x86_64-musl"));
+        assert_eq!(arch().ends_with("-musl"), cfg!(target_env = "musl"));
+        assert_eq!(loader_of(Path::new("/proc/self/exe")).is_some_and(|l| l.to_string_lossy().contains("musl")), cfg!(target_env = "musl"));
+    }
+
+    /// Programs that can't start here (a glibc Olo given on Chimera)
+    /// replace nothing, and an upgrade that stopped half way is finished
+    /// by the next one. Neither touches the person's settings.
+    #[test]
+    fn a_refused_or_interrupted_upgrade_keeps_a_working_olo() {
+        let scratch = utf8_scratch("release-refused-");
+        let (dir, prefix) = (scratch.path(), scratch.path().join("host"));
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("share/olo")).unwrap();
+        let settings = dir.join("config.json");
+        for (path, text) in [(prefix.join("bin/olo-session"), "old"), (prefix.join("share/olo/version"), "8\n"), (settings.clone(), "mine")] {
+            std::fs::write(path, text).unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(prefix.join(name)).unwrap_or_default();
+        let install = |session: &str| {
+            let name = "olo-9-x86_64.tar.zst";
+            let sum = archive_in(dir, name, &[("olo/VERSION", "9\n", 0o644), ("olo/bin/olo-session", session, 0o755), ("olo/bin/olo-tracker", "new", 0o755)]);
+            std::fs::write(dir.join(format!("{name}.sha256")), format!("{sum}  {name}\n")).unwrap();
+            let ask = Install { from: Some(dir.join(name).to_str().unwrap().to_owned()), ..Default::default() };
+            install_with(&prefix, &ask, &dir.join("cache"), &AtomicBool::new(false), &mut |_, _, _| {})
+        };
+        // The least of an ELF program: its header, one PT_INTERP, a path.
+        let loader = "/nowhere/ld-linux-x86-64.so.2\0";
+        let mut elf = [0u8; 120];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        for (at, value) in [(32, 64), (54, 56), (56, 1), (64, 3), (72, 120), (96, loader.len() as u8)] {
+            elf[at] = value;
+        }
+        let refused = install(&(std::str::from_utf8(&elf).unwrap().to_owned() + loader)).unwrap_err();
+        assert!(refused.contains("/nowhere/ld-linux-x86-64.so.2"), "{refused}");
+        assert_eq!((read("bin/olo-session").as_str(), read("share/olo/version").as_str()), ("old", "8\n"));
+        assert!(!prefix.join("bin/olo-tracker").exists());
+
+        // A folder in a program's place stops it part way.
+        std::fs::create_dir_all(prefix.join("bin/olo-tracker/in the way")).unwrap();
+        install("new").unwrap_err();
+        assert_eq!(read("share/olo/version"), "8\n", "recorded an upgrade that didn't finish");
+        std::fs::remove_dir_all(prefix.join("bin/olo-tracker")).unwrap();
+        assert_eq!(install("new").unwrap().1, "9");
+        assert_eq!((read("bin/olo-session").as_str(), read("bin/olo-tracker").as_str(), read("share/olo/version").as_str()), ("new", "new", "9\n"));
+        assert_eq!(std::fs::read_to_string(settings).unwrap(), "mine");
     }
 
     /// An archive given to an install is the giver's to keep, in the cache

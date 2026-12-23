@@ -8522,6 +8522,12 @@ desktop. Firefox gets a new profile (`tools/dev/firefox-check`).
 folder, copy, rename, the Trash, Undo and opening a file, on files in the
 desktop's own home (`tools/dev/tracker-check`).
 
+Release archives for musl end in `ARCH-musl.tar.zst`. An Olo on Chimera
+takes only those (`olo_release::arch`), and no install puts programs in
+place whose dynamic loader this computer doesn't have. With only glibc
+archives in a release, Deskbar has no upgrade to offer. To follow a build
+of your own, choose its folder in Preferences ▸ About.
+
 `bash tools/setup.sh --check` checks the current shell for the full
 workspace's build tools, including Zig. It does not inspect the private
 build directory. The headless subset above does not require Zig.

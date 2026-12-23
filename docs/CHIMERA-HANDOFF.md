@@ -5,7 +5,7 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#20](https://github.com/plispe/olo/issues/20).** Externí klienti
+**Pokračuj u [#18](https://github.com/plispe/olo/issues/18).** Externí klienti
 ([#7](https://github.com/plispe/olo/issues/7)), Firefox a správa oken
 ([#8](https://github.com/plispe/olo/issues/8)) i soubory v Trackeru
 ([#19](https://github.com/plispe/olo/issues/19)) fungují, viz níže.
@@ -109,6 +109,6 @@ neleží v `~/src`.
   následně ověř elogind, DRM, vstup a i915 (#10), přihlášení a návrat do
   GNOME (#12) a zamykání i uspání (#16).
 - [#5](https://github.com/plispe/olo/issues/5) sleduje aplikace a balení.
-  Zbývají zvuk (#13), portály (#14), síť (#15),
-  ochrana před přepsáním musl sestavení při aktualizaci (#20) a cports (#17).
-  Do vyřešení #20 používej pro tento port vlastní sestavení z větve.
+  Zbývají zvuk (#13), portály (#14), síť (#15) a cports (#17).
+  Aktualizace na musl přijme jen archiv `olo-VERZE-ARCH-musl.tar.zst` (#20).
+  Takové vydání zatím neexistuje, proto používej vlastní sestavení z větve.

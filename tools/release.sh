@@ -6,7 +6,8 @@
 #   tools/release.sh [OUT]     (default OUT: target/dist)
 #
 # Writes, for this machine's architecture (x86_64 or aarch64):
-#   olo-VERSION-ARCH.tar.zst         Olo itself (zstd -19 --long=27)
+#   olo-VERSION-ARCH.tar.zst         Olo itself (zstd -19 --long=27);
+#                                    ARCH-musl where the C library is musl
 #   olo-wallpapers-VERSION.tar.zst   the wallpapers for any architecture
 #   olo-VERSION-ARCH.tar.zst.sha256  SHA-256 checksums of both archives
 #   olo-VERSION-ARCH.tar.zst.sha512  SHA-512 checksums of both archives
@@ -46,6 +47,10 @@ set -eu
 cd "$(dirname "$0")/.."
 OUT=${1:-target/dist}
 ARCH=$(uname -m)
+# Olo's own archive also names the C library where it's musl's, so an
+# upgrade never takes the other kind (olo_release::arch).
+LIBC=
+[ -e "/lib/ld-musl-$ARCH.so.1" ] && [ ! -e "/lib64/ld-linux-x86-64.so.2" ] && [ ! -e "/lib/ld-linux-aarch64.so.1" ] && LIBC=-musl
 VERSION="${OLO_RELEASE_VERSION:-$(date -u +%Y.%m.%d)-$(git rev-parse --short=8 HEAD)}"
 case "$VERSION" in '' | [!a-zA-Z0-9]* | *[!a-zA-Z0-9._-]*) echo "Invalid release name" >&2; exit 1 ;; esac
 if [ -x target/release/olo-armada ]; then
@@ -137,7 +142,7 @@ cp LICENSE "$STAGE/olo/LICENSE"
         passt/0001-splice-close.patch passt/GPL-2.0-or-later.txt passt/splice.c passt/replay \
         "$patches"
 )
-BUNDLE="olo-$VERSION-$ARCH.tar.zst"
+BUNDLE="olo-$VERSION-$ARCH$LIBC.tar.zst"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --sort=name -cf - olo | zstd -q -19 --long=27 -T0 -o "$OUT/$BUNDLE" -f
 # (The pictures are compressed already: packed fast.)
 WALLPAPERS="olo-wallpapers-$VERSION.tar.zst"
