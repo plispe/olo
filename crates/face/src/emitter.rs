@@ -51,7 +51,7 @@ fn query(fd: &OwnedFd, unit: u8, selector: u8, q: u8, data: &mut [u8]) -> io::Re
     }
     let mut x = Query { unit, selector, query: q, size: data.len() as u16, data: data.as_mut_ptr() };
     // SAFETY: the struct the request names, its data `size` long.
-    let r = unsafe { libc::ioctl(fd.as_raw_fd(), UVCIOC_CTRL_QUERY, &mut x as *mut Query) };
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), UVCIOC_CTRL_QUERY as _, &mut x as *mut Query) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 

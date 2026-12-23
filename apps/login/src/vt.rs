@@ -15,8 +15,8 @@ pub fn activate(n: u32) {
             eprintln!("olo-login: /dev/tty0: {}", std::io::Error::last_os_error());
             return;
         }
-        libc::ioctl(fd, VT_ACTIVATE, n as libc::c_ulong);
-        libc::ioctl(fd, VT_WAITACTIVE, n as libc::c_ulong);
+        libc::ioctl(fd, VT_ACTIVATE as _, n as libc::c_ulong);
+        libc::ioctl(fd, VT_WAITACTIVE as _, n as libc::c_ulong);
         libc::close(fd);
     }
 }

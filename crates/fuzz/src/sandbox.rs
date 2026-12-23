@@ -332,6 +332,8 @@ fn bind_ro(src: &Path, dst: &Path) -> Result<(), String> {
     if unsafe { libc::statvfs(c(dst).as_ptr(), &mut st) } != 0 {
         return Err(err("statvfs", dst));
     }
+    // (statfs(2)'s number. The libc crate has none for musl.)
+    const ST_RELATIME: libc::c_ulong = 0x1000;
     let f = st.f_flag;
     let mut keep: libc::c_ulong = 0;
     for (st_flag, ms) in [
@@ -340,7 +342,7 @@ fn bind_ro(src: &Path, dst: &Path) -> Result<(), String> {
         (libc::ST_NOEXEC, libc::MS_NOEXEC),
         (libc::ST_NOATIME, libc::MS_NOATIME),
         (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-        (libc::ST_RELATIME, libc::MS_RELATIME),
+        (ST_RELATIME, libc::MS_RELATIME),
     ] {
         if f & st_flag != 0 {
             keep |= ms;

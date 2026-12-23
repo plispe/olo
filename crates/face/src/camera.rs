@@ -36,7 +36,7 @@ const GREY: u32 = u32::from_le_bytes(*b"GREY");
 fn ioctl(fd: &OwnedFd, req: libc::c_ulong, buf: &mut [u8]) -> io::Result<()> {
     loop {
         // SAFETY: `buf` is the size the request's number says.
-        let r = unsafe { libc::ioctl(fd.as_raw_fd(), req, buf.as_mut_ptr()) };
+        let r = unsafe { libc::ioctl(fd.as_raw_fd(), req as _, buf.as_mut_ptr()) };
         if r >= 0 {
             return Ok(());
         }
