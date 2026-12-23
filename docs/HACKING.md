@@ -8506,7 +8506,7 @@ The first command downloads signed APKs, the pinned Rust nightly, the
 musl Ghostty archive, both DeepFilterNet models and the Dunes wallpapers
 into `target/chimera-local`.
 The build uses that directory for Cargo and the linker search path.
-It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc and
+It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc, Preferences and
 Terminal. The test starts a private headless desktop, sends text through
 Terminal to its shell, takes a screenshot and stops the session. It prints
 the path to the screenshot. No step installs a login entry or updates the
