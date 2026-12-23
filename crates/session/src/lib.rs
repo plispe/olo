@@ -1089,8 +1089,9 @@ impl Session {
         run_file(format!("olo-{}-proxied", self.display))
     }
 
-    /// Put olo-wlproxy on the session's socket, if it isn't there.
-    fn start_proxy(&mut self) {
+    /// Put olo-wlproxy on the session's socket, if it isn't there. False
+    /// if it can't be started: the next app_server takes the socket.
+    fn start_proxy(&mut self) -> bool {
         if self.no_proxy {
             if let Some((_, _, child)) = self.proxy.take()
                 && child.pid > 0
@@ -1098,7 +1099,7 @@ impl Session {
                 // SAFETY: signalling our own child.
                 unsafe { libc::kill(child.pid, libc::SIGTERM) };
             }
-            return;
+            return false;
         }
         if self.proxy.is_none() {
             let bind = |p: &Path| {
@@ -1113,21 +1114,35 @@ impl Session {
                 (Err(e), _) | (_, Err(e)) => {
                     log(format!("could not make the proxy's sockets ({e}); programs connect to app_server directly"));
                     self.no_proxy = true;
-                    return;
+                    return false;
                 }
             }
         }
         let upstream = self.proxied_path();
         let fd = self.wayland.as_raw_fd();
-        let Some((_, _, child)) = &mut self.proxy else { return };
+        let Some((_, _, child)) = &mut self.proxy else { return false };
         if child.pid > 0 {
-            return;
+            return true;
         }
         set_cloexec(fd, false);
-        child.pid = spawn(&child.argv, &[("OLO_WAYLAND_FD", fd.to_string().into()), ("OLO_WAYLAND_UPSTREAM", upstream.into_os_string())]).unwrap_or(0);
+        let pid = spawn(&child.argv, &[("OLO_WAYLAND_FD", fd.to_string().into()), ("OLO_WAYLAND_UPSTREAM", upstream.into_os_string())]);
         set_cloexec(fd, true);
+        let Some(pid) = pid else {
+            // Nothing would accept on the session's socket, and a program
+            // connecting to it would wait forever.
+            log("app_server takes the Wayland socket itself, without olo-wlproxy");
+            self.no_proxy = true;
+            self.proxy = None;
+            for path in [self.direct_path(), self.proxied_path()] {
+                let _ = std::fs::remove_file(path);
+            }
+            self.own_files();
+            return false;
+        };
+        child.pid = pid;
         self.proxy_binary = proxy_binary();
-        log(format!("olo-wlproxy started (pid {})", child.pid));
+        log(format!("olo-wlproxy started (pid {pid})"));
+        true
     }
 
     /// Renew the proxy if its program was upgraded since it started.
@@ -1172,7 +1187,12 @@ impl Session {
             self.retired.push(old);
         }
         log(format!("{why}: a new olo-wlproxy takes new programs; the old one (pid {old}) keeps those it has"));
-        self.start_proxy();
+        if !self.start_proxy() {
+            // The running app_server listens only behind the proxy. Its
+            // reload waits for `run`, as a reload can be what got us here.
+            // SAFETY: a signal to ourselves, blocked until `wait_signal`.
+            unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+        }
     }
 
     fn run(mut self) -> ! {
@@ -1906,11 +1926,11 @@ impl Session {
                     continue;
                 }
                 log(format!("olo-wlproxy exited ({}); other programs lost their windows", describe(status)));
-                if note_crash(c, Instant::now()) {
-                    self.start_proxy();
-                } else {
+                if !note_crash(c, Instant::now()) {
                     log("olo-wlproxy keeps exiting; app_server takes the socket itself from now on");
                     self.no_proxy = true;
+                }
+                if !self.start_proxy() {
                     self.reload();
                 }
             } else if let Some(i) = self.shell.iter().position(|c| c.pid == pid) {

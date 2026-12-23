@@ -8121,7 +8121,8 @@ for a 3-second `sleep`.
   160–200 after. Set `OLO_WLPROXY_DEBUG=1` for
   the session (`tsession` passes it on) to log every replayed request. Set
   `OLO_NO_WAYLAND_PROXY=1` to have app_server take `wayland-N` itself.
-  If the proxy keeps crashing, the session does that on its own.
+  If the proxy keeps crashing or can't be started, the session does that
+  on its own.
 * **Moving a program — or one window of it — to another app_server**
   (an agent screen's, or from one to the person's): each proxy listens on
   `$XDG_RUNTIME_DIR/olo-wlproxy-PID.sock` (`wlproxy/src/control.rs`, a

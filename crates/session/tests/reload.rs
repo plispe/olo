@@ -1,5 +1,6 @@
 //! A services request must reach the session even while its main thread
-//! is waiting for the old window server to exit.
+//! is waiting for the old window server to exit. Programs must reach the
+//! window server when olo-wlproxy can't be started.
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -111,6 +112,13 @@ fn server(reader: &mut BufReader<UnixStream>) -> i32 {
 }
 
 fn with_session(check: impl FnOnce(&mut Session) + Send + 'static) {
+    let no_proxy = |_: &std::path::Path, session: &mut Command| {
+        session.env("OLO_NO_WAYLAND_PROXY", "1");
+    };
+    with_prepared_session(no_proxy, check);
+}
+
+fn with_prepared_session(prepare: impl FnOnce(&std::path::Path, &mut Command), check: impl FnOnce(&mut Session) + Send + 'static) {
     let dir = test_dir::with_limit("reload-", 107 - "/olo-session-wayland-256.sock".len());
     let home = dir.path();
     // Give the real session a stand-in for its sibling olo-app-server.
@@ -126,7 +134,8 @@ fn with_session(check: impl FnOnce(&mut Session) + Send + 'static) {
     fs::set_permissions(server, fs::Permissions::from_mode(0o700)).unwrap();
     // The priority lookup starts D-Bus workers even if the bus is down.
     let bus = format!("unix:path={}/bus", home.display());
-    let mut child = Command::new(session)
+    let mut command = Command::new(session);
+    command
         .args(["--headless", "1280x800", "--no-shell"])
         .env_clear()
         .env("HOME", home)
@@ -134,11 +143,10 @@ fn with_session(check: impl FnOnce(&mut Session) + Send + 'static) {
         .env("XDG_RUNTIME_DIR", home)
         .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-        .env("OLO_NO_WAYLAND_PROXY", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped());
+    prepare(home, &mut command);
+    let mut child = command.spawn().unwrap();
     drop(preparing);
     let pid = child.id() as i32;
     let gate = child.stdin.take().unwrap();
@@ -178,6 +186,49 @@ fn services_during_reload_report_the_replacement_server() {
         assert!(exposed.is_empty(), "session threads left signals unblocked: {exposed:?}");
         sent.unwrap();
         assert_eq!(server(&mut BufReader::new(request)), s.server);
+    });
+}
+
+/// The window server listens on the socket programs connect to.
+fn assert_public_socket(s: &Session) {
+    let environ = fs::read(format!("/proc/{}/environ", s.server)).unwrap();
+    let fd = environ.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"OLO_WAYLAND_FD=")).expect("a Wayland socket");
+    let link = fs::read_link(format!("/proc/{}/fd/{}", s.server, std::str::from_utf8(fd).unwrap())).unwrap();
+    let inode = link.to_str().unwrap().trim_start_matches("socket:[").trim_end_matches(']');
+    let sockets = fs::read_to_string("/proc/net/unix").unwrap();
+    let path = sockets.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|l| l.get(6) == Some(&inode)).and_then(|l| l.get(7).copied());
+    assert_eq!(path, s.home.join(&s.display).to_str(), "programs connecting to the session wait forever");
+}
+
+#[test]
+fn a_missing_proxy_leaves_the_public_socket_to_the_window_server() {
+    // PATH: never an installed olo-wlproxy.
+    let missing = |home: &std::path::Path, session: &mut Command| {
+        session.env("PATH", home);
+    };
+    with_prepared_session(missing, |s| assert_public_socket(s));
+}
+
+#[test]
+fn a_proxy_that_cannot_be_started_again_gives_the_public_socket_to_a_new_server() {
+    let proxy = |home: &std::path::Path, session: &mut Command| {
+        let program = home.join("olo-wlproxy");
+        fs::write(&program, "#!/bin/sh\necho $$ > \"$HOME/pid\"\nexec /usr/bin/sleep 120\n").unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+        session.env("PATH", home);
+    };
+    with_prepared_session(proxy, |s| {
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(s.home.join("pid")).ok().and_then(|p| p.trim_end().parse::<i32>().ok()) {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        fs::remove_file(s.home.join("olo-wlproxy")).unwrap();
+        // SAFETY: the stand-in proxy, which the session has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        s.replacement();
+        assert_public_socket(s);
     });
 }
 
