@@ -8522,6 +8522,10 @@ desktop. Firefox gets a new profile (`tools/dev/firefox-check`).
 folder, copy, rename, the Trash, Undo and opening a file, on files in the
 desktop's own home (`tools/dev/tracker-check`).
 
+`bash tools/dev/chimera audio` checks sound on a private sound server
+(`tools/dev/pw-sandbox`): choosing an output, its volume, mute, and that
+the start-up sound reaches it.
+
 Release archives for musl end in `ARCH-musl.tar.zst`. An Olo on Chimera
 takes only those (`olo_release::arch`), and no install puts programs in
 place whose dynamic loader this computer doesn't have. With only glibc

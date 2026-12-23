@@ -8,8 +8,8 @@ cd "$(dirname "$0")/../.."
     exit 1
 }
 case ${1:-} in
-    prepare|build|test|firefox|tracker|dinit) ;;
-    *) echo "Usage: bash tools/dev/chimera prepare|build|test|firefox|tracker|dinit" >&2; exit 2 ;;
+    prepare|build|test|firefox|tracker|dinit|audio) ;;
+    *) echo "Usage: bash tools/dev/chimera prepare|build|test|firefox|tracker|dinit|audio" >&2; exit 2 ;;
 esac
 root=$PWD/target/chimera-local
 export CARGO_HOME=$root/cargo RUSTUP_HOME=$root/rustup TMPDIR=$root/tmp
@@ -99,6 +99,34 @@ case $1 in
         scratch=$(mktemp -d "$root/dinit.XXXXXX")
         echo "Logs: $scratch/home"
         exec tools/dev/dinit-check "$CARGO_TARGET_DIR/debug" "$scratch" ;;
+    audio)
+        cargo build --locked -p olo-notifications
+        # A sound server of its own, without devices or the network.
+        pw=$(mktemp -d /var/tmp/olo-audio.XXXXXX)
+        tools/dev/pw-sandbox "$pw" start
+        trap 'tools/dev/pw-sandbox "$pw" stop; rm -rf -- "$pw"' EXIT
+        # Cargo's output lands in the usual place, so only what runs is moved.
+        test=$(cargo test --locked -p olo-system --lib --no-run --message-format=json | /usr/bin/python3 -I -c '
+import json, sys
+print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')
+        eval "$(tools/dev/pw-sandbox "$pw" env)"
+        "$test" --ignored --exact audio::output_tests::live_output_choice_volume_and_mute
+        # What an Olo program plays reaches the output. (The start-up sound
+        # plays at 25%, which is a 64th of the samples' size: 256.)
+        pw-record -P '{ stream.capture.sink = true }' --target speakers "$pw/heard.wav" &
+        recorder=$!
+        sleep 0.5
+        # (The player's library reads PULSE_RUNTIME_PATH another way. A login
+        # sets only XDG_RUNTIME_DIR.)
+        env -u PULSE_RUNTIME_PATH "$CARGO_TARGET_DIR/debug/olo-notifications" --startup-sound
+        kill -INT "$recorder"
+        wait "$recorder" || true
+        /usr/bin/python3 -I -c '
+import array, sys, wave
+heard = array.array("h", wave.open(sys.argv[1]).readframes(-1))
+peak = max(map(abs, heard), default=0)
+print(f"the start-up sound peaked at {peak} of 32767")
+sys.exit(peak < 100)' "$pw/heard.wav" ;;
     firefox|tracker)
         TSESSION_DIR=$(mktemp -d "$root/session.XXXXXX")
         export TSESSION_DIR

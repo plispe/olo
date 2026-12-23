@@ -1140,6 +1140,41 @@ mod no_output_tests {
 }
 
 #[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    /// Another output chosen, turned down, muted and taken away, as the
+    /// sound server then says (`tools/dev/chimera audio` runs it).
+    #[test]
+    #[ignore = "live: a private sound server (tools/dev/pw-sandbox)"]
+    fn live_output_choice_volume_and_mute() {
+        sandbox().unwrap();
+        let name = "olo-test-headphones";
+        let first = devices_raw().unwrap().default_device(Kind::Output).expect("an output").name.clone();
+        add_output(name, "Test Headphones").unwrap();
+        let mut streams = Streams::open().unwrap();
+        let mut becomes = |level: f32, muted: bool| {
+            let told = streams.until(MADE_WITHIN, |s| Ok(s.default_volume()? == Volume { level, muted }));
+            told.unwrap_or_else(|e| panic!("{level} {muted}: {e}, {:?}", volume()));
+        };
+        make_default_output_for_now(name).unwrap();
+        set_default(Kind::Output, name).unwrap();
+        let chosen = devices_raw().unwrap().default_device(Kind::Output).unwrap().clone();
+        assert_eq!((chosen.name.as_str(), chosen.description.as_str()), (name, "Test Headphones"));
+        set_device_volume(Kind::Output, name, 0.25, chosen.channels).unwrap();
+        becomes(0.25, false);
+        set_device_muted(Kind::Output, name, true).unwrap();
+        becomes(0.25, true);
+        toggle_mute().unwrap();
+        becomes(0.25, false);
+        let other = devices_raw().unwrap().outputs.into_iter().find(|o| o.name == first).unwrap();
+        assert!(!other.volume.muted && other.volume.level > 0.25, "the other output changed too: {other:?}");
+        remove_output(name).unwrap();
+        make_default_output_for_now(&first).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod listening_tests {
     /// The apps recording, as a sound server says them
     /// (`OLO_LISTEN_SECONDS=N cargo test -p olo-system listening_live --
