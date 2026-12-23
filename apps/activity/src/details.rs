@@ -237,8 +237,7 @@ pub fn affinity(pid: i32) -> Option<Vec<usize>> {
 }
 
 fn policy(pid: i32) -> String {
-    // SAFETY: sched_getscheduler takes a pid and has no memory effects.
-    match unsafe { libc::sched_getscheduler(pid) } {
+    match olo_xdg::realtime::scheduler(pid) {
         libc::SCHED_OTHER => "Normal",
         libc::SCHED_BATCH => "Batch",
         libc::SCHED_IDLE => "Idle",
@@ -362,8 +361,7 @@ mod tests {
         assert!(d.affinity.as_ref().is_some_and(|a| !a.is_empty()));
         // (Whatever it runs as: cargo, kept long busy, may be lowered to
         // Batch by Olo's supervisor, and its tests with it.)
-        // SAFETY: sched_getscheduler on ourselves.
-        let ours = match unsafe { libc::sched_getscheduler(0) } {
+        let ours = match olo_xdg::realtime::scheduler(0) {
             libc::SCHED_BATCH => "Batch",
             libc::SCHED_IDLE => "Idle",
             _ => "Normal",

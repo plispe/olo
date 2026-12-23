@@ -41,13 +41,8 @@ fn ioprio_set(tid: i32, class: i32, level: i32) -> bool {
 /// without privilege take off (EPERM), so set without it a marked thread
 /// was neither lowered nor, lowered before it was marked, put back.
 fn policy(tid: i32, policy: i32) -> bool {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: sched_getscheduler only reads; sched_setscheduler on one
-    // of our own threads.
-    unsafe {
-        let mark = libc::sched_getscheduler(tid).max(0) & libc::SCHED_RESET_ON_FORK;
-        libc::sched_setscheduler(tid, policy | mark, &param) == 0
-    }
+    let mark = olo_xdg::realtime::scheduler(tid).max(0) & libc::SCHED_RESET_ON_FORK;
+    olo_xdg::realtime::set_scheduler(tid, policy | mark, 0) == 0
 }
 
 fn nice_of(tid: i32) -> Option<i32> {
@@ -109,8 +104,7 @@ pub fn unit_lowerable(unit: &str) -> bool {
 pub fn restore(pid: i32) {
     for tid in threads(pid) {
         // (Only what was lowered: one made realtime since stays so.)
-        // SAFETY: sched_getscheduler only reads.
-        if unsafe { libc::sched_getscheduler(tid) } & !libc::SCHED_RESET_ON_FORK == libc::SCHED_BATCH {
+        if olo_xdg::realtime::scheduler(tid) & !libc::SCHED_RESET_ON_FORK == libc::SCHED_BATCH {
             policy(tid, libc::SCHED_OTHER);
         }
         ioprio_set(tid, IOPRIO_CLASS_BE, 4);
@@ -125,8 +119,7 @@ mod tests {
     /// leaves it without privilege, so there is no lowering to batch and
     /// no putting back to see.
     fn idle() -> bool {
-        // SAFETY: sched_getscheduler only reads.
-        unsafe { libc::sched_getscheduler(0) & !libc::SCHED_RESET_ON_FORK == libc::SCHED_IDLE }
+        olo_xdg::realtime::scheduler(0) & !libc::SCHED_RESET_ON_FORK == libc::SCHED_IDLE
     }
 
     #[test]
@@ -139,11 +132,10 @@ mod tests {
         let before = lower(pid, 12).expect("not lowered");
         assert_eq!(before, nice_of(pid).map(|_| before).unwrap());
         assert_eq!(nice_of(pid), Some(12.max(before)));
-        // SAFETY: plain sched_getscheduler.
-        assert_eq!(unsafe { libc::sched_getscheduler(pid) }, libc::SCHED_BATCH);
+        assert_eq!(olo_xdg::realtime::scheduler(pid), libc::SCHED_BATCH);
         restore(pid);
         // SAFETY: as above.
-        assert_eq!(unsafe { libc::sched_getscheduler(pid) }, libc::SCHED_OTHER);
+        assert_eq!(olo_xdg::realtime::scheduler(pid), libc::SCHED_OTHER);
     }
 
     /// A marked thread (a window's looper: SCHED_RESET_ON_FORK on its
@@ -154,17 +146,14 @@ mod tests {
             return;
         }
         std::thread::spawn(|| {
-            let param = libc::sched_param { sched_priority: 0 };
-            // SAFETY: plain scheduler calls on this thread; setting the
-            // mark needs no privilege.
-            unsafe {
-                let me = libc::gettid();
-                assert_eq!(libc::sched_setscheduler(me, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, &param), 0);
-                assert!(policy(me, libc::SCHED_BATCH));
-                assert_eq!(libc::sched_getscheduler(me), libc::SCHED_BATCH | libc::SCHED_RESET_ON_FORK);
-                assert!(policy(me, libc::SCHED_OTHER));
-                assert_eq!(libc::sched_getscheduler(me), libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
-            }
+            // SAFETY: gettid has no preconditions.
+            let me = unsafe { libc::gettid() };
+            // (Setting the mark needs no privilege.)
+            assert_eq!(olo_xdg::realtime::set_scheduler(me, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0), 0);
+            assert!(policy(me, libc::SCHED_BATCH));
+            assert_eq!(olo_xdg::realtime::scheduler(me), libc::SCHED_BATCH | libc::SCHED_RESET_ON_FORK);
+            assert!(policy(me, libc::SCHED_OTHER));
+            assert_eq!(olo_xdg::realtime::scheduler(me), libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
         })
         .join()
         .unwrap();

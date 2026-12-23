@@ -556,9 +556,7 @@ fn set_priority(p: Priority) {
     for tid in tids {
         // SAFETY: setting scheduling/I/O priority of our own threads.
         unsafe {
-            let mut param: libc::sched_param = std::mem::zeroed();
-            param.sched_priority = 0;
-            let _ = libc::sched_setscheduler(tid, policy, &param);
+            let _ = olo_xdg::realtime::set_scheduler(tid, policy, 0);
             if let Some(n) = nice {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, n);
             }

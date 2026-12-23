@@ -100,14 +100,9 @@ extern "C" fn on_xcpu(_: libc::c_int) {
 /// ([`marked`]), not those (Agent Screens' export, encoding video,
 /// 2026-11-15). Realtime already (made so with the flag), left as it is.
 fn mark(tid: i32) {
-    // SAFETY: sched_getscheduler only reads.
-    let policy = unsafe { libc::sched_getscheduler(tid) };
+    let policy = scheduler(tid);
     if matches!(policy, libc::SCHED_OTHER | libc::SCHED_BATCH | libc::SCHED_IDLE) {
-        let param = normal_priority();
-        // SAFETY: sched_setscheduler reads `param`; setting the flag on a
-        // thread of our own (never clearing it) needs no privilege, and the
-        // same class keeps the thread's nice.
-        unsafe { libc::sched_setscheduler(tid, policy | libc::SCHED_RESET_ON_FORK, &param) };
+        set_scheduler(tid, policy | libc::SCHED_RESET_ON_FORK, 0);
     }
 }
 
@@ -115,16 +110,14 @@ fn mark(tid: i32) {
 /// registered thread's flag, see `mark`; one made realtime has it too). Read by app_server before it makes another program's threads
 /// realtime.
 pub fn marked(tid: i32) -> bool {
-    // SAFETY: sched_getscheduler only reads.
-    let policy = unsafe { libc::sched_getscheduler(tid) };
+    let policy = scheduler(tid);
     policy >= 0 && policy & libc::SCHED_RESET_ON_FORK != 0
 }
 
 /// Whether thread `tid` runs realtime (SCHED_FIFO or SCHED_RR; the
 /// SCHED_RESET_ON_FORK it's made with comes back OR'd in).
 pub fn is_realtime(tid: i32) -> bool {
-    // SAFETY: sched_getscheduler only reads (one system call).
-    realtime_policy(unsafe { libc::sched_getscheduler(tid) })
+    realtime_policy(scheduler(tid))
 }
 
 fn realtime_policy(policy: libc::c_int) -> bool {
@@ -185,16 +178,28 @@ pub fn forget(tid: i32) {
     }
 }
 
+/// Thread `tid`'s scheduling class and flags, or -1 (0: this thread).
+/// A system call: musl's `sched_getscheduler` always fails (ENOSYS).
+pub fn scheduler(tid: i32) -> libc::c_int {
+    // SAFETY: sched_getscheduler reads no memory of ours.
+    unsafe { libc::syscall(libc::SYS_sched_getscheduler, tid) as libc::c_int }
+}
+
+/// Set thread `tid`'s scheduling class and priority (0: this thread): 0,
+/// or -1 with `errno`. A system call, as [`scheduler`] is. The kernel's
+/// `sched_param` is the priority alone; musl's has more fields.
+pub fn set_scheduler(tid: i32, policy: libc::c_int, priority: libc::c_int) -> libc::c_int {
+    // SAFETY: the kernel only reads `priority`, alive for the call.
+    unsafe { libc::syscall(libc::SYS_sched_setscheduler, tid, policy, &raw const priority) as libc::c_int }
+}
+
 /// Thread `tid` back to the normal class, its nice as it was (a thread
 /// ending, or a window whose program no longer has the keyboard: never
 /// for running long). With SCHED_RESET_ON_FORK, the mark it keeps: the
 /// kernel refuses (EPERM) an unprivileged caller that would clear it. Any
 /// thread of the caller's user (app_server puts back a window's looper).
 pub fn demote(tid: i32) -> bool {
-    let param = normal_priority();
-    // SAFETY: sched_setscheduler reads `param`; lowering a thread of our
-    // own user to the normal class needs no privilege.
-    unsafe { libc::sched_setscheduler(tid, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, &param) == 0 }
+    set_scheduler(tid, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, 0) == 0
 }
 
 /// The threads registered, and their priorities.
@@ -258,16 +263,6 @@ pub fn guarded(pid: u32) -> bool {
         let (soft, hard) = (n.next().and_then(|v| v.parse::<u64>().ok()), n.next().and_then(|v| v.parse::<u64>().ok()));
         (soft, hard) == (Some(STUCK_LIMIT_US), Some(HARD_LIMIT_US))
     })
-}
-
-/// A `sched_param` of priority nothing, whatever else the C library's
-/// has in it (musl's has four more fields than glibc's: the pool's
-/// program for Rex hosts is built for musl, with this crate under it).
-fn normal_priority() -> libc::sched_param {
-    // SAFETY: `sched_param` is integers alone; all nothing is a value of it.
-    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
-    param.sched_priority = 0;
-    param
 }
 
 #[cfg(test)]
@@ -342,26 +337,20 @@ mod tests {
     #[test]
     fn a_batch_thread_is_marked_in_its_class() {
         std::thread::spawn(|| {
-            let param = normal_priority();
             let me = tid();
-            // SAFETY: sched_setscheduler reads `param`, for this thread;
-            // sched_getscheduler only reads.
             // (Batch, unless the tests themselves run in the idle class,
             // which nothing leaves without privilege: then that one.)
-            let class = unsafe {
-                libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
-                libc::sched_getscheduler(me)
-            };
+            set_scheduler(0, libc::SCHED_BATCH, 0);
+            let class = scheduler(me);
             assert!(matches!(class, libc::SCHED_BATCH | libc::SCHED_IDLE), "{class}");
             assert!(!marked(me));
             register_self(4).unwrap();
-            // SAFETY: sched_getscheduler only reads.
-            assert_eq!(unsafe { libc::sched_getscheduler(me) }, class | libc::SCHED_RESET_ON_FORK);
+            assert_eq!(scheduler(me), class | libc::SCHED_RESET_ON_FORK);
             assert!(marked(me) && !is_realtime(me));
             if class == libc::SCHED_BATCH {
                 assert!(demote(me));
                 // SAFETY: as above.
-                assert_eq!(unsafe { libc::sched_getscheduler(me) }, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
+                assert_eq!(scheduler(me), libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK);
             }
             forget(me);
         })

@@ -1089,8 +1089,7 @@ fn set_priority(p: Priority) -> bool {
     for tid in tids {
         // SAFETY: plain syscalls on our own threads.
         unsafe {
-            let param = libc::sched_param { sched_priority: 0 };
-            if libc::sched_setscheduler(tid, policy, &param) != 0 {
+            if olo_xdg::realtime::set_scheduler(tid, policy, 0) != 0 {
                 ok = false;
             }
             if let Some(n) = nice
