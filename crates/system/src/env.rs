@@ -127,6 +127,11 @@ pub fn reload_bus_services() -> Result<()> {
     bus::call::<_, ()>(bus::session()?, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig", &())
 }
 
+/// The process that has `name` on the session bus. Starts nothing.
+pub fn session_bus_owner(name: &str) -> Option<u32> {
+    bus::call(bus::session().ok()?, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", &(name,)).ok()
+}
+
 /// Whether the user's systemd unit `name` is active or on its way
 /// (`activating`, `reloading`).
 pub fn user_unit_active(name: &str) -> bool {

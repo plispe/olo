@@ -8528,6 +8528,20 @@ place whose dynamic loader this computer doesn't have. With only glibc
 archives in a release, Deskbar has no upgrade to offer. To follow a build
 of your own, choose its folder in Preferences ▸ About.
 
+`bash tools/dev/chimera dinit` starts olo-session as a login does, under
+Chimera's own turnstile script, dinit and D-Bus, in a `bwrap` sandbox
+with a headless app_server (`tools/dev/dinit-check`, about three seconds).
+D-Bus passes the session's environment on to dinit, whose
+`graphical.target` starts when it sees `WAYLAND_DISPLAY`. Without systemd,
+olo-session has the bus start xdg-desktop-portal through
+`olo-session portal-frontend`, with a folder holding only Olo's portal
+configuration, and ends the portals of a session that is over.
+
+`tools/chimera-session check` names what a login on this computer would
+miss. Its `install` puts a release build in `~/.local/opt/olo` and an
+entry beside GNOME's on the login screen, and `uninstall` removes both.
+Try either with `--dry-run`, or in a staging folder with `--root`.
+
 `bash tools/setup.sh --check` checks the current shell for the full
 workspace's build tools, including Zig. It does not inspect the private
 build directory. The headless subset above does not require Zig.

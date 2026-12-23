@@ -1,0 +1,157 @@
+#!/usr/bin/python3
+"""Olo's login under Chimera's own dinit and D-Bus, in a sandbox.
+
+  dinit-check BUILD SCRATCH     (tools/dev/chimera dinit)
+
+bwrap gives it a /run, /home, /dev, processes and network of its own, so
+the desktop and services of whoever runs it are never touched. In there
+turnstile's script starts the user's services as a login does, and
+olo-session starts as the login screen starts it, only with a headless
+app_server in place of the graphics card and without its shell. Checks
+what services started on demand are told, a second session on another
+display, the desktop portals, and that logging out leaves other services
+running. Exits 1 if a check fails.
+"""
+import fcntl, json, os, pathlib, shutil, signal, subprocess, sys, time
+
+RUN = pathlib.Path(f"/run/user/{os.getuid()}")
+HOME = pathlib.Path(os.path.expanduser("~"))
+PORTAL = "org.freedesktop.portal.Desktop"
+failed = []
+
+
+def outside(build, scratch):
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    build, home = pathlib.Path(build).resolve(), pathlib.Path(scratch).resolve() / "home"
+    (home / "bin").mkdir(parents=True)
+    for name in ("olo-session", "olo-wlproxy"):
+        shutil.copy2(build / name, home / "bin")
+    server = home / "bin/olo-app-server"
+    server.write_text(f"#!/bin/sh\nexec '{build}/olo-app-server' --headless 1280x800\n")
+    server.chmod(0o755)
+    keep = ["PATH", "LD_LIBRARY_PATH", "OLO_DATA"]
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.update(HOME=str(HOME), USER=os.environ.get("USER", "olo"), XDG_RUNTIME_DIR=str(RUN), OLO_HEADLESS_RENDERER="software",
+               LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
+    os.execvp("bwrap", ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
+                        "--dir", str(RUN), "--chmod", "0700", str(RUN), "--tmpfs", "/home", "--bind", str(home), str(HOME),
+                        "--ro-bind", str(repo), str(repo), "--unshare-pid", "--unshare-net", "--unshare-ipc", "--die-with-parent", "--clearenv",
+                        *(w for k, v in env.items() for w in ("--setenv", k, v)), "--chdir", "/", sys.executable, "-I", str(pathlib.Path(__file__).resolve()), "--inside"])
+
+
+def sh(*command):
+    done = subprocess.run(command, capture_output=True, text=True, timeout=20)
+    return (done.stdout + done.stderr).strip()
+
+
+def wait(test, seconds=10):
+    end = time.monotonic() + seconds
+    while not (found := test()) and time.monotonic() < end:
+        time.sleep(0.05)
+    return found
+
+
+def check(what, ok, seen=""):
+    print("ok  " if ok else "FAIL", what, "" if ok else seen, flush=True)
+    if not ok:
+        failed.append(what)
+
+
+def environ(pid):
+    return dict(v.split("=", 1) for v in open(f"/proc/{pid}/environ").read().split("\0") if "=" in v)
+
+
+def owner(name, start=False):
+    """The environment of who has `name` on the bus, started if `start`."""
+    ask = ["dbus-send", "--session", "--print-reply=literal", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus"]
+    if start:
+        sh(*ask, "org.freedesktop.DBus.StartServiceByName", f"string:{name}", "uint32:0")
+    said = sh(*ask, "org.freedesktop.DBus.GetConnectionUnixProcessID", f"string:{name}").split()
+    return (int(said[1]), environ(said[1])) if said[:1] == ["uint32"] else (None, {})
+
+
+def service(name):
+    """dinit's state of `name` and its process."""
+    lines = dict(l.strip().split(": ", 1) for l in sh("dinitctl", "status", name).splitlines() if ": " in l)
+    return lines.get("State"), lines.get("Process ID")
+
+
+def probe():
+    """What a program the bus starts now is told."""
+    told = HOME / "probe.json"
+    told.unlink(missing_ok=True)
+    sh("dbus-send", "--session", "--dest=org.olo.Probe", "/", "org.olo.Probe.Wake")
+    wait(told.exists, 5)
+    return json.loads(told.read_text()) if told.exists() else {}
+
+
+def session(number):
+    log = HOME / f"session{number}.log"
+    child = subprocess.Popen([HOME / "bin/olo-session", "--tty-udev", "--no-shell"], stdout=open(log, "w"), stderr=subprocess.STDOUT)
+    said = wait(lambda: [l for l in log.read_text().splitlines() if "WAYLAND_DISPLAY=" in l])
+    display = said[0].split("WAYLAND_DISPLAY=")[1].split()[0]
+    told = wait(lambda: (e := probe()).get("WAYLAND_DISPLAY") == display and e) or probe()
+    check(f"session {number}: a service started on demand is on {display}", told.get("WAYLAND_DISPLAY") == display, told)
+    check("  and told of Olo", told.get("OLO_SOCKET", "").endswith(f"olo-{display}.sock") and told.get("XDG_CURRENT_DESKTOP", "").startswith("Olo"), told)
+    lines = subprocess.run(["wayland-info"], env={**os.environ, "WAYLAND_DISPLAY": told.get("WAYLAND_DISPLAY", "none")}, capture_output=True, text=True, timeout=10).stdout
+    check("  and can connect", "wl_compositor" in lines, lines[:200])
+    # (Named once the session has set the portals up.)
+    wait(lambda: "portal-frontend" in (RUN / f"dbus-1/services/{PORTAL}.service").read_text() if (RUN / f"dbus-1/services/{PORTAL}.service").exists() else False)
+    time.sleep(0.5)
+    pid, env = owner(PORTAL, start=True)
+    check("  the portal is on it, for Olo alone", (env.get("WAYLAND_DISPLAY"), env.get("XDG_CURRENT_DESKTOP")) == (display, "Olo"), env)
+    others = {d: owner(f"org.freedesktop.impl.portal.desktop.{d}") for d in ("gnome", "gtk")}
+    check("  and none of GNOME's or GTK's portals", not any(p for p, _ in others.values()), others)
+    child.terminate()
+    check("  it ends when asked", child.wait(20) == 0, child.returncode)
+    check("  its portal ends with it", wait(lambda: not pathlib.Path(f"/proc/{pid}").exists(), 5))
+
+
+def inside():
+    # The sandbox ends with this process, whatever still runs in it.
+    signal.alarm(80)
+    dinit, boot = HOME / ".config/dinit.d", HOME / ".config/dinit.d/boot.d"
+    for d in (RUN / "dinit", RUN / "dbus-1/services", boot):
+        d.mkdir(parents=True)
+    os.mkfifo(RUN / "ready")
+    program = HOME / "probe"
+    program.write_text("#!/usr/bin/python3 -I\nimport json, os\nh = os.path.expanduser('~/probe')\n"
+                       "open(h + '.new', 'w').write(json.dumps(dict(os.environ)))\nos.rename(h + '.new', h + '.json')\n"
+                       # (Failed, so the bus starts it afresh for the next call.)
+                       "os._exit(1)\n")
+    program.chmod(0o755)
+    (RUN / "dbus-1/services/org.olo.Probe.service").write_text(f"[D-BUS Service]\nName=org.olo.Probe\nExec={program}\n")
+    for name, more in (("other", ""), ("graphical-app", "depends-on = graphical.target\n")):
+        (dinit / name).write_text(f"type = process\ncommand = /usr/bin/sleep 1000\n{more}")
+        (boot / name).symlink_to(f"../{name}")
+    subprocess.Popen(["/usr/lib/turnstile/dinit", "run", RUN / "ready", RUN / "dinit", "/etc/turnstile"],
+                     stdout=open(HOME / "dinit.log", "w"), stderr=subprocess.STDOUT)
+    os.environ["DINIT_SOCKET_PATH"] = open(RUN / "ready").read().strip("\0\n ")
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={RUN}/bus"
+    sh("dinitctl", "start", "login.target")
+    kept = ["dbus-daemon", "pipewire", "wireplumber", "other"]
+    before = wait(lambda: (s := {n: service(n) for n in kept}) and all(v[0] == "STARTED" for v in s.values()) and s)
+    check("the user's services start without a desktop", before and service("graphical.target")[0] != "STARTED", sh("dinitctl", "list"))
+
+    # A portal another desktop's session left on the bus.
+    left = subprocess.Popen(["/usr/lib/xdg-desktop-portal"], env={**os.environ, "WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "GNOME"},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait(lambda: owner(PORTAL)[0] == left.pid)
+    session(1)
+    check("an earlier desktop's portal was ended", left.poll() is not None)
+    check("dinit's graphical.target started, and what waits for it", service("graphical-app")[0] == "STARTED", sh("dinitctl", "list"))
+    # The next session can't have the same display.
+    lock = open(RUN / "wayland-1.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    session(2)
+    after = {n: service(n) for n in kept}
+    check("logging out left the other services running", after == before, (before, after))
+    portal = RUN / f"dbus-1/services/{PORTAL}.service"
+    check("the portal's name is the system's again", "Exec" not in portal.read_text(), portal.read_text())
+    sys.exit(1 if failed else 0)
+
+
+if sys.argv[1:] == ["--inside"]:
+    inside()
+else:
+    outside(*sys.argv[1:])

@@ -5,7 +5,7 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#18](https://github.com/plispe/olo/issues/18).** Externí klienti
+**Pokračuj u [#14](https://github.com/plispe/olo/issues/14).** Externí klienti
 ([#7](https://github.com/plispe/olo/issues/7)), Firefox a správa oken
 ([#8](https://github.com/plispe/olo/issues/8)) i soubory v Trackeru
 ([#19](https://github.com/plispe/olo/issues/19)) fungují, viz níže.
@@ -102,10 +102,11 @@ neleží v `~/src`.
   a [#3](https://github.com/plispe/olo/issues/3) obsahují výsledky auditu,
   překladu a prvních testů. Zůstávají otevřené. Před uzavřením porovnej
   výsledky s popisem každého úkolu.
-- [#4](https://github.com/plispe/olo/issues/4) sleduje přihlášení. Olo už
-  bez systemd předá prostředí D-Bus a vynechá uživatelské jednotky systemd.
-  Ověř dinit a aktivaci služeb (#9), připrav kontrolu před přihlášením (#18)
-  a vratnou instalaci GDM (#11) nejprve do testovacího adresáře. S uživatelem
+- [#4](https://github.com/plispe/olo/issues/4) sleduje přihlášení. Předání
+  prostředí službám pod dinit a D-Bus (#9) ověřuje `bash tools/dev/chimera dinit`
+  v izolovaném prostředí. Připravenost hlásí `tools/chimera-session check` (#18),
+  instalaci a odebrání zajišťuje `install` a `uninstall` (#11). Na hostiteli chybí
+  balíček `libseat`, bez něj se kompozitor z GDM nespustí. S uživatelem
   následně ověř elogind, DRM, vstup a i915 (#10), přihlášení a návrat do
   GNOME (#12) a zamykání i uspání (#16).
 - [#5](https://github.com/plispe/olo/issues/5) sleduje aplikace a balení.

@@ -248,6 +248,9 @@ pub fn run() {
             signal_session(libc::SIGUSR2)
         }
         Some("quit") => signal_session(libc::SIGTERM),
+        // What the bus starts for the portal's name where there is no
+        // systemd (`graphical::PORTAL`).
+        Some("portal-frontend") => graphical::portal_frontend(),
         // Its services (Preferences ▸ Services, for people and agents
         // alike): the list, and one restarted, stopped or started.
         Some("services" | "restart" | "stop" | "start") => std::process::exit(services::command(&args)),

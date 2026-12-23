@@ -115,17 +115,21 @@ pub fn start(address: &str, program: &Path) -> Option<Bus> {
 /// session's).
 pub const PORTAL_FRONTEND_ENV: (&str, &str) = ("XDG_CURRENT_DESKTOP", "Olo");
 
+/// xdg-desktop-portal, where it's installed.
+pub fn portal_frontend() -> Option<std::path::PathBuf> {
+    ["/usr/libexec", "/usr/lib"].iter().map(|d| Path::new(d).join("xdg-desktop-portal")).find(|p| p.exists())
+}
+
 /// The services a screen with a bus of its own runs on it: Olo's
 /// notification centre and portal backend (each told the bus, as they
 /// otherwise serve only a real session), and xdg-desktop-portal in front
 /// of the portal, where it's installed.
 pub fn services(address: &str) -> Vec<Vec<String>> {
     let mut out = vec![vec!["olo-notifications".to_owned(), "--bus".to_owned(), address.to_owned()], vec!["olo-portal".to_owned(), "--bus".to_owned(), address.to_owned()]];
-    let found = |name: &str| ["/usr/libexec", "/usr/lib"].iter().map(|d| std::path::Path::new(d).join(name)).find(|p| p.exists());
     // (Olo's backend serves every interface the screen's programs ask
     // for, Settings too: the frontend is told the desktop is Olo alone,
     // `PORTAL_FRONTEND_ENV`, as a real session's is.)
-    if let Some(frontend) = found("xdg-desktop-portal") {
+    if let Some(frontend) = portal_frontend() {
         out.push(vec![frontend.display().to_string()]);
     }
     out

@@ -349,6 +349,15 @@ pub fn start() {
     {
         log(format!("could not restart xdg-desktop-portal: {e}"));
     }
+    if !systemd {
+        if let Some(bin) = crate::exe().parent()
+            && name(&PORTAL, bin, &crate::runtime_dir()) == Some(true)
+        {
+            reload_bus();
+        }
+        let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        end_portals(|theirs| written.portals || theirs != Some(display.as_str()));
+    }
     if let Some(bin) = crate::exe().parent() {
         take_dconf(bin, &crate::runtime_dir(), systemd);
         name_file_manager(bin, &crate::runtime_dir());
@@ -388,6 +397,49 @@ const DCONF: Service = Service { name: "ca.desrt.dconf", program: "olo-dconf", a
 /// manager for it, GNOME's Files on Fedora, which then kept it. Tracker
 /// started so (`--file-manager`) answers without a window of its own.
 const FILE_MANAGER: Service = Service { name: "org.freedesktop.FileManager1", program: "olo-tracker", args: &["--file-manager"] };
+
+/// xdg-desktop-portal told that the desktop is Olo alone, where there is no
+/// systemd for [`PORTAL_DROP_IN`] (Chimera's dinit): the bus starts it
+/// through [`portal_frontend`].
+const PORTAL: Service = Service { name: "org.freedesktop.portal.Desktop", program: "olo-session", args: &["portal-frontend"] };
+
+/// Become xdg-desktop-portal, which reads Olo's configuration and backends
+/// from a folder with nothing else in it. Of the usual folders it reads
+/// every one's: Chimera's own `portals.conf` (`default=*`) had it start
+/// GNOME's and GTK's backends for Settings.
+pub fn portal_frontend() -> ! {
+    use std::os::unix::process::CommandExt as _;
+    let dir = crate::runtime_dir().join("olo/portals");
+    for (file, text) in [("olo-portals.conf", PORTALS), ("olo.portal", OLO_PORTAL), ("olo-secrets.portal", OLO_SECRETS_PORTAL)] {
+        if let Err(e) = put(&dir.join(file), text) {
+            log(format!("could not write {}: {e}", dir.join(file).display()));
+        }
+    }
+    let (key, desktop) = crate::own_bus::PORTAL_FRONTEND_ENV;
+    match crate::own_bus::portal_frontend() {
+        Some(program) => log(format!("{}: {}", program.display(), std::process::Command::new(&program).env(key, desktop).env("XDG_DESKTOP_PORTAL_DIR", dir).exec())),
+        None => log("xdg-desktop-portal isn't installed"),
+    }
+    std::process::exit(127);
+}
+
+/// End the portals running on the session bus whose display (None: not
+/// told one) `which` picks. The user's bus outlives a session while
+/// another login or lingering keeps it, and without systemd nothing ends
+/// what it started with the session: the next one was served by a portal
+/// on a display that was gone. The bus starts them again when asked.
+fn end_portals(which: impl Fn(Option<&str>) -> bool) {
+    for name in [PORTAL.name, "org.freedesktop.impl.portal.desktop.gnome", "org.freedesktop.impl.portal.desktop.gtk"] {
+        let Some(pid) = olo_system::env::session_bus_owner(name) else { continue };
+        let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { continue };
+        let display = env.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"WAYLAND_DISPLAY=")).and_then(|v| std::str::from_utf8(v).ok());
+        if pid > 1 && which(display) {
+            log(format!("ending {name} (pid {pid}, on {})", display.unwrap_or("no display")));
+            // SAFETY: a signal to the process that has the name.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+    }
+}
 
 /// Name Tracker for [`FILE_MANAGER`]. After the session's environment is
 /// exported, so a Tracker D-Bus starts finds the session's display.
@@ -499,7 +551,7 @@ fn step_down() {
         log(format!("could not empty {}: {e}", olo_xdg::session::real_session_file().display()));
     }
     let runtime = crate::runtime_dir();
-    let services = || [&DCONF, &FILE_MANAGER, &KEYRING].into_iter().chain(&PROMPTERS);
+    let services = || [&DCONF, &FILE_MANAGER, &KEYRING, &PORTAL].into_iter().chain(&PROMPTERS);
     // (Before the look at the other's mark. Where that one ends now too, it
     // empties its mark before it looks at these files: one of the two sees
     // that the other has ended.)
@@ -533,7 +585,8 @@ pub fn stop() {
     step_down();
     let _ = std::fs::remove_file(crate::runtime_dir().join(olo_xdg::legacy::OLD).join("gtk-4.0.css"));
     if !olo_system::env::has_systemd_user_manager().unwrap_or(false) {
-        return;
+        let display = std::env::var("WAYLAND_DISPLAY").ok();
+        return end_portals(|theirs| theirs.is_some() && theirs == display.as_deref());
     }
     if let Err(e) = olo_system::env::start_unit(TARGET, false) {
         log(format!("could not stop {TARGET}: {e}"));
