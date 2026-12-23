@@ -37,7 +37,7 @@ prepare() (
         freetype-devel harfbuzz-devel fontconfig-devel xz-devel bzip2-devel pipewire-devel \
         elfutils-devel zstd-devel libexpat-devel pcre2-devel glib-devel libpng-devel \
         brotli-devel libevdev-devel libwacom-devel elogind-devel libxml2-devel \
-        libpciaccess-devel linux-headers graphite2-devel
+        libpciaccess-devel linux-headers graphite2-devel wayland-utils
     mkdir "$work/sys"
     apk extract --no-chown --destination "$work/sys" "$work"/*.apk
     # Development symlinks refer to versioned libraries on the host.
@@ -93,7 +93,7 @@ case $1 in
     build)
         builder=cargo
         if command -v jato >/dev/null; then builder=jato; fi
-        "$builder" build --locked -p app_server -p olo-bus -p olo-session -p olo-deskbar \
+        "$builder" build --locked -p app_server -p olo-bus -p olo-session -p olo-wlproxy -p olo-deskbar \
             -p olo-tracker -p olo-deskcalc -p olo-terminal -p olo-preferences ;;
     test)
         TSESSION_DIR=$(mktemp -d "$root/session.XXXXXX")
@@ -101,6 +101,27 @@ case $1 in
         ts() { /usr/bin/python3 tools/dev/tsession "$@"; }
         ts start port 2560x1600 --session --shell --owner "$$"
         trap 'ts stop port' EXIT
+        # A client from outside Olo connects to the session's public socket.
+        # Without olo-wlproxy behind it, wayland-info waited forever (#7).
+        log=$TSESSION_DIR/desks/port/app_server.log
+        proxy=$(sed -n 's/.*olo-wlproxy started (pid \([0-9]*\)).*/\1/p' "$log" | tail -n 1)
+        if [[ ! $(readlink "/proc/${proxy:-0}/exe") -ef $CARGO_TARGET_DIR/debug/olo-wlproxy ]]; then
+            echo "olo-wlproxy is not running; see $log" >&2
+            exit 1
+        fi
+        ts run port /bin/sh -c 'timeout 5 wayland-info > "$1" 2>&1; echo "$? $WAYLAND_DISPLAY" > "$1.exit"' \
+            sh "$TSESSION_DIR/wayland-info"
+        for i in {1..80}; do
+            [[ -s $TSESSION_DIR/wayland-info.exit ]] && break
+            sleep 0.1
+        done
+        read -r status display < "$TSESSION_DIR/wayland-info.exit"
+        if [[ $status != 0 || $display != wayland-* ]]; then
+            echo "wayland-info exited with $status on $display; see $TSESSION_DIR/wayland-info" >&2
+            exit 1
+        fi
+        grep -F "'wl_compositor'" "$TSESSION_DIR/wayland-info"
+        grep -F "'xdg_wm_base'" "$TSESSION_DIR/wayland-info"
         ts run port "$CARGO_TARGET_DIR/debug/olo-terminal" -e /bin/sh -c \
             'echo "Olo on Chimera Linux"; touch "$1.ready"; read -r answer; echo "$answer" > "$1"; sleep 30' sh "$TSESSION_DIR/answer"
         for i in {1..100}; do
