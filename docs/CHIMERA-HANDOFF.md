@@ -1,11 +1,12 @@
 # Olo na Chimera Linuxu
 
-Stav k 23. 12. 2026 po commitu [45cad4b07](https://github.com/plispe/olo/commit/45cad4b07).
+Stav k 24. 12. 2026 po commitu [f049a6efb](https://github.com/plispe/olo/commit/f049a6efb).
 Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#14](https://github.com/plispe/olo/issues/14).** Externí klienti
+**Pokračuj s uživatelem u [#10](https://github.com/plispe/olo/issues/10) a [#12](https://github.com/plispe/olo/issues/12)**, postup je v části První přihlášení.
+Externí klienti
 ([#7](https://github.com/plispe/olo/issues/7)), Firefox a správa oken
 ([#8](https://github.com/plispe/olo/issues/8)) i soubory v Trackeru
 ([#19](https://github.com/plispe/olo/issues/19)) fungují, viz níže.
@@ -62,6 +63,24 @@ lokální experimenty. Při novém klonování nebudou k dispozici.
   prošla kontrola rozložení Deskbaru, plochy a Terminalu. Neověřuje dostupnost
   všech služeb.
 
+## První přihlášení
+
+Tyto kroky mění systém nebo běžící sezení, proto je dělej jen s uživatelem.
+
+1. `doas apk add libseat`
+2. `bash tools/dev/chimera release` sestaví všechny programy kromě pomocníků
+   Rexu a Armady pro cizí počítače, kteří potřebují Zig.
+3. `tools/chimera-session check` má hlásit chybějící jen položku sezení.
+4. `tools/chimera-session install` nahraje 3,2 GB do `~/.local/opt/olo` a přes
+   doas přidá položku Olo Desktop vedle GNOME.
+5. Ulož práci, odhlas se a v GDM vyber Olo Desktop. GDM si volbu pamatuje.
+6. Když se Olo nespustí, vyber v GDM znovu GNOME. `tools/chimera-session
+   uninstall` odebere položku i programy.
+
+`olo-session` a `olo-app-server` neznají `--version` ani `--help`. S takovým
+argumentem spustí sezení v prostředí volajícího. Zkoušej je jen přes
+`tools/dev/chimera` nebo `tsession`.
+
 ## Externí klienti Waylandu
 
 Klient z #7 čekal, protože sestavení vynechalo `olo-wlproxy` a na veřejném
@@ -80,6 +99,11 @@ Příkaz `bash tools/dev/chimera tracker` ověří v soukromé domovské složce
 otevření složky, kopírování, přejmenování, koš, Undo a otevření souboru ve
 StyledEditu. Kontroluje také, že se nezměnil koš skutečného účtu.
 
+Příkaz `bash tools/dev/chimera portal` ověří výběr a uložení souboru, snímek
+obrazovky s povolením, otevření textu ve StyledEditu a sdílení okna i obrazovky
+přes xdg-desktop-portal. Příkaz `bash tools/dev/chimera audio` ověří na soukromém
+zvukovém serveru volbu výstupu, hlasitost, ztlumení a přehrání zvuku.
+
 Na musl standardní knihovna zahodí `O_PATH` předané přes `custom_flags`. Soubory
 proto s `O_PATH` otevírej přes `olo_files::file::open_path`
 ([#22](https://github.com/plispe/olo/issues/22)). Testy balíčku `olo-armada-core`
@@ -94,14 +118,10 @@ neleží v `~/src`.
 ## Co už prošlo a co zbývá
 
 - [#6](https://github.com/plispe/olo/issues/6) a [#21](https://github.com/plispe/olo/issues/21)
-  jsou uzavřené. Preferences po novém spuštění zachovaly volbu OLED pro
+  jsou uzavřené, stejně jako audit, překlad a první testy (#1, #2, #3). Preferences po novém spuštění zachovaly volbu OLED pro
   virtuální monitor. Panel Display prošel kontrolou v režimech light, dark
   a night při 1×, 1,5× a 2×. Oba modely potlačení šumu prošly testem na
   syntetické řeči s přidaným šumem. Tyto kontroly nejsou součástí příkazu `test`.
-- [#1](https://github.com/plispe/olo/issues/1), [#2](https://github.com/plispe/olo/issues/2)
-  a [#3](https://github.com/plispe/olo/issues/3) obsahují výsledky auditu,
-  překladu a prvních testů. Zůstávají otevřené. Před uzavřením porovnej
-  výsledky s popisem každého úkolu.
 - [#4](https://github.com/plispe/olo/issues/4) sleduje přihlášení. Předání
   prostředí službám pod dinit a D-Bus (#9) ověřuje `bash tools/dev/chimera dinit`
   v izolovaném prostředí. Připravenost hlásí `tools/chimera-session check` (#18),
@@ -110,6 +130,9 @@ neleží v `~/src`.
   následně ověř elogind, DRM, vstup a i915 (#10), přihlášení a návrat do
   GNOME (#12) a zamykání i uspání (#16).
 - [#5](https://github.com/plispe/olo/issues/5) sleduje aplikace a balení.
-  Zbývají zvuk (#13), portály (#14), síť (#15) a cports (#17).
+  Zvuk (#13), portály (#14) a síť (#15) prošly v soukromém prostředí. Zbývá je
+  ověřit ve skutečném sezení a po návratu do GNOME. Síť byla zkoušena proti
+  `nm-fake`, tedy bez skutečné Wi-Fi. Balíček pro cports (#17) nezačal,
+  překážky popisuje komentář v issue.
   Aktualizace na musl přijme jen archiv `olo-VERZE-ARCH-musl.tar.zst` (#20).
   Takové vydání zatím neexistuje, proto používej vlastní sestavení z větve.
