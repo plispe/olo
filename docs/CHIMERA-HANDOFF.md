@@ -5,8 +5,9 @@ Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
 
-**Pokračuj u [#8](https://github.com/plispe/olo/issues/8).** Zaseknutí externích
-klientů z [#7](https://github.com/plispe/olo/issues/7) je vyřešené, viz níže.
+**Pokračuj u [#22](https://github.com/plispe/olo/issues/22).** Externí klienti
+([#7](https://github.com/plispe/olo/issues/7)) i Firefox a správa oken
+([#8](https://github.com/plispe/olo/issues/8)) fungují, viz níže.
 
 ## Repozitář a pracovní postup
 
@@ -69,7 +70,10 @@ Příkaz `test` ověří proces proxy a spustí `wayland-info` s limitem 5 sekun
 Chybějící proxy při startu i za běhu hlídají testy
 v [crates/session/tests/reload.rs](../crates/session/tests/reload.rs).
 
-Dalším krokem je Firefox a správa oken v #8. Olo podporuje jen Wayland.
+Příkaz `bash tools/dev/chimera firefox` ověří Firefox s jednorázovým profilem:
+psaní, schránku i do Terminalu, popup, změnu velikosti, dlaždice, zvětšení
+a zavření. Trvá asi 20 sekund. Chimerovský `timeout` čeká i na všechny potomky
+spuštěného programu, proto si kontrola hlídá čas sama. Olo podporuje jen Wayland.
 
 Čtyři testy knihovny `olo-session` na musl čekají na FIFO a po 75 sekundách
 selžou. Selhávají i bez změn z #7. Příčinu popisuje

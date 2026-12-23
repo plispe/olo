@@ -8514,6 +8514,10 @@ the path to the screenshot. No step installs a login entry or updates the
 host's APK database. Use a short checkout path without spaces so the
 session's Unix socket names fit.
 
+With Firefox installed, `bash tools/dev/chimera firefox` checks typing,
+the clipboard, popups, sizing, tiling and closing in a second private
+desktop. Firefox gets a new profile (`tools/dev/firefox-check`).
+
 `bash tools/setup.sh --check` checks the current shell for the full
 workspace's build tools, including Zig. It does not inspect the private
 build directory. The headless subset above does not require Zig.
