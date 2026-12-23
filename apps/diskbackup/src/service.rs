@@ -364,7 +364,9 @@ pub fn run() -> ExitCode {
     // pages mapped and zeroed afresh for each: what glibc reached by itself
     // when packs were 16 MiB (freeing one raised both), and doesn't for a
     // 128 MiB one. A third slower without (seven times the page faults).
+    // (musl's allocator has no such settings.)
     // SAFETY: plain settings of the allocator's, before any threads.
+    #[cfg(target_env = "gnu")]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 16 << 20);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 32 << 20);

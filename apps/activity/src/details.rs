@@ -105,8 +105,14 @@ const LIMITS: &[(&str, &str)] = &[
     ("Max realtime timeout", "rttime"),
 ];
 
+/// The C library's type for a limit's resource number.
+#[cfg(target_env = "gnu")]
+pub type Resource = libc::__rlimit_resource_t;
+#[cfg(not(target_env = "gnu"))]
+pub type Resource = libc::c_int;
+
 /// A limit's resource number, for prlimit.
-pub fn resource(name: &str) -> Option<libc::__rlimit_resource_t> {
+pub fn resource(name: &str) -> Option<Resource> {
     Some(match name {
         "cpu" => libc::RLIMIT_CPU,
         "fsize" => libc::RLIMIT_FSIZE,
