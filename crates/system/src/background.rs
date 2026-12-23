@@ -1204,7 +1204,7 @@ impl Guard {
 fn lower_this_thread() {
     // SAFETY: plain system calls on this thread.
     unsafe {
-        let param = libc::sched_param { sched_priority: 0 };
+        let param = std::mem::zeroed::<libc::sched_param>();
         libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
         libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
     }

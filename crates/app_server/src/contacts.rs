@@ -141,8 +141,8 @@ const ABS_MT_TRACKING_ID: u32 = 0x39;
 const ABS_MT_PRESSURE: u32 = 0x3a;
 
 /// `_IOC(_IOC_READ, 'E', nr, size)`.
-const fn eviocg(nr: u32, size: usize) -> libc::c_ulong {
-    ((2 << 30) | ((size as u32) << 16) | ((b'E' as u32) << 8) | nr) as libc::c_ulong
+const fn eviocg(nr: u32, size: usize) -> libc::Ioctl {
+    ((2 << 30) | ((size as u32) << 16) | ((b'E' as u32) << 8) | nr) as libc::Ioctl
 }
 
 /// The device's name (`EVIOCGNAME`).

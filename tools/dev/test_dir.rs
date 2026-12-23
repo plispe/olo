@@ -19,7 +19,7 @@ fn on_disk(path: &Path) -> bool {
             return false;
         }
         let kind = info.assume_init().f_type;
-        kind != libc::TMPFS_MAGIC && kind as u32 != RAMFS_MAGIC
+        kind as libc::c_long != libc::TMPFS_MAGIC && kind as u32 != RAMFS_MAGIC
     }
 }
 

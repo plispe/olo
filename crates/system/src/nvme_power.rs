@@ -214,7 +214,7 @@ fn admin(dev: &std::fs::File, cmd: &mut Passthru) -> std::io::Result<u32> {
     // SAFETY: `cmd` is a valid nvme_passthru_cmd for the call's length,
     // and `addr`, when set, points at a buffer of `data_len` bytes that
     // outlives the call.
-    let r = unsafe { libc::ioctl(dev.as_raw_fd(), NVME_IOCTL_ADMIN_CMD, cmd as *mut Passthru) };
+    let r = unsafe { libc::ioctl(dev.as_raw_fd(), NVME_IOCTL_ADMIN_CMD as _, cmd as *mut Passthru) };
     match r {
         0 => Ok(cmd.result),
         r if r < 0 => Err(std::io::Error::last_os_error()),

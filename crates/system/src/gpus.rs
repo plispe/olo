@@ -263,13 +263,13 @@ pub fn xe_highest_priority(device: std::os::fd::BorrowedFd<'_>) -> Option<u8> {
     let mut query = XeQuery { query: XE_CONFIG, ..Default::default() };
     // SAFETY: the kernel's structure, ours; with no room given it says
     // how much the answer takes.
-    if unsafe { libc::ioctl(device.as_raw_fd(), XE_DEVICE_QUERY, &mut query as *mut XeQuery) } != 0 {
+    if unsafe { libc::ioctl(device.as_raw_fd(), XE_DEVICE_QUERY as _, &mut query as *mut XeQuery) } != 0 {
         return None;
     }
     let mut answer = vec![0u64; (query.size as usize).div_ceil(8)];
     query.data = answer.as_mut_ptr() as u64;
     // SAFETY: `answer` is at least the `size` bytes the kernel asked for.
-    if unsafe { libc::ioctl(device.as_raw_fd(), XE_DEVICE_QUERY, &mut query as *mut XeQuery) } != 0 {
+    if unsafe { libc::ioctl(device.as_raw_fd(), XE_DEVICE_QUERY as _, &mut query as *mut XeQuery) } != 0 {
         return None;
     }
     xe_max_priority_in(&answer)

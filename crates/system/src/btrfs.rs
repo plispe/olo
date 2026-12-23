@@ -52,7 +52,7 @@ pub fn is_btrfs(path: &Path) -> bool {
     let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is NUL-terminated and `st` is valid writable storage.
-    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type == BTRFS_SUPER_MAGIC }
+    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as libc::c_long == BTRFS_SUPER_MAGIC }
 }
 
 /// Whether `path` has the `FS_NOCOW_FL` (`+C`) inode attribute set.
