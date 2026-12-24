@@ -40,9 +40,9 @@ pub trait LinuxClient {
     fn linger_for_clipboard(&self) -> bool {
         false
     }
-    /// as `Platform::external_modifiers`.
-    fn external_modifiers(&self, _fourcc: u32) -> Vec<u64> {
-        Vec::new()
+    /// as `crate::external_layouts`.
+    fn external_layouts(&self, _fourcc: u32) -> crate::ExternalLayouts {
+        crate::ExternalLayouts::default()
     }
     /// what's on the clipboard if it's ours.
     fn own_clipboard(&self) -> Option<ClipboardItem> {
@@ -303,6 +303,7 @@ impl crate::Keystroke {
         let key_utf32 = state.key_get_utf32(keycode);
         let key_utf8 = state.key_get_utf8(keycode);
         let key_sym = state.key_get_one_sym(keycode);
+        let names = super::layout::names(state, modifiers.shift, keycode);
 
         let key = match key_sym {
             Keysym::Return => "enter".to_owned(),
@@ -407,7 +408,7 @@ impl crate::Keystroke {
         // Ignore control characters (and DEL) for the purposes of key_char
         let key_char = (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
 
-        Self { modifiers, key, key_char }
+        Self { modifiers, key, key_char, names, composing: false }
     }
 
     /**

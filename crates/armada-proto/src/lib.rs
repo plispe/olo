@@ -22,6 +22,7 @@ pub mod integrations;
 pub mod job_log;
 pub mod keys;
 pub mod op_cli;
+pub mod pin_board;
 pub mod pin_source;
 pub mod pin_kinds;
 pub mod pin_view;
@@ -35,6 +36,8 @@ pub mod release;
 pub mod release_manifest;
 pub mod state;
 pub mod types;
+pub mod vault_fields;
+pub mod vault_files;
 pub mod wait;
 pub mod wire;
 
@@ -45,6 +48,8 @@ pub use elevation::*;
 pub use events::*;
 pub use state::*;
 pub use types::*;
+pub use vault_fields::*;
+pub use vault_files::*;
 pub use wait::*;
 pub use wire::*;
 

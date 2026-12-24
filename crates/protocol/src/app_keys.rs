@@ -598,6 +598,12 @@ pub const APP_KEYS: &[AppKey] = &[
     k("armada.integrations-skills", Some("olo.armada"), "integrations.skills", "Skills", &["Alt+Cmd+I 2"], &["Ctrl+Alt+I 2"], &["Alt+Cmd+I 2"]),
     k("armada.pins-fold-all", Some("olo.armada"), "pins.fold-all", "Collapse All Pins", &["Alt+Cmd+Y C"], &["Ctrl+Alt+Y C"], &["Alt+Cmd+Y C"]),
     k("armada.pins-open-all", Some("olo.armada"), "pins.open-all", "Expand All Pins", &["Alt+Cmd+Y E"], &["Ctrl+Alt+Y E"], &["Alt+Cmd+Y E"]),
+    // (Agent Pins' comments: the pane, a pin's thread, the next new comment, and the next pin
+    // that asks the person something.)
+    k("armada.pins-comments", Some("olo.armada"), "pins.comments", "Show Comments", &["Alt+Cmd+M"], &["Ctrl+Alt+M"], &["Alt+Cmd+M"]),
+    k("armada.pins-comment", Some("olo.armada"), "pins.comment", "Comment on Pin", &["Alt+Cmd+Y M"], &["Ctrl+Alt+Y M"], &["Alt+Cmd+Y M"]),
+    k("armada.pins-next-comment", Some("olo.armada"), "pins.next-comment", "Next New Comment", &["Alt+Cmd+Y N"], &["Ctrl+Alt+Y N"], &["Alt+Cmd+Y N"]),
+    k("armada.pins-next-ask", Some("olo.armada"), "pins.next-ask", "Next Pin That Asks", &["Cmd+Apostrophe"], &["Ctrl+Shift+Apostrophe"], &["Alt+Apostrophe"]),
     k("armada.helm-fold", Some("olo.armada"), "helm.fold", "Expand or Collapse Needs You", &["Alt+Cmd+B N"], &["Ctrl+Alt+B N"], &["Alt+Cmd+B N"]),
     k("armada.helm-leads", Some("olo.armada"), "helm.leads", "Choose Leads", &["Alt+Cmd+B L"], &["Ctrl+Alt+B L"], &["Alt+Cmd+B L"]),
     k("armada.helm-previous", Some("olo.armada"), "helm.previous", "Previous Lead", &["Alt+Cmd+B P"], &["Ctrl+Alt+B P"], &["Alt+Cmd+B P"]),
@@ -751,15 +757,15 @@ pub const APP_KEYS: &[AppKey] = &[
     k("chrome.full-screen", CHROME, "full-screen", "Enter Full Screen", &["Ctrl+Cmd+F"], &["F11"], &["Alt+Shift+F"]),
 ];
 
-/// For a profile: each of Chrome's keys it has (its own, changed or not)
+/// For a profile: each of Chrome's keys it has that works here (its own,
+/// changed or not), by its one name ([`crate::letters::Letters::settled`]),
 /// and what Chrome takes for that command on Linux ([`CHROME_NATIVE`]).
 pub fn chrome_keys(profile: &crate::shortcuts::KeyboardProfile) -> Vec<(crate::Keys, crate::Chord)> {
+    let letters = crate::letters::current();
     let mut out = Vec::new();
     for (id, native) in CHROME_NATIVE {
-        let (Some(e), Ok(to)) = (crate::shortcuts::entry(id), native.parse::<crate::Chord>()) else { continue };
-        for from in e.keys(profile) {
-            out.push((from, to));
-        }
+        let Ok(to) = native.parse::<crate::Chord>() else { continue };
+        out.extend(crate::shortcuts::working_keys(id, profile).into_iter().filter_map(|from| Some((letters.settled(from)?, to))));
     }
     out
 }

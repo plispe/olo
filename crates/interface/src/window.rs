@@ -2377,6 +2377,13 @@ impl<'a> WindowCx<'a> {
         self.core.needs_commit = true;
     }
 
+    /// Whether nothing was given the keyboard: none has it, or the
+    /// window's fallback does.
+    pub(crate) fn keyboard_free(&self) -> bool {
+        let handle = |id| self.core.nodes.get(id).and_then(|n| n.inter.as_ref()).and_then(|i| i.focus_handle);
+        self.core.focus.is_none_or(|id| self.core.fallback_focus.is_some() && handle(id) == self.core.fallback_focus)
+    }
+
     /// Whether the keyboard is with the element a focus handle names
     /// (or, `within`, something in it).
     pub(crate) fn handle_has_focus(&self, handle: u64, within: bool) -> bool {
@@ -3600,6 +3607,23 @@ impl<'a> WindowCx<'a> {
             stack.extend(node.children.iter().rev().copied());
         }
         None
+    }
+
+    /// Where bytes `range` of the text the element whose handler is
+    /// running is, or the first text it holds, are drawn (in the window):
+    /// a rectangle for each line they are on, none with no such text laid
+    /// out. What a link with the keyboard brings into view of its scroller.
+    pub fn text_range_bounds(&self, range: std::ops::Range<usize>) -> Vec<Bounds<Pixels>> {
+        let mut stack: Vec<NodeId> = self.core.current.into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.core.nodes.get(id) else { return Vec::new() };
+            if let NodeKind::Text(text) = &node.kind {
+                let Some(laid) = text.laid.as_ref() else { return Vec::new() };
+                return crate::tree::text_range_rects(laid, self.core.window_bounds(id), range);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        Vec::new()
     }
 
     /// What the element whose handler is running keeps for itself, from

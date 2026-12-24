@@ -49,6 +49,38 @@ Each note: what to do, then why (what happened), then how to apply it.
   To see them on a private desktop, set
   `RUST_LOG=info,app_server::headless=debug` before starting
   `tsession`. Keep that setting out of performance runs.
+- **Test a change to Browser's window with the released engine.** A
+  change that touches only `apps/browser` needs no Ladybird build. Check
+  `git log TAG..HEAD -- crates/browser-engine tools/browser/adapter
+  tools/browser/patches` first: it must list nothing. Unpack the
+  release and copy its set from `share/olo/Browser/Engine/Versions/`
+  into `$TMPDIR`. Replace `bin/olo-browser` and `bin/olo-browser-engine`
+  with your dev builds, copy `data/words/*.txt` over
+  `share/olo/words/` (the set reads its own catalogs, so new words stay
+  English without this) and delete `Browser.json` and `Browser.sig`.
+  Link the worker to the adapter as `stage-engine` does (`patchelf
+  --set-rpath '$ORIGIN/../lib' --add-needed libolo-ladybird.so`), or it
+  stops at once with exit status 1. `target/debug/olo-browser-package
+  develop DIR` signs the set and prints the key for
+  `OLO_BROWSER_ENGINE_DEV_KEY`. Sign again after each rebuild. A second
+  set with the old window gives the failing run of the same check.
+- **Give each page of a Browser check its own title.** A check that waits
+  for a title can be satisfied by the page before it, and its click then
+  lands there (`tools/browser/open-check`).
+- **Wait for a page's own text before taking its picture.** A page's
+  title can arrive before the finished page. The first frame can be blank,
+  and three of twelve pictures for #221 showed only that. On a busy computer
+  the finished frame came up to 1.5 seconds after the first. Wait until
+  the page's area has text on its own background, then until two pictures
+  in a row are the same.
+- **Prove that a Browser page ran again.** A tab keeps its title after its
+  page's process ends, and a duplicated tab has the title before it loads.
+  Waiting for the title passed at once for #221. Wait for a request the
+  page makes to the check's own site, then for the Reload button.
+- **Reload by its command in a Browser check.** The kit ignores a second
+  click in one place within half a second if the control there has changed
+  (`guards_clicks`). Stop becomes Reload in the same place, so the click
+  can do nothing. Use `desk.ask(invoke="reload")`.
 - **Keep the Browser window with the engine you staged.** A rebuild
   can replace `target/debug/olo-browser` while a long check is running.
   Browser compares its own executable to the signed manifest before
@@ -1001,6 +1033,23 @@ first Tracker with `Popen` and ends it by its own handle. It waits only
 for the later, forwarded launch. Its Rust wrapper guards each line the
 driver prints (75 s) rather than the whole run, so a slow host doesn't
 fail a run that works.
+
+### A test desktop on another keyboard layout (2026-12-22, #222)
+
+- A test desktop never reads this computer's layout. Give it a made-up
+  computer: a folder with `etc/vconsole.conf` (`XKBLAYOUT="de,fr"` and
+  `XKBVARIANT=",bepo"`), named in `OLO_KEYBOARD_ROOT` when the desktop
+  starts, and `"layout_from_computer": true` in its keyboard settings.
+  HACKING, "Keyboard layouts", has the other files it reads.
+- `tsession type` and `tsession key` send the keys of a US keyboard. On
+  Dvorak, `tsession type NAME german` types something else: translate the
+  text to the US keys that type it there first.
+- For a layout xkb can't load, copy `/usr/share/X11/xkb`, break one file
+  in its `symbols`, and start the desktop with `XKB_CONFIG_ROOT` naming
+  the copy.
+- For the login screen, start the desktop with `OLO_GREETER=1` and run
+  `olo-greeter` with `OLO_LOGIN_SOCKET` naming a socket of a stand-in
+  that speaks `olo-login`'s JSON lines.
 
 ### Restart, Shut Down and Sleep on a test desktop asked this computer (2026-12-20, #162)
 
@@ -1975,6 +2024,13 @@ FILE…`, 2026-12-08): without it a `#[cfg(test)]` module, or a file of
 `tests/`, is read as the build sees it, and an error in it says nothing
 until `jato test` builds it.
 
+**`jato diag` over several packages can turn into a full check**
+(2026-12-22, "Cargo feature selection changed before", then `cargo check`
+of every package named). It runs outside the build slot and holds the
+folder, so a test queued in the same folder shows nothing but its first
+line until the check ends. Look for a `jato __diag-learn` of your own
+before you take the test for hung.
+
 **Since Jato 0.20.14 (2026-12-02) it asks the compiler itself when the
 analyzer is slow** ("Jato waited five seconds for analyzer diagnostics.
 Checking the remaining files with rustc."): about a minute for
@@ -2079,6 +2135,16 @@ a hand-over at its bound. The wait is a channel the reader sends on (`wishes`), 
 Debug builds check lock order (tracing_mutex): the PTY's are hand-over, then screen, then
 subscribers or wishes; size, then screen; typing, then hand-over. A test that takes them in
 another order panics in a debug build only, so `jato test -p olo-armada-pty` finds it first.
+
+### An SSH channel nobody reads stops its whole session at 100 messages (2026-12-24, #246)
+
+russh keeps up to 100 messages for each open channel. When the next one comes for a channel that
+nobody reads, the session's one task waits, and every other channel of the session with it. So
+a channel held only to keep a program alive must still be read, or its reading half let go
+(`Closing::end` does that). Armada's QUIC bridge writes its log to standard error, which is such
+a channel. The app reads it since #246. An app of 2026.12.23 or before does not, so a bridge
+writes at most 32 warnings in all (`note` in `quic_server.rs`). Keep that bound when you add a log
+line to the bridge.
 
 ### A view drawn offscreen in a test is laid out, not drawn (2026-12-09, ARMADA-HOST-3)
 
@@ -5287,6 +5353,12 @@ Learned on the second pass (2026-11-20):
   app draws with: `cat /proc/PID/task/*/comm | grep -c llvmpipe`, or
   `LD_DEBUG=files` on a kit test (`libvulkan_radeon.so` against
   `libvulkan_lvp.so`).
+- **An open NVIDIA device doesn't mean a program paints there.** Every
+  Vulkan program that lists the GPUs loads each driver, and NVIDIA's
+  opens `/dev/nvidia0` then. Ladybird's helpers do this even when they
+  paint on Intel's GPU. Compare each GPU's engine time over a few seconds
+  (`drm-engine-*` in `/proc/PID/fdinfo/*`, or `drm-cycles-*` with `xe`).
+  `tools/browser/gpu-report` does it for Browser.
 - **Who wakes a sleeping GPU**: watch its `power/runtime_status` (a
   sysfs attribute: reading it doesn't wake it) every 50 ms and, the
   moment it leaves `suspended`, list the processes that have
@@ -6319,6 +6391,14 @@ entries. Reading their targets, fdinfo, the executable link, environ,
 maps, smaps_rollup and io was denied. The reported wchan was 0.
 A same-UID reader could still open the crash JSON written by the
 capable process's own panic and signal handlers.
+
+The desktop's command line doesn't always say `--tty-udev`. The login
+entry is `Exec=olo-session` with no arguments, and the session takes
+the seat by itself. The argument appears once the session has replaced
+itself for an upgrade (`start_args`). A check that went by the argument
+alone would pass after an upgrade and fail again at the next login
+(2026-12-24, Agent Screens' check for old settings files). Try such a
+check on a session started both ways.
 
 ### Files swapped for a measurement: save in one step, restore from it (2026-11-24)
 
@@ -8620,7 +8700,28 @@ above is of the days before). What met:
   where every other catalog is blocks (the key, then its words or its
   `one:`/`other:` lines, a blank line after). A script that treats
   `en.txt` as blocks appends the new keys at its end; put each at its
-  place in byte order instead, and check the order held.
+  place in byte order instead, and check the order held. It also held
+  one line twice, which made that entry twice in every merged catalog;
+  `words` now reads each line once.
+- **`en.txt` is out of byte order on `main`** (2026-12-21, at
+  `c49b85928`): 1,095 keys sit before a key that sorts ahead of them, and
+  one line is blank.
+  `words gather --write` sorts the whole file as it adds, so the diff
+  grows to about 1,100 lines in `en.txt` and 21,000 in each catalog that
+  `words merge` writes after it. To add words without that churn, insert
+  each new key before the first key that sorts after it, keep the blank
+  line, then run `words merge` for each language.
+- **The text system keeps the words it shapes** (2026-12-22, issue #177):
+  `State::words` in `crates/interface/src/platform/linux/text_system.rs`
+  holds each plain ASCII word until the program ends, whichever call laid
+  it out (`shape_line` and `layout_line_now` too), and the window's line
+  cache holds whole lines. Lay out a password with
+  `TextSystem::layout_secret_line` and paint its glyphs with
+  `paint_glyphs`. `keeps_text` (feature `test-support`) says in a test
+  whether either cache holds a text.
+- **`shape_line` stops a debug build at a line end in its text.** An
+  imported item's label, file name or note can hold one: pass it through
+  `style::one_line` first.
 - **`words gather --write` puts every word a draft's lint saw back in
   `en.txt`** (2026-12-08, B's rebase): on main's `en.txt` it added 648
   lines, not the branch's 8. To put a branch's words back after taking
@@ -9000,6 +9101,12 @@ above is of the days before). What met:
   socket in `/tmp`, where none of its programs looked ("no compositor
   to connect to" on a screen that ran). Give the folder once, to
   everything you start.
+- **An `oa` job has no `XDG_RUNTIME_DIR` (2026-12-24).** An agent's own
+  shell has one, and `tools/dev/stay-home` sets one for the tests it
+  runs. A test that needs the variable can pass in both and fail in
+  every job. #238's upgrade test did, because `olo-capture` ignored the
+  display it was given. Run a new test once with `env -u
+  XDG_RUNTIME_DIR` too.
 - **A unit's `TasksMax` counts everything under it (2026-12-04).**
   systemd's default for a service is 15% of the system's tasks. A
   daemon whose agents, their builds and their screens' programs all run

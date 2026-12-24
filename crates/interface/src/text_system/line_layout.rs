@@ -205,6 +205,9 @@ impl LineLayout {
         // text without one (nearly all) pays nothing for them.
         let mut free: Option<SmallVec<[WrapBoundary; 4]>> = None;
         let mut glue: Option<(WrapBoundary, Pixels)> = None;
+        // Olo: after the last `/`, `?`, `&` or `=` of a word wider than a
+        // line (`LineWrapper::breaks_inside`).
+        let mut soft: Option<(WrapBoundary, Pixels)> = None;
         let mut last_boundary = WrapBoundary { run_ix: 0, glyph_ix: 0 };
         let mut last_boundary_x = px(0.);
         let mut prev_ch = '\0';
@@ -244,6 +247,7 @@ impl LineLayout {
                     last_candidate_x = x;
                 }
                 Some(_) => glue = Some((boundary, x)),
+                None if LineWrapper::breaks_inside(prev_ch, ch) && first_non_whitespace_ix.is_some() => soft = Some((boundary, x)),
                 None => {}
             }
 
@@ -260,6 +264,7 @@ impl LineLayout {
             if width > wrap_width && boundary > last_boundary && !hangs {
                 let next = last_candidate_ix.take().map(|at| (at, last_candidate_x))
                     .or_else(|| glue.filter(|(at, _)| *at > last_boundary))
+                    .or_else(|| soft.filter(|(at, _)| *at > last_boundary))
                     .unwrap_or((boundary, x));
                 if max_lines.is_some_and(|limit| boundaries.len() + 1 >= limit) {
                     return (boundaries, Some(next.0));
@@ -615,6 +620,13 @@ struct FrameCache {
 impl LineLayoutCache {
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         Self { previous_frame: Mutex::default(), current_frame: RwLock::default(), aged: Mutex::default(), platform_text_system }
+    }
+
+    /// [`WindowTextSystem::keeps_text`](crate::WindowTextSystem::keeps_text).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keeps_text(&self, text: &str) -> bool {
+        let holds = |frame: &FrameCache| frame.lines.keys().chain(frame.wrapped_lines.keys()).any(|key| key.text.contains(text));
+        holds(&self.current_frame.read()) || holds(&self.previous_frame.lock()) || self.aged.lock().lines.keys().any(|key| key.text.contains(text)) || self.platform_text_system.keeps_text(text)
     }
 
     pub fn finish_frame(&self) {

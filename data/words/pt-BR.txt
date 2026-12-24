@@ -448,6 +448,12 @@ Um cofre é de um projeto. Inicie um agente líder para criar o primeiro projeto
 A Vault is a project’s: launch a lead agent to make this host’s first project.
 Um Cofre é de um projeto: inicie um agente líder para criar o primeiro projeto deste host.
 
+A Vault item can have up to 100 attachments.
+Um item do cofre pode ter até 100 anexos.
+
+A Vault item’s attachments can hold up to 64 MB in all.
+Os anexos de um item do cofre podem ocupar até 64 MB no total.
+
 A WireGuard file (from the server, or wg-quick's) is kept with its keys; its DNS servers are asked alone while it's connected.
 O arquivo do WireGuard (do servidor ou do wg-quick) fica salvo com suas chaves. Enquanto a conexão estiver ativa, só os servidores DNS dela serão consultados.
 
@@ -1598,6 +1604,12 @@ Um app
 An application is keeping the display awake.
 Um aplicativo está mantendo a tela ligada.
 
+An attachment can hold up to 8 MB.
+Um anexo pode ocupar até 8 MB.
+
+An attachment needs a name of one line, up to 255 characters.
+Um anexo precisa de um nome de uma só linha, com até 255 caracteres.
+
 An earlier Set Up gave olo-agent-armada passwordless sudo here, as its record on the host says: while it has it, every agent on this host can be root, with no sandbox.
 Uma configuração anterior deu a olo-agent-armada sudo sem senha aqui, como diz seu registro no host: enquanto o tiver, qualquer agente neste host pode ser root, sem sandbox.
 
@@ -1950,6 +1962,12 @@ O Armada começou do zero
 
 Armada can’t save its settings: this host is kept until it quits, or for good once you start fresh.
 O Armada não consegue salvar suas configurações: este host é mantido até ele fechar, ou de vez quando você começar do zero.
+
+Armada couldn’t confirm which conversation {} is in.
+O Armada não conseguiu confirmar em qual conversa {} está.
+
+Armada couldn’t confirm which conversation {} is in. Choose it in Advanced… ▸ Conversation, then try again.
+O Armada não conseguiu confirmar em qual conversa {} está. Escolha-a em Avançado… ▸ Conversa e tente novamente.
 
 Armada couldn’t put the file aside: it may not write in its folder.
 O Armada não conseguiu deixar o arquivo de lado: ele não tem permissão para escrever na pasta dele.
@@ -2304,6 +2322,12 @@ Conectando fluxo do terminal…
 
 Attachments
 Anexos
+
+Attachments and sections
+Anexos e seções
+
+Attachments and tags
+Anexos e etiquetas
 
 Attach…
 Anexar…
@@ -3464,6 +3488,9 @@ Escolha a aparência e o som em Notificações.
 Choose one item alone to preview it.
 Escolha apenas um item para ver a prévia.
 
+Choose one item alone to see its fields.
+Escolha apenas um item para ver os campos dele.
+
 Choose the accounts of this computer’s Token Manager to sync.
 Escolha as contas do Token Manager deste computador para sincronizar.
 
@@ -3559,6 +3586,9 @@ Quando as abas de um grupo usam vários repositórios, o Claude Code e o Codex r
 
 Claude Code asks through its own hook, which holds its answer for the countdown: only a box showing what its hook asked is answered.
 O Claude Code pergunta pelo próprio hook, que segura a resposta durante a contagem regressiva: só é respondida uma caixa que mostra o que o hook perguntou.
+
+Claude Code can’t sign in here. Test OAuth in the signed-in program.
+O Claude Code não pode entrar aqui. Teste o OAuth no programa conectado.
 
 Claude Code keeps some commands for a person to check even after Auto Approve allowed them, among them one that deletes from the root folder (/). With Yes, Auto Approve answers those Yes for {} after its countdown, and they run with nobody asked.
 O Claude Code reserva alguns comandos para uma pessoa verificar mesmo depois que a Aprovação automática os permitiu, entre eles um que apaga da pasta raiz (/). Com Sim, a Aprovação automática responde Sim a esses por {} após a contagem regressiva, e eles são executados sem perguntar a ninguém.
@@ -3902,8 +3932,29 @@ Paleta de comandos
 Comment
 Comentário
 
+Comment Menu
+Menu do comentário
+
+Comment Role Agent
+agente
+
+Comment Role Lead
+líder
+
+Comment Role Person
+pessoa
+
+Comment on Pin
+Comentar no pin
+
 Comment:
 Comentário:
+
+Comments
+Comentários
+
+Comment…
+Comentar…
 
 Compact Context
 Compactar contexto
@@ -4155,6 +4206,9 @@ Contatos
 Container images and Flatpak runtimes
 Imagens de contêiner e runtimes do Flatpak
 
+Content filtered
+Conteúdo filtrado
+
 Contents
 Conteúdo
 
@@ -4200,12 +4254,28 @@ Resfriamento
 Copied
 Copiado
 
+Copied a link to the pin “{}”.
+Link para o pin “{}” copiado.
+
 Copied a reference to {}.
 Referência a {} copiada.
+
+Copied a reference to “{}” of “{}”.
+Referência a “{}” de “{}” copiada.
+
+Copied a reference to “{}”.
+Referência a “{}” copiada.
 
 Copied from {0}’s terminal: {1} characters
 one: Copiado do terminal de {0}: {1} caractere
 other: Copiado do terminal de {0}: {1} caracteres
+
+Copied references to {n} items.
+one: Referência a {n} item copiada.
+other: Referências a {n} itens copiadas.
+
+Copied the pin “{}” as text.
+Pin “{}” copiado como texto.
 
 Copied the reference to “{}”’s {}.
 Referência ao campo {1} de “{0}” copiada.
@@ -4215,6 +4285,12 @@ Cópia de {} concluída.
 
 Copied {}. It leaves the clipboard in {} seconds.
 {} copiado. Será apagado da área de transferência em {} segundos.
+
+Copied “{}”.
+Cópia de “{}” concluída.
+
+Copied “{}”. It leaves the clipboard in {} seconds.
+Cópia de “{}” concluída. Sai da área de transferência em {} segundos.
 
 Copied!
 Copiado!
@@ -4305,6 +4381,9 @@ Copiar dados da versão
 
 Copy a code no tab is waiting for
 Copiar códigos que nenhuma aba aguarda
+
+Copy as Text
+Copiar como texto
 
 Copy the Code That Just Came
 Copiar o código recém-recebido
@@ -4552,8 +4631,14 @@ Não foi possível ler os arquivos colados em {}: {}.
 Couldn’t read the key: {}
 Não foi possível ler a chave: {}
 
+Couldn’t read this item’s fields
+Não foi possível ler os campos deste item
+
 Couldn’t read your password store: {}
 Não foi possível ler seu cofre de senhas: {}
+
+Couldn’t read “{}”: {}.
+Não foi possível ler “{}”: {}.
 
 Couldn’t remove
 Não foi possível remover
@@ -4581,6 +4666,12 @@ Não foi possível salvar as configurações: {}
 
 Couldn’t save your passwords: {}
 Não foi possível salvar suas senhas: {}
+
+Couldn’t save {} from the Vault on {}: {}.
+Não foi possível salvar {} do cofre de {}: {}.
+
+Couldn’t save {} from this computer’s Vault: {}.
+Não foi possível salvar {} do cofre deste computador: {}.
 
 Couldn’t save {}: {}.
 Não foi possível salvar {}: {}.
@@ -4966,6 +5057,9 @@ Excluir estes {} backups? O espaço exclusivo deles será liberado. Os arquivos 
 Delete this backup? The space only it took is freed; files other backups hold too stay in those. It can’t be undone.
 Excluir este backup? O espaço exclusivo dele será liberado. Os arquivos presentes em outros backups continuam disponíveis neles. A exclusão é definitiva.
 
+Delete this comment?
+Apagar este comentário?
+
 Delete to the line's start
 Apagar até o início da linha
 
@@ -5071,6 +5165,12 @@ Excluindo {}: {} de {}
 
 Deleting…
 Excluindo…
+
+Delivered to {}
+Entregue a {}
+
+Delivered to {} · {}
+Entregue a {} · {}
 
 Deny
 Negar
@@ -5763,6 +5863,9 @@ Editar
 
 Edit Account…
 Editar conta…
+
+Edit Comment
+Editar comentário
 
 Edit Event…
 Editar evento…
@@ -6595,6 +6698,9 @@ Encontrar uma hora livre nesta semana
 Find an app
 Buscar um app
 
+Find in Pins
+Buscar nos pins
+
 Find in document
 Buscar no documento
 
@@ -6624,6 +6730,9 @@ Ajustado aos seus comandos mais recentes um minuto depois de você digitá-los
 
 Finger
 Dedo
+
+Fingerprint
+Impressão digital
 
 Fingerprint:
 Impressão digital:
@@ -7252,6 +7361,15 @@ Ir para pasta…
 Go to:
 Ir para:
 
+Goes to the pin “{}”
+Vai para o pin “{}”
+
+Goes to “{}” in the pin “{}”
+Vai para “{}” no pin “{}”
+
+Goes to “{}” in this pin
+Vai para “{}” neste pin
+
 Going:
 Indo:
 
@@ -7405,6 +7523,9 @@ Identificador
 Handle:
 Identificador:
 
+Handover:
+Transferência:
+
 Hang Up
 Desligar chamada
 
@@ -7534,8 +7655,14 @@ Ocultar tudo
 Hide Chat List
 Ocultar lista de conversas
 
+Hide Comments
+Ocultar comentários
+
 Hide Deskbar
 Ocultar Deskbar
+
+Hide Details
+Ocultar detalhes
 
 Hide List
 Ocultar lista
@@ -7723,6 +7850,12 @@ IMAP sobre TLS usa a porta 993.
 INI
 INI
 
+Imported From
+Importado de
+
+Imported “{}” into the Vault without its {}.
+“{}” importado para o Cofre sem seus {}.
+
 Its menu needs you: slow response
 O menu precisa de você: resposta lenta
 
@@ -7735,6 +7868,15 @@ Manter menos histórico de rolagem em {}?
 Keep {n} Lines
 one: Manter {n} linha
 other: Manter {n} linhas
+
+Kept for {} until it runs again
+Guardado para {} até rodar de novo
+
+Kept for {} until they run again
+Guardado para {} até rodarem de novo
+
+Key Type
+Tipo de chave
 
 Leftovers
 Restos
@@ -8502,6 +8644,9 @@ O programa diz que está nesta
 Launch options to remove · {}
 Opções de inicialização a remover · {}
 
+Looking… ({})
+Procurando… ({})
+
 Mail closes its window once the message being sent has gone.
 O Mail fecha a janela assim que a mensagem em envio sair.
 
@@ -8532,14 +8677,59 @@ Os novos itens são compartilhados com os agentes do projeto.
 Next Camera
 Próxima câmera
 
+Next New Comment
+Próximo comentário novo
+
+Next Pin That Asks
+Próximo pin que pergunta
+
 No Camera
 Nenhuma câmera
+
+No Comments Yet
+Nenhum comentário ainda
+
+No Conversation
+Nenhuma conversa
 
 No app can use it
 Nenhum app pode usá-la
 
 No built-in camera
 Nenhuma câmera integrada
+
+No readable transcript was found for the old conversation. The new harness starts without it, and reminders are kept.
+Não foi encontrada uma transcrição legível da conversa anterior. O novo programa inicia sem ela e os lembretes são mantidos.
+
+Not delivered to {}
+Não entregue a {}
+
+Not delivered to {}: {}
+Não entregue a {}: {}
+
+Not delivered: {} are commands and take no messages
+Não entregue: {} são comandos e não recebem mensagens
+
+Not delivered: {} has left the project
+Não entregue: {} saiu do projeto
+
+Not delivered: {} have left the project
+Não entregue: {} saíram do projeto
+
+Not delivered: {} is a command and takes no messages
+Não entregue: {} é um comando e não recebe mensagens
+
+Not shown. Agents can sign in through SSH with it once it is shared.
+Não exibida. Os agentes poderão usá-la para entrar por SSH quando for compartilhada.
+
+Not shown. Agents sign in through SSH with it.
+Não exibida. Os agentes a usam para entrar por SSH.
+
+Not shown. Nothing uses it while Key Use is Disabled.
+Não exibida. Nada a usa enquanto “Uso da chave” estiver como “Desativada”.
+
+Not shown. Only release signing uses it.
+Não exibida. Só a assinatura de versões a usa.
 
 Olo Doctor sets up this key
 O Olo Doctor configura esta tecla
@@ -8580,14 +8770,35 @@ O serviço de câmera do Olo está em execução (olo-camera.service). Só um to
 Olo’s fan curve
 Curva de ventoinha do Olo
 
+Open Page
+Abrir página
+
+Open Page…
+Abrir página…
+
 Open Pictures Folder
 Abrir pasta Imagens
 
 Open Videos Folder
 Abrir pasta Vídeos
 
+Opens in your browser
+Abre no navegador
+
 Photo
 Foto
+
+Private Key
+Chave privada
+
+Public Key
+Chave pública
+
+Reading fields…
+Lendo campos…
+
+Recorded Conversation · {}
+Conversa registrada · {}
 
 Recording {}
 Gravando {}
@@ -8610,11 +8821,35 @@ Os itens selecionados foram removidos do cofre.
 Removing this account permanently deletes the Vault’s passwords and keys on this host.
 Se você remover esta conta, as senhas e chaves do cofre neste host serão excluídas permanentemente.
 
+Reopen
+Reabrir
+
+Reopen Pin
+Reabrir pin
+
 Reply withheld
 Resposta retida
 
 Reply withheld by the provider
 Resposta retida pelo provedor
+
+Reported Conversation · {}
+Conversa informada · {}
+
+Resolve
+Resolver
+
+Resolve Pin
+Resolver pin
+
+Resolved
+Resolvidos
+
+Resolved by {} · {}
+Resolvido por {} · {}
+
+Reveal
+Mostrar
 
 Rotate automatically in tablet mode
 Girar automaticamente no modo tablet
@@ -8633,6 +8868,12 @@ Scrollback on {} is now {n} lines.
 one: O histórico de rolagem de {} agora é de {n} linha.
 other: O histórico de rolagem de {} agora é de {n} linhas.
 
+Select an item above to see its fields here.
+Selecione um item acima para ver os campos dele aqui.
+
+Send Comment
+Comentar
+
 Setting up the Vault service…
 Configurando o serviço do cofre…
 
@@ -8641,6 +8882,22 @@ Compartilhar por
 
 Share with project’s agents
 Compartilhar com os agentes do projeto
+
+Show Comments
+Mostrar comentários
+
+Show Fewer
+Mostrar menos
+
+Show Pins
+Mostrar pins
+
+Show the pin
+Mostrar o pin
+
+Show {n} More
+one: Mostrar mais {n}
+other: Mostrar mais {n}
 
 Start Recording
 Iniciar gravação
@@ -8654,11 +8911,29 @@ Essa câmera não está conectada.
 The Vault service and its passwords and keys stay on this host.
 O serviço do cofre, suas senhas e chaves permanecem neste host.
 
+The agent is no longer there.
+O agente não está mais presente.
+
 The camera stopped as the video started.
 A câmera parou quando o vídeo começava.
 
 The host answered something else.
 O host respondeu outra coisa.
+
+The link couldn’t be opened.
+Não foi possível abrir o link.
+
+The new harness receives the conversation Armada recorded for {}: {}. Reminders are kept.
+O novo programa recebe a conversa que o Armada registrou para {}: {}. Os lembretes são mantidos.
+
+The new harness receives the conversation {} says it is in: {}. Reminders are kept.
+O novo programa recebe a conversa em que {} diz estar: {}. Os lembretes são mantidos.
+
+The new harness starts a new conversation.
+O novo programa inicia uma nova conversa.
+
+The new harness starts a new conversation. Reminders are kept.
+O novo programa inicia uma nova conversa. Os lembretes são mantidos.
 
 The photo couldn’t be saved: {}
 Não foi possível salvar a foto: {}
@@ -8687,6 +8962,9 @@ Parado antes que qualquer coisa fosse alterada.
 Install {}, which is held back?
 Instalar {}, que está retido?
 
+The thread keeps a line that says you deleted one.
+A conversa mantém uma linha dizendo que você apagou um.
+
 The update needs {}, which pacman.conf (IgnorePkg or IgnoreGroup) or this review holds back. Without it, the update can’t be done.
 A atualização precisa de {}, que o pacman.conf (IgnorePkg ou IgnoreGroup) ou esta revisão retém. Sem ele, a atualização não pode ser feita.
 
@@ -8714,6 +8992,18 @@ Temporizador
 Timer:
 Temporizador:
 
+To comment on a pin, choose Comment… from the pin’s menu.
+Para comentar num pin, escolha Comentar… no menu do pin.
+
+Update Olo on this computer to see this item’s other fields here.
+Atualize o Olo neste computador para ver aqui os outros campos deste item.
+
+Update Olo on {} to see this item’s other fields here.
+Atualize o Olo em {} para ver aqui os outros campos deste item.
+
+Vault Details
+Detalhes do Cofre
+
 Video
 Vídeo
 
@@ -8724,8 +9014,29 @@ other: O que {n} downloads interrompidos deixaram é removido.
 Clean pacman’s package cache?
 Limpar o cache de pacotes do pacman?
 
+Websites
+Sites
+
+Write a comment
+Escreva um comentário
+
+Write a comment…
+Escreva um comentário…
+
 Your account can’t read {}.
 Sua conta não consegue ler {}.
+
+attachments
+anexos
+
+attachments and sections
+anexos e seções
+
+attachments and tags
+anexos e etiquetas
+
+attachments, sections and tags
+anexos, seções e etiquetas
 
 can't reach the sound server
 não é possível acessar o servidor de som
@@ -8733,14 +9044,26 @@ não é possível acessar o servidor de som
 can't record
 não é possível gravar
 
+couldn’t read its attachment “{}”: {}
+não foi possível ler o anexo “{}”: {}
+
 no windows open
 nenhuma janela aberta
+
+sections
+seções
+
+sections and tags
+seções e etiquetas
 
 the camera gave no picture before the video ended
 a câmera não deu nenhuma imagem antes de o vídeo terminar
 
 the camera stopped before it gave the picture
 a câmera parou antes de dar a imagem
+
+the host answered something else
+o host respondeu outra coisa
 
 the microphone the person agreed to couldn't be opened
 não foi possível abrir o microfone aprovado
@@ -8788,9 +9111,46 @@ Atualizar o serviço
 one: {n} linha
 other: {n} linhas
 
+{n} changed
+one: {n} alterado
+other: {n} alterados
+
+{n} comments
+one: {n} comentário
+other: {n} comentários
+
 {n} interrupted downloads
 one: {n} download interrompido
 other: {n} downloads interrompidos
+
+{n} matches
+one: {n} resultado
+other: {n} resultados
+
+{n} new
+one: {n} novo
+other: {n} novos
+
+{n} new comments
+one: {n} comentário novo
+other: {n} comentários novos
+
+{n} pins changed since you last looked
+one: {n} pin alterado desde a última vez que você olhou
+other: {n} pins alterados desde a última vez que você olhou
+
+{n} updating
+one: {n} atualizando
+other: {n} atualizando
+
+{} are in the middle of a step. Each reads this when its step ends.
+{} estão no meio de uma etapa. Cada um vai ler isto quando sua etapa terminar.
+
+{} deleted a comment · {}
+{} apagou um comentário · {}
+
+{} found
+{} encontrados
 
 {} from {} replaces {}, which is removed.
 {} de {} substitui {}, que é removido.
@@ -9511,6 +9871,86 @@ Iniciando…
 Layout:
 Disposição:
 
+Keyboard layout:
+Disposição do teclado:
+
+Keyboard:
+Teclado:
+
+Keyboard: {}
+Teclado: {}
+
+This Computer: {}
+Este computador: {}
+
+Other Layouts…
+Outras disposições…
+
+Keyboard Layouts
+Disposições de teclado
+
+Use Layout
+Usar disposição
+
+Rare Layouts
+Disposições raras
+
+No Layouts Found
+Nenhuma disposição encontrada
+
+Language, country or layout
+Idioma, país ou disposição
+
+Try a language, a country or a layout’s name.
+Tente um idioma, um país ou o nome de uma disposição.
+
+Olo couldn’t read this computer’s list of keyboard layouts.
+O Olo não conseguiu ler a lista de disposições de teclado deste computador.
+
+{n} layouts
+one: {n} disposição
+other: {n} disposições
+
+{n} layouts. Search finds rare ones too.
+one: {n} disposição. A busca também encontra as raras.
+other: {n} disposições. A busca também encontra as raras.
+
+{}: keyboards there use {} too.
+{}: os teclados de lá também usam {}.
+
+Couldn’t load {}. Olo is using {}.
+Não foi possível carregar {}. O Olo está usando {}.
+
+This computer’s layout is now {}. Olo uses it the next time it starts. To use it now, choose it above.
+A disposição deste computador agora é {}. O Olo vai usá-la na próxima vez que iniciar. Para usá-la agora, escolha-a acima.
+
+This computer also lists {}. To use another layout, choose it above.
+Este computador também lista {}. Para usar outra disposição, escolha-a acima.
+
+This computer lists {}, which doesn’t type A to Z. Olo is using English (US).
+Este computador lista {}, que não digita de A a Z. O Olo está usando Inglês (EUA).
+
+This computer lists {}, which don’t type A to Z. Olo is using English (US).
+Este computador lista {}, que não digitam de A a Z. O Olo está usando Inglês (EUA).
+
+The login screen uses this computer’s layout, {}.
+A tela de login usa a disposição deste computador: {}.
+
+This computer’s keyboard is {}
+Teclado deste computador: {}
+
+Olo is set to English (US).
+O Olo está configurado para Inglês (EUA).
+
+Keep English (US)
+Manter Inglês (EUA)
+
+“{}” uses these keys on this layout.
+“{}” usa essas teclas nesta disposição.
+
+No key types {} on this layout.
+Nesta disposição, nenhuma tecla digita {}.
+
 Lead Agent Configuration
 Configuração do agente líder
 
@@ -9573,6 +10013,9 @@ Se ficar vazio, a aba volta a mostrar o que roda nela: o título do programa ou 
 
 Left Half
 Metade esquerda
+
+Left Out
+Não incluído
 
 Left Third
 Terço esquerdo
@@ -11283,6 +11726,9 @@ Nenhuma instalação do Olo Agent Armada foi encontrada neste host.
 
 No Other Windows
 Nenhuma outra janela
+
+No Paired Devices
+Nenhum dispositivo emparelhado
 
 No Project
 Nenhum projeto
@@ -15534,6 +15980,12 @@ O cofre “{}” foi salvo.
 Saved to /etc/hosts.
 Salvo em /etc/hosts.
 
+Saved {} from the Vault on {}.
+{} salvo do cofre de {}.
+
+Saved {} from this computer’s Vault.
+{} salvo do cofre deste computador.
+
 Saved “{}”.
 “{}” foi salvo.
 
@@ -15749,6 +16201,12 @@ Seção:
 
 Section: {}
 Seção: {}
+
+Sections
+Seções
+
+Sections and tags
+Seções e etiquetas
 
 Secure Note
 Nota segura
@@ -18946,6 +19404,12 @@ Este computador usa o Fedora {}.
 This computer's sensor sees when someone is in front of it.
 O sensor deste computador detecta quando há alguém à sua frente.
 
+This computer’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on this computer before you import.
+O Olo deste computador é mais antigo e guarda só os campos e as etiquetas de cada item. Para trazer também os anexos e as seções, atualize o Olo neste computador antes de importar.
+
+This computer’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on this computer before you import.
+O Olo deste computador é mais antigo e guarda só os campos de cada item. Para trazer também os anexos, as seções e as etiquetas, atualize o Olo neste computador antes de importar.
+
 This computer’s Token Manager
 Token Manager deste computador
 
@@ -19047,6 +19511,9 @@ Contém {}, que não aparece: não é oferecido para copiar.
 This holds {}, which don’t show: it isn’t offered to copy.
 Contém {}, que não aparecem: não é oferecido para copiar.
 
+This host can keep everything now. To bring the rest, import again. That adds new items, so remove the incomplete ones.
+Agora este host pode guardar tudo. Para trazer o resto, importe de novo. Isso adiciona itens novos; por isso, remova os incompletos.
+
 This host isn’t connected.
 Este host não está conectado.
 
@@ -19100,6 +19567,12 @@ O Olo Agent Armada deste host é mais antigo: atualize-o para ver os arquivos de
 
 This host’s Olo Agent Armada is older: update it with {} to install skills from here.
 O Olo Agent Armada deste host é mais antigo: atualize-o com {} para instalar habilidades daqui.
+
+This host’s Vault can’t keep attachments or tags yet. To bring them too, set it up with “Set Up…” before you import.
+O cofre deste host ainda não pode guardar anexos nem etiquetas. Para trazê-los também, configure-o com “Configurar…” antes de importar.
+
+This host’s Vault service is older and keeps only each item’s fields. To bring attachments, sections and tags too, update it with “Update…” before you import.
+O serviço do cofre deste host é mais antigo e guarda só os campos de cada item. Para trazer também os anexos, as seções e as etiquetas, atualize-o com “Atualizar…” antes de importar.
 
 This host’s daemon is older than Run Again: update Olo there.
 O daemon deste host é anterior a “Executar de novo”: atualize o Olo lá.
@@ -19365,6 +19838,18 @@ A fazer
 
 To allow it, you can also {}.
 Para permitir, você também pode {}.
+
+To bring the rest, set up this host’s Vault with “Set Up…” and import again. That adds new items, so remove the incomplete ones.
+Para trazer o resto, configure o cofre deste host com “Configurar…” e importe de novo. Isso adiciona itens novos; por isso, remova os incompletos.
+
+To bring the rest, update Olo on this computer and import again. That adds new items, so remove the incomplete ones.
+Para trazer o resto, atualize o Olo neste computador e importe de novo. Isso adiciona itens novos; por isso, remova os incompletos.
+
+To bring the rest, update Olo on {} and import again. That adds new items, so remove the incomplete ones.
+Para trazer o resto, atualize o Olo em {} e importe de novo. Isso adiciona itens novos; por isso, remova os incompletos.
+
+To bring the rest, update the Vault service with “Update…” and import again. That adds new items, so remove the incomplete ones.
+Para trazer o resto, atualize o serviço do cofre com “Atualizar…” e importe de novo. Isso adiciona itens novos; por isso, remova os incompletos.
 
 To do
 A fazer
@@ -23524,6 +24009,10 @@ other: {n} processos em segundo plano com prioridade reduzida
 one: {n} evento encontrado
 other: {n} eventos encontrados
 
+{n} Items Are Incomplete
+one: {n} item está incompleto
+other: {n} itens estão incompletos
+
 {n} Items Selected
 one: {n} item selecionado
 other: {n} itens selecionados
@@ -24712,6 +25201,9 @@ Instalando {} ({}, {}%). O Olo passa a usá-lo ao terminar. Suas janelas continu
 {} is grabbing input devices: a mouse it has grabbed moves through its virtual pointer, and settings made here don't reach it.
 {} controla os dispositivos de entrada. O mouse que ele controla usa um ponteiro virtual e não recebe os ajustes feitos aqui.
 
+{} is in the middle of a step. It reads this when the step ends.
+{} está no meio de uma etapa. Vai ler isto quando a etapa terminar.
+
 {} is installed
 {} está instalado
 
@@ -25244,6 +25736,9 @@ other: {} definiu o histórico de rolagem deste host em {n} linhas.
 {} starts with these the next time it starts: it isn’t restarted for them.
 {} começa com isto na próxima vez que iniciar: não é reiniciado por isso.
 
+{} starts without the old conversation. Its reminders are kept.
+{} inicia sem a conversa anterior. Seus lembretes são mantidos.
+
 {} stayed in the Trash.
 Ficou na lixeira: {}.
 
@@ -25432,6 +25927,9 @@ Ficou na lixeira: {}.
 
 {} {}, {}, {}
 {1} de {0} de {2}, {3}
+
+{} · edited
+{} · editado
 
 {} · the fan service is stopped
 {} · o serviço de ventoinhas está parado
@@ -25759,6 +26257,12 @@ cota de {1} de {0}
 
 {}–{}% performance range
 Faixa de desempenho de {} a {}%
+
+{}’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on {} before you import.
+O Olo de {} é mais antigo e guarda só os campos e as etiquetas de cada item. Para trazer também os anexos e as seções, atualize o Olo em {} antes de importar.
+
+{}’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on {} before you import.
+O Olo de {} é mais antigo e guarda só os campos de cada item. Para trazer também os anexos, as seções e as etiquetas, atualize o Olo em {} antes de importar.
 
 {}’s Screens Can’t Be Reached
 Não é possível alcançar as telas de {}
@@ -27872,6 +28376,9 @@ Notas adicionadas de:
 
 Attachments carried over:
 Anexos mantidos:
+
+Attachments, sections and tags
+Anexos, seções e etiquetas
 
 Kept differing “{}” from “{}” under {}
 O valor diferente do campo “{}” de “{}” foi mantido em {}
@@ -31018,6 +31525,9 @@ O Browser está usando a câmera. Clique para desligá-la.
 Browser is using the microphone. Click to stop it.
 O Browser está usando o microfone. Clique para desligá-lo.
 
+Browser opens only HTML files from this computer.
+O Browser abre apenas arquivos HTML deste computador.
+
 Browser reloads these pages when you return. If memory runs low, it can free sleeping tabs sooner.
 O Browser recarrega estas páginas quando você volta a elas. Se faltar memória, ele poderá liberar as abas suspensas mais cedo.
 
@@ -31408,11 +31918,8 @@ Ativado para {}
 Open Link in New Tab
 Abrir link em nova aba
 
-Open Page
-Abrir página
-
-Open Page…
-Abrir página…
+Open File…
+Abrir arquivo…
 
 Open Passwords
 Abrir Passwords
@@ -33256,6 +33763,9 @@ Manter apenas a última notificação igual
 Layout
 Layout
 
+Let go at a side for half the screen, in a corner for a quarter, or at the top for all of it.
+Solte em um lado para metade da tela, em um canto para um quarto ou no topo para a tela inteira.
+
 Main windows:
 Janelas principais:
 
@@ -33315,6 +33825,9 @@ Mostrar guia de posição ao arrastar uma aba
 
 Skip spacing for a single auto-tiled window
 Remover o espaço para uma só janela em mosaico automático
+
+Snap at screen edges
+Encaixar nas bordas da tela
 
 Spacing
 Espaçamento

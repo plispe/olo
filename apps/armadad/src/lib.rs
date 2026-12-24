@@ -4,6 +4,7 @@ mod harness_cmd;
 pub mod file_cmd;
 pub mod handoff;
 pub mod job_cmd;
+pub mod pin_board_cmd;
 pub mod pin_cmd;
 pub mod pin_file_cmd;
 pub mod prune_cmd;
@@ -14,6 +15,7 @@ pub mod server;
 mod status;
 pub mod stdio_bridge;
 mod vault_service;
+pub mod vault_cmd;
 #[cfg(test)]
 mod test_dir;
 

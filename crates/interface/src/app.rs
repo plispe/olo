@@ -98,8 +98,15 @@ pub fn display_arrivals() -> Vec<(Option<String>, u64)> {
 /// `WindowCx::set_external_buffer`). Asked of the display thread once,
 /// as a view that shows such pictures starts.
 pub fn external_modifiers(fourcc: u32) -> Vec<u64> {
+    external_layouts(fourcc).modifiers
+}
+
+/// [`external_modifiers`] with the GPU they are for: what a program that
+/// draws such pictures itself needs, to draw them on that GPU. The two
+/// come in one answer, as they change together.
+pub fn external_layouts(fourcc: u32) -> crate::ExternalLayouts {
     use crate::platform::LinuxClient as _;
-    crate::display::display().ask(move |on| on.client.wayland().map(|c| c.external_modifiers(fourcc)).unwrap_or_default()).unwrap_or_default()
+    crate::display::display().ask(move |on| on.client.wayland().map(|c| c.external_layouts(fourcc)).unwrap_or_default()).unwrap_or_default()
 }
 
 /// Who hears of the session lock, on the app's looper.
@@ -859,7 +866,8 @@ fn run_inner(app_id: &str, build: impl FnOnce(&mut AppCx)) {
             }
             all_windows(|cx| cx.displays_changed());
         }
-        DisplayEvent::KeyboardLayoutChanged => {}
+        // (Shortcuts are on other keys: every window says them again.)
+        DisplayEvent::KeyboardLayoutChanged => crate::refresh_all_windows(),
         DisplayEvent::SessionLock(event) => {
             let handler = _looper.state::<LockHandler>().map(|h| h.0.clone());
             if let Some(handler) = handler {

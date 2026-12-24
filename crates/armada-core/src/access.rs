@@ -144,9 +144,14 @@ impl ArmadaEngine {
     /// (kept, a harness agent and not a read-only fork); else the one parentless harness
     /// agent that isn't a fork, where there is exactly one; else none.
     pub(crate) fn tree_owner(&self, tree_id: &str) -> Option<String> {
-        let tree = self.db.get_tree(tree_id).ok()?;
-        let agents = self.db.list_stored_agents(Some(tree_id)).ok()?;
-        lead_of(&tree, &agents).map(|lead| lead.manifest.handle.clone())
+        self.tree_owner_read(tree_id).ok()?
+    }
+
+    /// [`Self::tree_owner`], an error where that can't be read.
+    pub(crate) fn tree_owner_read(&self, tree_id: &str) -> Result<Option<String>, crate::db::DbError> {
+        let tree = self.db.get_tree(tree_id)?;
+        let agents = self.db.list_stored_agents(Some(tree_id))?;
+        Ok(lead_of(&tree, &agents).map(|lead| lead.manifest.handle.clone()))
     }
 
     /// `manifest` with its tree's template for its kind applied (once applied, again changes
@@ -439,7 +444,7 @@ impl ArmadaEngine {
                 }
                 Ok(())
             }
-            Request::AgentHarnessPreview { tree_id, .. } | Request::AgentHarnessChange { tree_id, .. } => self.require_project_owner(me, tree_id),
+            Request::AgentHarnessPreview { tree_id, .. } | Request::AgentHarnessChange { tree_id, .. } | Request::AgentHarnessChangeWithHandover { tree_id, .. } => self.require_project_owner(me, tree_id),
             Request::AgentList { tree_id, .. } => {
                 if tree_id.is_none() {
                     *tree_id = Some(tree.clone());
@@ -689,6 +694,10 @@ impl ArmadaEngine {
             | Request::PinData { tree_id, .. }
             | Request::PinRemove { tree_id, .. }
             | Request::PinFold { tree_id, .. }
+            | Request::PinBands { tree_id, .. }
+            | Request::PinResolve { tree_id, .. }
+            | Request::PinComment { tree_id, .. }
+            | Request::PinComments { tree_id, .. }
             | Request::PinLook { tree_id, .. }
             // (Its own pin's or, the lead, any: the engine says which. An agent's ask taken
             // back is its own; a person's Got It is theirs, never an agent's.)
@@ -734,6 +743,7 @@ impl ArmadaEngine {
             | Request::VaultRemove { tree_id, .. }
             | Request::VaultGrant { tree_id, .. }
             | Request::VaultRevoke { tree_id, .. } => own(tree_id),
+            Request::VaultOutline { tree_id, .. } | Request::VaultReadFile { tree_id, .. } => own(tree_id),
             Request::VaultRead { tree_id, screen_id, .. } => {
                 own(tree_id)?;
                 // (A screen's program asks through its agent's socket: as that agent.)
@@ -767,6 +777,11 @@ impl ArmadaEngine {
             | Request::VaultAnswer { .. }
             | Request::VaultActivate
             | Request::VaultImportPrivate(_)
+            // (Only people import from a password store, and only they send an attachment's
+            // parts, which the daemon holds in memory until the import.)
+            | Request::VaultImportWhole { .. }
+            | Request::VaultFilePart { .. }
+            | Request::VaultUploadsDrop { .. }
             | Request::VaultRemoveMany { .. }
             | Request::TempClean { .. }
             | Request::MessageHistory { .. }

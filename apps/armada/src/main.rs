@@ -85,8 +85,10 @@ mod transfers;
 mod transport;
 mod update_bar;
 mod vault_add_dialog;
+mod vault_details;
 mod vault_import_dialog;
 mod vault_key;
+mod vault_reference;
 mod vault_signing;
 mod vault_tab;
 
@@ -238,6 +240,10 @@ struct SavedWindowState {
     /// in what an older build saved).
     #[serde(default)]
     status_split: Option<(f32, bool)>,
+    /// The Vault tab's pane of the selected item: its height and whether it was put away
+    /// (none in what an older build saved).
+    #[serde(default)]
+    vault_split: Option<(f32, bool)>,
     /// The agents whose terminals the person unlocked (by their draft's key): kept through
     /// an in-place reload, which isn't the person leaving; never across quitting, nor onto
     /// an agent screen.
@@ -270,6 +276,13 @@ struct SavedWindowState {
     screens_show_stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     screen: Option<screens_tab::SavedScreen>,
+    /// Agent Pins' Comments pane: whether it was shown, its open card and what was written in
+    /// it and not sent.
+    #[serde(default, skip_serializing_if = "pins::comments::Saved::is_empty")]
+    pins_comments: pins::comments::Saved,
+    /// Find in Pins, while it was open: what was typed, and the match it was on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pins_find: Option<crate::pins::SavedFind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +352,10 @@ enum AttachAnswer {
     Denied(String),
     /// No terminal to show: what is said in its place.
     Said(String),
+    /// The agent has no terminal, `why` in the host's words. The run shown keeps its last
+    /// screen where this asked for what was missed of it; otherwise `instead` is said in its
+    /// place, known as it was asked for an agent that wasn't running.
+    Gone { instead: Option<String>, why: String },
     /// No answer at all, or a fault said on the status line.
     Failed,
 }
@@ -536,7 +553,9 @@ enum Msg {
     OpenVaultImportDialog,
     OpenVaultAddDialog,
     /// An item the host has put in the Vault, from this app: imported (true) or added by hand.
-    VaultItemLanded(u64, VaultItemSummary, bool),
+    /// An item in the Vault from a dialog: imported (or added), and what of it the host
+    /// didn't keep, in words ("attachments").
+    VaultItemLanded(u64, VaultItemSummary, bool, Option<&'static str>),
     RemoveSelectedVaultItem,
     /// The Vault tab's notice of the update that shared it with every agent, closed.
     CloseVaultNotice,
@@ -663,6 +682,10 @@ enum Msg {
     VaultShareAt { host: String, tree: String, items: Vec<String>, share: VaultShare },
     /// A row's own menu asked for in the Vault tab's table.
     VaultContext(usize, olo_kit::Point<olo_kit::Pixels>),
+    /// Copy Reference for the Vault items selected.
+    VaultReference,
+    /// The Vault tab's details pane.
+    VaultDetails(crate::vault_details::DetailsMsg),
     /// A tree's jobs and the daemon's slots, as just asked for.
     JobsLoaded(u64, String, Option<Vec<JobRecord>>, Option<Vec<SlotInfo>>, Option<Vec<LockInfo>>),
     Ports(ports_view::Action),
@@ -815,6 +838,8 @@ struct FullSnapshot {
     screens_helper_revision: Option<u64>,
     presence: Vec<PresenceEntry>,
     pins: Vec<olo_armada_proto::PinInfo>,
+    /// The project's bands, in their order (none from a host older than `PINS_BOARD`).
+    pin_bands: Vec<olo_armada_proto::pin_board::PinBand>,
     /// The host failed to list the project's pins: `pins` is empty, and says nothing of
     /// which pins there are.
     pins_failed: bool,
@@ -845,6 +870,9 @@ struct ProjectLeft {
     vault: VaultSnapshot,
     selected_vault_items: Vec<String>,
     pins: Vec<olo_armada_proto::PinInfo>,
+    pin_bands: Vec<olo_armada_proto::pin_board::PinBand>,
+    /// The folds of its pins that the window keeps itself.
+    pin_folds: pins::FoldsHere,
     /// The screens selected on Agent Screens.
     screens: crate::screens_tab::ScreensKept,
 }
@@ -1130,6 +1158,8 @@ struct ArmadaApp {
     vault_setting_up: Option<String>,
     /// The tree's Agent Pins, and what the person has put in their controls.
     pins: Vec<olo_armada_proto::PinInfo>,
+    /// The bands the project's pins are grouped in, in their order.
+    pin_bands: Vec<olo_armada_proto::pin_board::PinBand>,
     pictures: picture_window::Windows,
     pins_pane: crate::pins::PinsPane,
     /// Pins the daemon asked this app to draw for their agents (`pin_draw`).
@@ -1529,13 +1559,12 @@ impl ArmadaApp {
             jobs_pane: crate::jobs_view::JobsPane::new(saved.as_ref().and_then(|s| s.jobs.as_ref()), jobs_look, cx),
             table_sorts: saved.as_ref().map(|s| s.table_sorts.iter().filter(|(id, _)| !id.starts_with("pin/")).map(|(id, sort)| (id.clone(), sort.clone())).collect()).unwrap_or_default(),
             signing: Default::default(),
-            vault_pane: crate::vault_tab::VaultPane::new(cx),
+            vault_pane: crate::vault_tab::VaultPane::new(cx, saved.as_ref().and_then(|s| s.vault_split)),
             integrations: integrations_tab::Pane::new(saved.as_ref().map(|s| s.integrations.clone()).unwrap_or_default(), cx),
             pins: Vec::new(),
+            pin_bands: Vec::new(),
             pictures: Default::default(),
-            pins_pane: crate::pins::PinsPane::sorted(
-                saved.as_ref().map(|s| s.table_sorts.iter().filter(|(id, _)| id.starts_with("pin/")).map(|(id, sort)| (id.clone(), sort.clone())).collect()).unwrap_or_default(),
-            ),
+            pins_pane: crate::pins::PinsPane::sorted(saved.as_ref().map(|s| s.table_sorts.iter().filter(|(id, _)| id.starts_with("pin/")).map(|(id, sort)| (id.clone(), sort.clone())).collect()).unwrap_or_default()),
             pin_drawing: Default::default(),
             activity: crate::activity_tab::ActivityPane::new(files.activity_saved.clone(), saved.as_ref().and_then(|s| s.activity_sort), saved.as_ref().and_then(|s| s.activity_split), cx),
             files,
@@ -1633,6 +1662,10 @@ impl ArmadaApp {
                 app.add_file_manager(&kept.host, kept.tree_id.clone(), kept.folder.root_path(), Some(kept.folder.clone()), cx);
             }
             app.selected_files = saved.file_manager_shown.and_then(|i| app.file_managers.get(i)).map(|f| f.id);
+            app.comments_restored(saved.pins_comments.clone());
+            if let Some(find) = &saved.pins_find {
+                app.find_restored(find.clone(), cx);
+            }
         }
         if let Some(view) = cli_args.windows(2).find(|w| w[0] == "--board").map(|w| w[1].as_str()) {
             app.board_pane.view = match view {
@@ -1930,7 +1963,7 @@ impl ArmadaApp {
         let shown: Vec<&Child<TextField>> = match self.tab {
             MainTab::Agent if self.current_agent().is_some_and(|agent| agent.cli != CliKind::Command) => vec![&self.agent_message.field],
             MainTab::Board if self.status_bar_drawn => vec![&self.status_message.field],
-            MainTab::Pins => self.pins_pane.fields().chain(self.pins_bar_drawn.then_some(&self.pins_message.field)).collect(),
+            MainTab::Pins => self.pins_pane.fields().chain(self.comment_fields()).chain(self.pins_bar_drawn.then_some(&self.pins_message.field)).collect(),
             MainTab::Activity if !self.activity.split.collapsed() && !self.activity.split.gave_way() => self.pins_pane.fields().collect(),
             MainTab::Screens => vec![&self.screen_name_field],
             MainTab::Integrations if self.integrations.filter_drawn => vec![&self.integrations.filter],
@@ -1963,7 +1996,7 @@ impl ArmadaApp {
     /// None while disconnected, viewing a shell or file manager, on tabs without a bar, when a
     /// bar gave way in a short tab, or while another text field (a pin's own input or search) has focus.
     pub(crate) fn active_message_bar(&self, cx: &Cx<Self>) -> Option<message_row::MessageFrom> {
-        if self.any_search_focused(cx) || self.tab == MainTab::Pins && self.pins_pane.fields().any(|f| f.is_focused(cx)) {
+        if self.any_search_focused(cx) || self.tab == MainTab::Pins && self.pins_pane.fields().chain(self.comment_fields()).any(|f| f.is_focused(cx)) {
             return None;
         }
         self.visible_bar()
@@ -1995,6 +2028,7 @@ impl ArmadaApp {
         match self.tab {
             MainTab::Board if crate::board::reading_view(self.board_pane.view) => Some(&self.status_split),
             MainTab::Activity if !self.activity.items.is_empty() && self.activity.reading.is_none() => Some(&self.activity.split),
+            MainTab::Vault => self.vault_split(),
             _ => None,
         }
     }
@@ -2322,6 +2356,8 @@ impl ArmadaApp {
         // window last had it, or said to be read. The last one's rows stayed until the
         // chosen one's listing came, under its name, and news of the chosen one's agents
         // meanwhile was added to them: two projects in one list, 2026-12-10.)
+        // (Its open card is left, and its threads go with it: the pane asks for this one's.)
+        self.comments_left(cx);
         let host = self.host_key();
         let left = ProjectLeft {
             agents: std::mem::take(&mut self.agents),
@@ -2331,6 +2367,8 @@ impl ArmadaApp {
             vault: std::mem::take(&mut self.vault),
             selected_vault_items: std::mem::take(&mut self.selected_vault_items),
             pins: std::mem::take(&mut self.pins),
+            pin_bands: std::mem::take(&mut self.pin_bands),
+            pin_folds: self.pins_pane.folds_left(),
             screens: self.screens_pane.keep(),
         };
         // (Its agents are another project's now, as news of them is heard.)
@@ -2378,11 +2416,14 @@ impl ArmadaApp {
         self.jobs = back.jobs;
         self.clear_vault_filter(cx);
         self.vault = back.vault;
-        self.selected_vault_items = back.selected_vault_items;
+        self.select_vault_items(back.selected_vault_items);
         self.vault_changed();
         // (As they were, not through `pins_came`: with the chosen project's pins not read
         // yet, it would take what is attached to them off as if each pin were removed.)
-        self.pins = back.pins;
+        (self.pins, self.pin_bands) = (back.pins, back.pin_bands);
+        self.pins_pane.folds_back(back.pin_folds);
+        self.find_left();
+        self.find_kept();
         // (Agent Screens lists this project's screens, those selected as it left them: the
         // last one's screen never stays in its watch pane.)
         self.screens_pane.restore(back.screens);
@@ -2417,9 +2458,10 @@ impl ArmadaApp {
     }
 
     /// The project shown read from the host, its own parts alone: its agents, board, jobs,
-    /// Vault and pins, five requests over one line. The host's parts are the window's
-    /// already, kept current by its news. (A project chosen asked for all fourteen, one
-    /// after another: over a tunnel, the window waited on nine that said nothing of it.)
+    /// Vault, pins and their bands, six requests over one line. The host's parts are the
+    /// window's already, kept current by its news. (A project chosen asked for all fourteen
+    /// there were then, one after another: over a tunnel, the window waited on nine that
+    /// said nothing of it.)
     fn refresh_project(&mut self, cx: &mut Cx<Self>) {
         let (Some(conn), Some(tree)) = (self.conn.clone(), self.active_tree.clone()) else {
             self.refresh_live(cx);
@@ -2981,6 +3023,7 @@ impl ArmadaApp {
         if snap.pins_failed {
             self.pins_replaced(snap.pins, cx);
         } else {
+            self.pin_bands = snap.pin_bands;
             self.pins_came(snap.pins, cx);
         }
 
@@ -3347,6 +3390,7 @@ impl ArmadaApp {
                 t.begin_attach(agent.pty_id.as_deref(), picture.as_deref(), cx);
             }
         });
+        self.mark_run(cx);
         if !refresh && !another {
             return;
         }
@@ -3401,10 +3445,12 @@ impl ArmadaApp {
         // laid out, or while rows of it are lent to an alert, it is left as it is, and the
         // view says its size once the snapshot is in.)
         let (cols, rows) = self.terminal.read(cx).attach_grid();
-        let live = agent.state.is_live();
+        let not_running = (!agent.state.is_live()).then(|| format!("{}\r\n\x1b[?25l", olo_kit::tr!("{} isn't running. Start it to see its terminal.", handle)));
         // (A start waiting for Codex has no terminal yet: said where it will be, with when
         // and why, never the daemon's "no live PTY" in red.)
         let waits = agent.start_waits.as_ref().map(|wait| format!("{}\r\n\x1b[?25l", olo_kit::tr!("{} starts at {}: {}.", handle, start_wait_time(wait), wait.why)));
+        let starts = waits.is_some();
+        let instead = waits.or(not_running);
         let packed = self.status.as_ref().is_some_and(|s| s.helm_preview >= olo_armada_proto::helm_preview::VERSION);
         let (tree, who) = (tree_id.clone(), handle.clone());
         let (visit, project) = (self.connect_generation, self.project_generation);
@@ -3440,7 +3486,8 @@ impl ArmadaApp {
                 // host, has no screen to show: said where its screen would be. It was
                 // the daemon's "agent `big/w1` has no live PTY", in red in the status
                 // line, for choosing a tree whose first agent wasn't running.)
-                Ok(Err(_)) if !live || waits.is_some() => (AttachAnswer::Said(waits.unwrap_or_else(|| format!("{}\r\n\x1b[?25l", olo_kit::tr!("{} isn't running. Start it to see its terminal.", handle)))), None),
+                Ok(Err((code, why))) if !starts && code == "no_live_pty" => (AttachAnswer::Gone { instead, why }, None),
+                Ok(Err(_)) if instead.is_some() => (AttachAnswer::Said(instead.unwrap_or_default()), None),
                 // (Its program in the middle of drawing past the host's wait: shown when it
                 // next writes, said quietly over the pane, never "invalid value" in red.)
                 Ok(Err((code, _))) if code == "snapshot_err" => (AttachAnswer::Refused, None),
@@ -3471,11 +3518,8 @@ impl ArmadaApp {
                     // The header can now offer Unlock even if the host
                     // already gave us the terminal ID in the agent list.
                     cx.invalidate();
-                    // (One whose program has ended, kept to show why: no cursor, which
-                    // said it could be typed in.)
-                    let ended = self.current_agent_ref().is_some_and(|a| !a.state.is_live());
                     let ready = self.term_sync.take_ready();
-                    let run = self.term_sync.numbered_pty();
+                    let run = self.term_sync.screen_pty().filter(|_| numbered);
                     self.terminal.update(cx, |t, cx| {
                         if let Some(term) = ready {
                             t.install_agent(term, run, cx);
@@ -3483,9 +3527,6 @@ impl ArmadaApp {
                             t.load_host(&bytes, cx);
                         } else {
                             t.load_content(&bytes, cx);
-                        }
-                        if ended {
-                            t.write_vt(b"\x1b[?25l", cx);
                         }
                     });
                 }
@@ -3516,13 +3557,13 @@ impl ArmadaApp {
         if self.term_sync.denied() || self.active_tree.as_deref() != Some(tree) || self.agent_in_front() != Some(handle) {
             return None;
         }
-        Some((tree, handle, self.term_sync.attached_pty()?))
+        Some((tree, handle, self.term_sync.input_pty()?))
     }
 
     fn write_terminal(&self, bytes: Vec<u8>, typed: bool, prediction: u64, keys: Vec<olo_armada_proto::PtyKey>) -> bool {
         let Some((tree, handle, pty)) = self.agent_terminal_target() else { return false };
         // (Its program has ended: what is typed or pasted reaches nothing there.)
-        if self.run_over(pty) {
+        if self.shown_over() {
             return false;
         }
         self.pty_tx.send(PtyWrite {
@@ -4045,6 +4086,7 @@ impl ArmadaApp {
             Some(target) => target.edit_state(cx),
             None if let Some(reader) = self.focused_reader(cx).map(|r| r.read(cx)) => (!reader.selected_text().is_empty(), false, !reader.text().is_empty()),
             None if self.focused_reference_agent(cx).is_some() => (true, false, false),
+            None if self.vault_details_copyable(cx).is_some() => (true, false, false),
             // (A file manager shown: its location's field takes Copy and Paste while it is
             // edited; Select All selects its items.)
             None if files_shown => {
@@ -4078,7 +4120,16 @@ impl ArmadaApp {
             .separator()
             .item("Find…", "edit.find")
             .key("f")
-            .enabled(!self.is_disconnected() && !self.connecting)
+            .enabled(!self.is_disconnected() && !self.connecting);
+        // (Find in Pins again, on the Pins tab: Find Previous has no key, since a terminal's
+        // window can't tell ⇧⌘G from ⌘G; ⇧Return in the bar and its back button step back.)
+        let edit_menu = if self.tab == MainTab::Pins {
+            let finding = self.pins_finding();
+            edit_menu.item("Find Again", "find-again").key("g").enabled(finding).item("Find Previous", "find-previous").enabled(finding)
+        } else {
+            edit_menu
+        };
+        let edit_menu = edit_menu
             .item("Find Agents…", "edit.agents")
             .enabled(!self.is_disconnected() && !self.connecting);
         let edit_menu = self
@@ -4127,9 +4178,10 @@ impl ArmadaApp {
 
         let agent_menu = self.agent_menu();
 
+        let (hide, show) = if self.tab == MainTab::Vault { ("Hide Details", "Show Details") } else { ("Hide Preview", "Show Preview") };
         let (preview_label, preview_enabled) = match self.active_split() {
-            Some(split) => (if !split.collapsed() && !split.gave_way() { "Hide Preview" } else { "Show Preview" }, !split.gave_way()),
-            None => ("Show Preview", false),
+            Some(split) => (if !split.collapsed() && !split.gave_way() { hide } else { show }, !split.gave_way()),
+            None => (show, false),
         };
         let mut view_menu = Menu::new("View").item(sidebar_label, "sidebar").key("s").item(preview_label, "preview").enabled(preview_enabled).separator();
         view_menu = self
@@ -4144,6 +4196,22 @@ impl ArmadaApp {
                 .item("MCP Servers", "integrations.servers").checked(!self.integrations.skills())
                 .item("Skills", "integrations.skills").checked(self.integrations.skills());
         }
+        // (The pins' comments and what asks the person: on the Pins tab. Find in Pins is
+        // Edit ▸ Find…'s there.)
+        if self.tab == MainTab::Pins {
+            let here = !self.is_disconnected() && !self.pins.is_empty();
+            let comments = here && self.pins_comments_kept();
+            let me = self.reader_here();
+            let new = self.pins.iter().any(|p| p.thread.as_ref().is_some_and(|t| t.is_open() && t.new_for(&me) > 0));
+            view_menu = view_menu
+                .separator()
+                .item(if self.pins_pane.comments.shown { "Hide Comments" } else { "Show Comments" }, "pins.comments")
+                .enabled(comments)
+                .item("Next New Comment", "pins.next-comment")
+                .enabled(comments && new)
+                .item("Next Pin That Asks", "pins.next-ask")
+                .enabled(here && self.pins.iter().any(|p| p.attention.is_some()));
+        }
         // (The pins folded or opened, all of them: on the Pins tab, where the daemon keeps
         // folds. A pin's own is in its menu and on its box's latch.)
         {
@@ -4151,9 +4219,9 @@ impl ArmadaApp {
             view_menu = view_menu
                 .separator()
                 .item("Collapse All Pins", "pins.fold-all")
-                .enabled(folds && self.pins.iter().any(|p| !p.is_folded()))
+                .enabled(folds && self.pins.iter().any(|p| !self.pins_pane.folded(p)))
                 .item("Expand All Pins", "pins.open-all")
-                .enabled(folds && self.pins.iter().any(olo_armada_proto::PinInfo::is_folded));
+                .enabled(folds && self.pins.iter().any(|p| p.resolved.is_none() && self.pins_pane.own_folded(p)));
         }
 
         // The terminals: the text's size, light or dark, and which of Olo's terminal themes
@@ -5645,6 +5713,7 @@ impl View for ArmadaApp {
             self.activity_looked(cx);
             self.pins_looked(cx);
         }
+        self.glimpses_kept(cx);
     }
 
     fn save_state(&mut self, cx: &mut Cx<Self>) -> Option<String> {
@@ -5670,6 +5739,7 @@ impl View for ArmadaApp {
             status_drafts: self.status_message.drafts(cx),
             pins_drafts: self.pins_message.drafts(cx),
             status_split: Some((self.status_split.height(), self.status_split.collapsed())),
+            vault_split: Some((self.vault_pane.details.split.height(), self.vault_pane.details.split.collapsed())),
             unlocked_terminals: self.unlocked_terminals.iter().cloned().collect(),
             file_managers: self.file_managers.iter().filter_map(crate::file_manager::FileManager::kept).collect(),
             file_manager_shown: self.selected_files.and_then(|id| self.file_managers.iter().filter(|f| f.kept().is_some()).position(|f| f.id == id)),
@@ -5687,6 +5757,8 @@ impl View for ArmadaApp {
             screens_query: self.screens_pane.query().to_owned(),
             screens_show_stopped: self.screens_pane.show_stopped(),
             screen: self.saved_screen(),
+            pins_comments: self.comments_saved(cx),
+            pins_find: self.find_saved(),
         };
         serde_json::to_string(&saved).ok()
     }
@@ -5759,6 +5831,7 @@ impl View for ArmadaApp {
                 self.copy_agent_reference(self.reference_text(agent), &handle, cx);
             }
             "terminal.copy" if let Some(target) = self.edit_field(cx) => target.copy(cx),
+            "terminal.copy" if let Some(copy) = self.vault_details_copyable(cx) => self.message(copy, cx),
             "terminal.copy" if let Some(reader) = self.focused_reader(cx) => {
                 let text = reader.read(cx).selected_text().to_owned();
                 if !text.is_empty() {
@@ -5784,6 +5857,17 @@ impl View for ArmadaApp {
                 self.helm_message(helm::Message::Sidebar(true), cx);
                 self.helm.search.update(cx, |s, cx| s.focus(cx));
             }
+            "edit.find" if self.tab == MainTab::Pins && !self.pins.is_empty() && !self.is_disconnected() => self.message(Msg::Pins(crate::pins::PinsMsg::Find(crate::pins::FindMsg::Open)), cx),
+            "find-again" if self.tab == MainTab::Pins && self.pins_finding() => self.message(Msg::Pins(crate::pins::PinsMsg::Find(crate::pins::FindMsg::Step(false))), cx),
+            "find-previous" if self.tab == MainTab::Pins && self.pins_finding() => self.message(Msg::Pins(crate::pins::PinsMsg::Find(crate::pins::FindMsg::Step(true))), cx),
+            "pins.comments" if self.tab == MainTab::Pins => self.message(Msg::Pins(crate::pins::PinsMsg::ShowComments(None, false)), cx),
+            "pins.comment" if self.tab == MainTab::Pins => {
+                if let Some(pin) = self.pin_in_reach(cx) {
+                    self.message(Msg::Pins(crate::pins::PinsMsg::ShowComments(Some(pin), true)), cx);
+                }
+            }
+            "pins.next-comment" if self.tab == MainTab::Pins => self.next_new_comment(cx),
+            "pins.next-ask" if self.tab == MainTab::Pins => self.next_pin_that_asks(cx),
             "edit.find" => {
                 if self.is_disconnected() || self.connecting {
                     return true;
@@ -5949,6 +6033,7 @@ impl View for ArmadaApp {
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
         self.note_place(cx, false);
+        self.vault_details_keep();
         if self.helm.active {
             return self.helm_body(cx);
         }
@@ -6253,6 +6338,7 @@ impl View for ArmadaApp {
         }
         self.retire_request(cx);
         self.keyboard_after(asked, tab, cx);
+        self.glimpses_kept(cx);
         self.tell_hosts_dialog();
         self.say_where(cx);
         self.quick_review_status();
@@ -6302,6 +6388,7 @@ impl ArmadaApp {
         self.ports = Default::default();
         self.conn = Some(payload.conn);
         self.pins_pane.link += 1;
+        self.comments_reconnected();
         self.activity.preview.retry_link_failures();
         self.typing_through_conn();
         self.connection_error = None;
@@ -6577,7 +6664,6 @@ impl ArmadaApp {
                 }
                 if was == MainTab::Pins && self.tab != MainTab::Pins {
                     self.navigation.mark_pin(None);
-                    self.pins_left();
                 }
                 if was == MainTab::Screens && self.tab != MainTab::Screens {
                     self.screens_left(cx);
@@ -7201,12 +7287,15 @@ impl ArmadaApp {
                 let messenger = cx.messenger();
                 let imported = matches!(which, Msg::OpenVaultImportDialog);
                 let project = self.project_generation;
-                let landed = Arc::new(move |item| {
-                    messenger.send(Msg::VaultItemLanded(project, item, imported));
-                });
                 if imported {
-                    VaultImportDialog::open(conn, tree_id, crate::vault_tab::VaultReach::of(&self.vault), landed);
+                    let landed = Arc::new(move |item, left_out| {
+                        messenger.send(Msg::VaultItemLanded(project, item, true, left_out));
+                    });
+                    self.open_vault_import(conn, tree_id, landed);
                 } else {
+                    let landed = Arc::new(move |item| {
+                        messenger.send(Msg::VaultItemLanded(project, item, false, None));
+                    });
                     crate::vault_add_dialog::VaultAddDialog::open(Arc::new(move |request| conn.call(request)), tree_id, crate::vault_tab::VaultReach::of(&self.vault), landed);
                 }
             }
@@ -7217,7 +7306,7 @@ impl ArmadaApp {
                 }
                 cx.invalidate();
             }
-            Msg::VaultItemLanded(project, item, imported) => {
+            Msg::VaultItemLanded(project, item, imported, left_out) => {
                 if project != self.project_generation {
                     return;
                 }
@@ -7226,10 +7315,13 @@ impl ArmadaApp {
                 if self.active_tree.as_deref() != Some(item.tree_id.as_str()) {
                     return;
                 }
-                let said = crate::vault_tab::VaultReach::of(&self.vault).landed(&item, imported);
+                let said = match left_out {
+                    Some(left_out) => olo_kit::tr!("Imported “{}” into the Vault without its {}.", item.title, left_out),
+                    None => crate::vault_tab::VaultReach::of(&self.vault).landed(&item, imported),
+                };
                 self.say(said, false, cx);
                 self.clear_vault_filter(cx);
-                self.selected_vault_items = vec![item.item_id.clone()];
+                self.select_vault_items(vec![item.item_id.clone()]);
                 self.keep_vault_question();
                 self.vault.items.retain(|i| i.item_id != item.item_id);
                 self.vault.items.push(item);
@@ -7333,6 +7425,7 @@ impl ArmadaApp {
                 // (Ended, as the answer or the agent's record says, whichever came first: the
                 // answer is the run's last screen.)
                 let ended = over.is_some()
+                    || (matches!(answer, AttachAnswer::Gone { .. }) && self.term_sync.missed().is_some())
                     || self.agents.iter().any(|a| a.tree_id == tree && a.handle == handle && !a.state.is_live())
                     || matches!(&answer, AttachAnswer::Snapshot { pty_id, .. } if self.run_over(pty_id));
                 // (Known before the answer is taken: its last screen is shown, and nothing
@@ -7340,6 +7433,22 @@ impl ArmadaApp {
                 if let Some(pty) = over {
                     self.pty_ended(pty, cx);
                 }
+                let answer = match answer {
+                    AttachAnswer::Gone { instead, why } => match (self.term_sync.gone(), instead) {
+                        // (Stopped while this app was behind on it. Said to be not running,
+                        // those words took its last screen's place.)
+                        (Some(run), _) => {
+                            self.pty_ended(run, cx);
+                            AttachAnswer::Failed
+                        }
+                        (None, Some(words)) => AttachAnswer::Said(words),
+                        (None, None) => {
+                            self.say(why, true, cx);
+                            AttachAnswer::Failed
+                        }
+                    },
+                    answer => answer,
+                };
                 let answer = match answer {
                     AttachAnswer::Snapshot { pty_id, seq, bytes } => term_sync::Answer::Snapshot { pty_id, seq, bytes },
                     AttachAnswer::Denied(why) => {
@@ -7366,7 +7475,7 @@ impl ArmadaApp {
                         });
                         term_sync::Answer::Failed
                     }
-                    AttachAnswer::Failed => term_sync::Answer::Failed,
+                    AttachAnswer::Gone { .. } | AttachAnswer::Failed => term_sync::Answer::Failed,
                 };
                 let numbered = matches!(answer, term_sync::Answer::Snapshot { seq: Some(_), .. });
                 let denied = self.term_sync.denied();
@@ -7394,7 +7503,7 @@ impl ArmadaApp {
                 }
                 // (What was held for a run that is over is let go, with the clipboard's text
                 // still asked for it.)
-                let run = self.term_sync.attached_pty().filter(|pty| !self.run_over(pty)).map(str::to_owned);
+                let run = self.term_sync.input_pty().filter(|_| !self.shown_over()).map(str::to_owned);
                 let waiting = self.term_sync.waiting();
                 let held = self.terminal.update(cx, |t, cx| t.finish_picture(&dos, run.as_deref(), waiting, cx));
                 self.apply_term(dos, cx);
@@ -7810,8 +7919,6 @@ impl ArmadaApp {
                                 self.term_sync.show(None);
                             }
                             self.sync_terminal_for_selected(cx);
-                        } else if ended_shown {
-                            self.terminal.update(cx, |t, cx| t.write_vt(b"\x1b[?25l", cx));
                         }
                         // (Its news may say the run shown has ended before the host's push does,
                         // or where an older host sends none.)
@@ -7946,15 +8053,17 @@ impl ArmadaApp {
                     self.pin_asked_elsewhere(&ev, cx);
                     self.fleet_event(&ev, cx);
                 }
-                ServerPush::PinsUpdated { tree_id, pins } => {
+                ServerPush::PinsUpdated { tree_id, pins, bands } => {
                     if self.active_tree.as_deref() == Some(tree_id.as_str()) {
                         let old_pins_badge = self.pin_badge_summary();
+                        self.pin_bands = bands;
                         self.pins_came(pins, cx);
                         if !self.helm.active && (self.tab == MainTab::Pins || self.pin_badge_summary() != old_pins_badge) {
                             cx.invalidate();
                         }
                     }
                 }
+                ServerPush::PinCommentsUpdated { tree_id, name, thread, said } => self.thread_came(&tree_id, &name, thread, said, cx),
                 ServerPush::RemindersChanged { tree_id, handle } => self.tell_advanced(&tree_id, &handle, advanced::AdvancedMsg::RemindersChanged),
                 // (Pruned, by whoever did it: gone from the list here as from the host.)
                 ServerPush::AgentRemoved { tree_id, agent_id, handle } => self.told_removed(&tree_id, &agent_id, &handle, cx),
@@ -8289,6 +8398,8 @@ impl ArmadaApp {
             Msg::ArrivalsDue => self.arrivals_due(cx),
             Msg::Arrival(event) => self.arrival_event(event, cx),
             Msg::VaultPicked => self.vault_picked(cx),
+            Msg::VaultReference => self.copy_vault_references(cx),
+            Msg::VaultDetails(msg) => self.vault_details_message(msg, cx),
             Msg::VaultFilter => self.vault_filter(cx),
             Msg::VaultEdit => self.edit_vault(cx),
             Msg::VaultApply(generation, item, options) => self.apply_vault(generation, *item, options, cx),
@@ -9572,16 +9683,22 @@ fn armada_empty_well(icon: &'static str, title: impl Into<SharedString>, detail:
 /// language, words made as it runs (a reason, a path, a name) as they are. (Every well
 /// in Armada was in English: they were made strings, which nothing looks up.)
 fn armada_empty_well_with(icon: &'static str, title: impl Into<SharedString>, detail: impl Into<SharedString>, compact: bool, measure: f32, more: Vec<Element>) -> Element {
-    empty_state(icon, title, detail, compact, measure, more, true)
+    empty_state(icon, title, detail, compact, measure, more, Some(theme::palette().document_background))
+}
+
+/// [`armada_empty_well`] on the panel's ground, for a pane whose well has that ground with
+/// something in it too.
+fn armada_empty_pane(icon: &'static str, title: impl Into<SharedString>, detail: impl Into<SharedString>, compact: bool) -> Element {
+    empty_state(icon, title, detail, compact, 300.0, Vec::new(), Some(theme::palette().panel_background))
 }
 
 /// The same words where the agents' list would be, on the sidebar's own ground: the list
 /// has no well there, and neither has what stands in for it.
 fn side_empty(icon: &'static str, title: impl Into<SharedString>, detail: impl Into<SharedString>, compact: bool, measure: f32, more: Vec<Element>) -> Element {
-    empty_state(icon, title, detail, compact, measure, more, false)
+    empty_state(icon, title, detail, compact, measure, more, None)
 }
 
-fn empty_state(icon: &'static str, title: impl Into<SharedString>, detail: impl Into<SharedString>, compact: bool, measure: f32, more: Vec<Element>, well: bool) -> Element {
+fn empty_state(icon: &'static str, title: impl Into<SharedString>, detail: impl Into<SharedString>, compact: bool, measure: f32, more: Vec<Element>, ground: Option<Rgba>) -> Element {
     let title_s = olo_kit::words::of(title);
     let detail: SharedString = detail.into();
     // (No words under the title, and something under them: no empty line between, which
@@ -9589,15 +9706,16 @@ fn empty_state(icon: &'static str, title: impl Into<SharedString>, detail: impl 
     let said = !detail.is_empty() || more.is_empty();
     let detail_s = olo_kit::words::of(detail);
 
-    let bg = canvas(|g, b| {
-        let p = theme::palette();
-        let inner = style::inset(g, b, 2.0);
-        style::fill_rect(g, inner, style::c(p.document_background));
-        style::sunken(g, b, &p, false);
-    })
-    .paint_key(style::key(("empty-well-bg", icon)))
-    .absolute()
-    .inset_0();
+    // (In a well: its ground and its frame.)
+    let bg = ground.map(|ground| {
+        canvas(move |g, b| {
+            style::fill_rect(g, style::inset(g, b, 2.0), style::c(ground));
+            style::sunken(g, b, &theme::palette(), false);
+        })
+        .paint_key(style::key(("empty-well-bg", icon, ground)))
+        .absolute()
+        .inset_0()
+    });
 
     let mut content = div().w_full().max_w(px(measure)).flex().flex_col().items_center().gap(px(m::TIGHT)).flex_shrink_0();
     if !compact {
@@ -9633,8 +9751,8 @@ fn empty_state(icon: &'static str, title: impl Into<SharedString>, detail: impl 
         .flex()
         .flex_col()
         .items_center()
-        .px(px(if well { m::SECTION } else { m::SPACING }))
-        .children(well.then_some(bg))
+        .px(px(if bg.is_some() { m::SECTION } else { m::SPACING }))
+        .children(bg)
         .child(div().flex_1())
         .child(content)
         .child(div().flex_1())
@@ -10404,7 +10522,7 @@ fn snapshot_from_host(
         .filter(|id| projects::is_shown(&trees, id, makes_projects))
         .or_else(|| projects::shown(&trees, makes_projects).next().map(|t| t.tree_id.clone()));
 
-    let FullSnapshot { agents, board, jobs, jobs_failed, vault, pins, pins_failed, .. } = match active_tree.clone() {
+    let FullSnapshot { agents, board, jobs, jobs_failed, vault, pins, pin_bands, pins_failed, .. } = match active_tree.clone() {
         Some(tree) => fetch_project_until(conn, tree, asked, deadline, dial)?,
         None => {
             let vault = match call(Request::VaultList { tree_id: String::new(), agent_handle: None, from_shell: false }) {
@@ -10480,6 +10598,7 @@ fn snapshot_from_host(
         screens_helper_revision: None,
         presence,
         pins,
+        pin_bands,
         pins_failed,
         active_tree,
         status,
@@ -10490,8 +10609,8 @@ fn snapshot_from_host(
 }
 
 /// Project `tree` read from the host, its own parts alone ([`ArmadaApp::refresh_project`]):
-/// its agents, board, jobs, Vault and pins, five requests where [`fetch_snapshot`] makes
-/// fourteen.
+/// its agents, board, jobs, Vault, pins and their bands, six requests where
+/// [`fetch_snapshot`] makes fifteen.
 fn fetch_project(conn: &Arc<ArmadaConn>, tree: String, asked: Option<u64>) -> Result<FullSnapshot, String> {
     fetch_project_until(conn, tree, asked, std::time::Instant::now() + transport::CONNECT_WAIT, None)
 }
@@ -10503,6 +10622,8 @@ fn fetch_project_until(conn: &Arc<ArmadaConn>, tree: String, asked: Option<u64>,
         Request::JobList { tree_id: tree.clone(), listed: olo_armada_proto::JobsListed::Both },
         Request::VaultList { tree_id: tree.clone(), agent_handle: None, from_shell: false },
         Request::PinList { tree_id: tree.clone() },
+        // (An older host refuses it: no bands, the board it had.)
+        Request::PinBands { tree_id: tree.clone(), ask: olo_armada_proto::pin_board::PinBandAsk::List },
     ];
     let replies = if let Some(line) = conn.navigation_line() {
         line.batch(requests, transport::remaining(deadline)?)?
@@ -10527,7 +10648,11 @@ fn fetch_project_until(conn: &Arc<ArmadaConn>, tree: String, asked: Option<u64>,
         Some(ResponseData::Pins(p)) => (p, false),
         _ => (Vec::new(), true),
     };
-    Ok(FullSnapshot { agents, board, jobs, jobs_failed, vault, pins, pins_failed, active_tree: Some(tree.clone()), asked, asked_for: Some(tree), project_only: true, ..FullSnapshot::default() })
+    let pin_bands = match next() {
+        Some(ResponseData::PinBands(bands)) => bands,
+        _ => Vec::new(),
+    };
+    Ok(FullSnapshot { agents, board, jobs, jobs_failed, vault, pins, pin_bands, pins_failed, active_tree: Some(tree.clone()), asked, asked_for: Some(tree), project_only: true, ..FullSnapshot::default() })
 }
 
 /// The program key used by the sidebar filter. A terminal has its own key.
@@ -13551,6 +13676,7 @@ mod tree_rows {
             count: 1,
             seen: true,
             archived: false,
+            counted_to: None,
             file: None,
         };
         let answered = ActivityItem {
@@ -14642,6 +14768,70 @@ mod tree_rows {
             advanced.close();
             window.close();
         }
+    }
+
+    #[test]
+    fn harness_change_conversation_pane_can_confirm_the_recorded_one() {
+        let _lint = olo_kit::lint::Lint::new();
+        let mut shown = agent("a", AgentState::Stopped);
+        shown.lineage.conversation_id = Some("recorded".into());
+        shown.lineage.unsure = Some(olo_armada_proto::ConversationUnsure { reported: Some("reported".into()), at_ms: 1, why: "Unsure".into(), passed_over: false });
+        let dir = crate::test_dir::TestDir::new("conversation-review");
+        let sock = dir.join("d.sock");
+        let host_agent = shown.clone();
+        let asked = crate::projects::test_host::serve(&sock, move |req| match req {
+            Request::AgentSetAdvanced { .. } => Ok(ResponseData::Agent(host_agent.clone())),
+            Request::InboxList { .. } => Ok(ResponseData::Inbox(Vec::new())),
+            Request::SessionList { .. } => Ok(ResponseData::Conversations(vec![
+                olo_armada_proto::ConversationInfo { id: "recorded".into(), cli: Some(CliKind::Claude), current: true, there: true, first_words: Some("Recorded work".into()), ..Default::default() },
+                olo_armada_proto::ConversationInfo { id: "reported".into(), cli: Some(CliKind::Claude), reported: true, there: true, first_words: Some("Reported work".into()), ..Default::default() },
+            ])),
+            Request::SessionUse { .. } => Ok(ResponseData::Ok),
+            other => panic!("unexpected {other:?}"),
+        });
+        let user = UserIdentity { handle: "zoe".into(), display_name: String::new(), email: String::new(), auth_level: AuthLevel::LocalPeer { uid: 0 } };
+        let conn = Arc::new(ArmadaConn::LocalUnix { sock_path: sock, user, next_id: Default::default(), wait: ADVANCED_HANG_GUARD });
+        let advanced = advanced::AdvancedWindow::open(conn, HostName::Here, shown, PoolStatus::default(), Vec::new());
+        let applied = ask_with_guard(&advanced, ADVANCED_HANG_GUARD, |w, _| w.opening.1.take().unwrap());
+        let (mut probe, mut reminders) = (false, false);
+        while !probe || !reminders {
+            match applied.recv_timeout(ADVANCED_HANG_GUARD).unwrap() {
+                advanced::Asked::Probe => probe = true,
+                advanced::Asked::Reminders => reminders = true,
+                _ => unreachable!(),
+            }
+        }
+        ask(&advanced, |w, cx| w.message(advanced::AdvancedMsg::Conversation(advanced::ConversationMsg::Show), cx));
+        let until = std::time::Instant::now() + ADVANCED_HANG_GUARD;
+        loop {
+            if olo_kit::lint::nodes(&advanced).iter().any(|node| node.role == "Row" && node.name.as_deref().is_some_and(|name| name.contains("Recorded work"))) {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "conversations were not listed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rows = olo_kit::lint::nodes(&advanced);
+        let row = |name: &str| rows.iter().find(|n| n.role == "Row" && n.name.as_deref().is_some_and(|words| words.contains(name))).expect("conversation row");
+        assert_eq!(row("Reported work").selected, Some(true));
+        let recorded = row("Recorded work");
+        let at = point(px(recorded.x + 12.0), px(recorded.y + recorded.height / 2.0));
+        ask(&advanced, move |_, cx| cx.headless_move(at, None, Default::default())).recv_timeout(WAIT).unwrap();
+        ask(&advanced, move |_, cx| cx.headless_button(at, MouseButton::Left, true)).recv_timeout(WAIT).unwrap();
+        ask(&advanced, move |_, cx| cx.headless_button(at, MouseButton::Left, false)).recv_timeout(WAIT).unwrap();
+        let nodes = olo_kit::lint::nodes(&advanced);
+        assert!(nodes.iter().any(|node| node.role == "Row" && node.name.as_deref().is_some_and(|name| name.contains("Recorded work")) && node.selected == Some(true)), "{nodes:?}");
+        let button = nodes.into_iter().find(|node| node.name.as_deref() == Some("Resume This One")).expect("Resume This One");
+        assert!(button.enabled);
+        ask(&advanced, |w, cx| w.message(advanced::AdvancedMsg::Conversation(advanced::ConversationMsg::Resume), cx));
+        let until = std::time::Instant::now() + WAIT;
+        loop {
+            if let Request::SessionUse { conversation_id, conversation_cli, .. } = asked.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("SessionUse") {
+                assert_eq!(conversation_id.as_deref(), Some("recorded"));
+                assert_eq!(conversation_cli, Some(CliKind::Claude));
+                break;
+            }
+        }
+        advanced.close();
     }
 
     #[test]
@@ -22046,7 +22236,7 @@ mod terminal_typing_and_status_tests {
             live_a.updated_at = 200;
             app.message(Msg::Heard(from.clone(), Box::new(ServerPush::AgentUpdated(live_a.clone()))), cx);
             app.message(Msg::Heard(from.clone(), Box::new(ServerPush::AgentRemoved { tree_id: "site".into(), handle: "b".into(), agent_id: "id-b".into() })), cx);
-            app.message(Msg::Heard(from.clone(), Box::new(ServerPush::PinsUpdated { tree_id: "site".into(), pins: vec![new_pin.clone()] })), cx);
+            app.message(Msg::Heard(from.clone(), Box::new(ServerPush::PinsUpdated { tree_id: "site".into(), pins: vec![new_pin.clone()], bands: Vec::new() })), cx);
             app.message(Msg::Heard(from.clone(), Box::new(ServerPush::VaultUpdated(new_vault.clone()))), cx);
 
             // Late targeted ActionRefreshed arrives with pre-push snapshots.
@@ -22474,7 +22664,7 @@ mod terminal_typing_and_status_tests {
         window.update(move |app, cx| {
             let from = Arc::downgrade(&conn);
             // Same wants_person() count (1 -> 1), but transitions from attention to waits.
-            app.message(Msg::Heard(from, Box::new(ServerPush::PinsUpdated { tree_id: "site".into(), pins: vec![pin_wait] })), cx);
+            app.message(Msg::Heard(from, Box::new(ServerPush::PinsUpdated { tree_id: "site".into(), pins: vec![pin_wait], bands: Vec::new() })), cx);
             cx.after_flush(move |_| { let _ = done_tx.send(()); });
         });
         done_rx.recv_timeout(TEST_HANG_GUARD).unwrap();

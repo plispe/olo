@@ -73,16 +73,20 @@ impl PinsPane {
 
     /// A `file` block: the pin's file of its `file` key, its `note` in place of the file's
     /// own where it gives one; a key the pin hasn't, said.
-    pub(super) fn pin_file_block<H: PinHost>(&mut self, cx: &mut Cx<H>, pin: &PinInfo, block: &Value, width: f32) -> Element {
+    pub(super) fn pin_file_block<H: PinHost>(&mut self, cx: &mut Cx<H>, pin: &PinInfo, block: &Value, width: f32, at: usize) -> Element {
         let data = self.binding(pin);
         let key = prop_text(block, data, "file");
+        let note = block.get("note").is_some().then(|| prop_text(block, data, "note"));
         let Some(file) = pin.files.iter().find(|f| f.key == key) else {
+            // (Its note's links spent all the same, as its host counts them.)
+            if let Some(note) = &note {
+                self.spend_words(pin, note, NOTE_MAX, true);
+            }
             return StringView::new(olo_kit::tr!("(No file “{}” on this pin.)", clean(&key, MOST_LABEL))).small(true).dim(true).wrap(true).into_element();
         };
-        let note = block.get("note").is_some().then(|| prop_text(block, data, "note"));
         self.files.placed.push(key);
         let beside = Self::buttons_beside(width);
-        self.file_row(cx, pin, file, note, beside)
+        self.file_row(cx, pin, file, note, beside, (at, 0), width)
     }
 
     /// The pin's files no block placed, in the order put, and under them Save All, or the
@@ -97,8 +101,16 @@ impl PinsPane {
         let beside = Self::buttons_beside(width);
         let mut col = div().flex().flex_col().gap(px(m::STACK)).w_full();
         for file in rest {
-            col = col.child(self.file_row(cx, pin, file, None, beside));
+            // (Its note's place among the pin's words: under every block, by the file's own.
+            // So is its place to Find.)
+            let nth = pin.files.iter().position(|f| f.item_id == file.item_id).unwrap_or_default();
+            self.path = olo_armada_proto::pin_view::outline::foot_path(nth);
+            let things = self.find_things(pin);
+            let found = self.found_in(pin, things.iter());
+            let row = self.marked(found.clone(), |pane| pane.file_row(cx, pin, file, None, beside, (0, nth as u32), width));
+            col = col.child(self.find_held(found.as_ref(), row));
         }
+        self.path.clear();
         if let Some(saving) = self.saving_of(pin) {
             let pr = &saving.progress;
             let label = if pr.count > 1 { olo_kit::tr!("Saving {} of {}: {}…", pr.index, pr.count, pr.name) } else { olo_kit::tr!("Saving {}…", pr.name) };
@@ -136,7 +148,8 @@ impl PinsPane {
     /// One file: its name, its size and when it was put, and its note (`note`, a block's,
     /// in place of its own); Save, or once saved Open and Show in Folder, beside its name or
     /// on the line under it.
-    fn file_row<H: PinHost>(&mut self, cx: &mut Cx<H>, pin: &PinInfo, file: &PinFile, note: Option<String>, beside: bool) -> Element {
+    #[allow(clippy::too_many_arguments)]
+    fn file_row<H: PinHost>(&mut self, cx: &mut Cx<H>, pin: &PinInfo, file: &PinFile, note: Option<String>, beside: bool, place: words::WordsAt, width: f32) -> Element {
         let id = format!("pin {} file {}", pin.name, file.key);
         let idle = self.conn.is_some() && self.files.saving.is_none();
         let size = if beside { style::PLAIN_SIZE } else { style::SMALL_SIZE };
@@ -174,14 +187,14 @@ impl PinsPane {
             facts_line = facts_line.child(buttons);
         }
         let mut row = div().flex().flex_col().w_full().child(name_line).child(facts_line);
-        let note = note.unwrap_or_else(|| file.note.clone());
-        let note = shown(&note, NOTE_MAX, true).0;
-        if !note.trim().is_empty() {
+        let note = self.linked(pin, &note.unwrap_or_else(|| file.note.clone()), NOTE_MAX, true);
+        if !note.text.trim().is_empty() {
             // (Under the buttons where they are on the line under its name, a control's room
             // from them; else 2 points under that line's words. At 2 under Save, in Russian,
             // whose buttons go under a pin's name at wider pins, found-6 d.)
             let gap = if beside { 2.0 } else { m::TIGHT };
-            row = row.child(div().pt(px(gap)).w_full().child(StringView::new(note).small(true).dim(true).wrap(true)));
+            let note = self.linked_words(cx, pin, place, note, words::Look::small_dim(), width);
+            row = row.child(div().pt(px(gap)).w_full().child(note));
         }
         if let Some(keys) = self.keys.last_mut() {
             let h = olo_kit::FocusHandle::new();
@@ -451,10 +464,53 @@ pub(crate) mod tests {
         for (variable, folder) in [("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
             run.env(variable, home.join(folder));
         }
-        let out = run.output().unwrap();
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && said.contains("1 passed"), "{name}, in a home of its own:\n{said}");
+        const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(75);
+        let (status, said) = run_to_its_end(run, HANG_GUARD);
+        let Some(status) = status else { panic!("hang guard: {name}, in a home of its own, didn't end within {HANG_GUARD:?}:\n{said}") };
+        assert!(status.success() && said.contains("1 passed"), "{name}, in a home of its own:\n{said}");
         None
+    }
+
+    /// How `run` ended, none where it was still going when `guard` was over and was killed; and
+    /// all it said by then. (Both of its outputs go to a file. Read from pipes, it was taken to
+    /// end when they did, which one that closes them and goes on, or leaves them to a process it
+    /// started, does at another time.)
+    fn run_to_its_end(mut run: std::process::Command, guard: std::time::Duration) -> (Option<std::process::ExitStatus>, String) {
+        let dir = crate::test_dir::TestDir::new("run-said");
+        let said = std::fs::File::create(dir.join("said")).unwrap();
+        run.stdin(std::process::Stdio::null()).stdout(said.try_clone().unwrap()).stderr(said);
+        let status = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut child = tokio::process::Command::from(run).spawn().unwrap();
+            match tokio::time::timeout(guard, child.wait()).await {
+                Ok(status) => Some(status.unwrap()),
+                Err(_) => {
+                    child.kill().await.unwrap();
+                    None
+                }
+            }
+        });
+        (status, String::from_utf8_lossy(&std::fs::read(dir.join("said")).unwrap()).into_owned())
+    }
+
+    /// A test run in a process of its own is waited for by its process, whatever becomes of
+    /// its outputs. (Faults: one that closed both and hung was waited for without end, past the
+    /// hang guard; and one that passed was failed as hung while a process it had started still
+    /// held them.)
+    #[test]
+    fn a_run_of_its_own_ends_with_its_process_and_not_its_outputs() {
+        let sh = |script: &str| {
+            let mut run = std::process::Command::new("/bin/sh");
+            run.args(["-c", script]);
+            run
+        };
+        // (Ends by itself long after: only the guard ends it now.)
+        let (status, _) = run_to_its_end(sh("exec >&- 2>&-; exec sleep 600"), std::time::Duration::from_secs(1));
+        assert!(status.is_none(), "it ended by itself: {status:?}");
+        let (status, said) = run_to_its_end(sh("sleep 600 & echo $!"), WAIT);
+        let left: i32 = said.trim().parse().expect("the process it left");
+        // SAFETY: a signal to the `sleep` started above, which nothing has waited for.
+        assert_eq!(unsafe { libc::kill(left, libc::SIGKILL) }, 0, "the process it left had ended");
+        assert!(status.is_some_and(|status| status.success()), "taken to hang: {status:?}");
     }
 
     fn choose_downloads(home: &Path, name: &str) -> PathBuf {
@@ -550,7 +606,7 @@ pub(crate) mod tests {
 
     /// The host's news that project t has no pins left.
     fn no_pins_left() -> Msg {
-        Msg::Push(Box::new(olo_armada_proto::ServerPush::PinsUpdated { tree_id: "t".into(), pins: Vec::new() }))
+        Msg::Push(Box::new(olo_armada_proto::ServerPush::PinsUpdated { tree_id: "t".into(), pins: Vec::new(), bands: Vec::new() }))
     }
 
     fn press(window: &olo_kit::WindowHandle<ArmadaApp>, msg: FilesMsg) {

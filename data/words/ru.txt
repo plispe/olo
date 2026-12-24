@@ -454,6 +454,12 @@ A Vault is a project’s. Launch a lead agent to make this host’s first projec
 A Vault is a project’s: launch a lead agent to make this host’s first project.
 Сейф принадлежит проекту: запустите ведущего агента, чтобы создать первый проект этого хоста.
 
+A Vault item can have up to 100 attachments.
+У элемента сейфа может быть не более 100 вложений.
+
+A Vault item’s attachments can hold up to 64 MB in all.
+Вложения одного элемента сейфа могут занимать в сумме не более 64 МБ.
+
 A WireGuard file (from the server, or wg-quick's) is kept with its keys; its DNS servers are asked alone while it's connected.
 Файл WireGuard с сервера или из wg-quick сохраняется вместе с ключами. Пока соединение активно, запросы идут только на указанные в нём DNS-серверы.
 
@@ -1612,6 +1618,12 @@ An app
 An application is keeping the display awake.
 Приложение не даёт экрану погаснуть.
 
+An attachment can hold up to 8 MB.
+Вложение может занимать не более 8 МБ.
+
+An attachment needs a name of one line, up to 255 characters.
+Вложению нужно имя в одну строку, не длиннее 255 символов.
+
 An earlier Set Up gave olo-agent-armada passwordless sudo here, as its record on the host says: while it has it, every agent on this host can be root, with no sandbox.
 Прежняя настройка дала olo-agent-armada здесь sudo без пароля, как говорит её запись на хосте: пока оно есть, любой агент на этом хосте может стать root, песочницы нет.
 
@@ -1969,6 +1981,12 @@ Armada начала заново
 Armada can’t save its settings: this host is kept until it quits, or for good once you start fresh.
 Armada не может сохранить свои настройки: этот узел сохраняется до выхода из Armada или навсегда, когда вы начнёте заново.
 
+Armada couldn’t confirm which conversation {} is in.
+Armada не смогла подтвердить, в какой беседе находится {}.
+
+Armada couldn’t confirm which conversation {} is in. Choose it in Advanced… ▸ Conversation, then try again.
+Armada не смогла подтвердить, в какой беседе находится {}. Выберите её в разделе «Дополнительно… ▸ Беседа» и повторите попытку.
+
 Armada couldn’t put the file aside: it may not write in its folder.
 Armada не смогла отложить файл: у неё нет права писать в его папку.
 
@@ -2322,6 +2340,12 @@ Attaching terminal stream…
 
 Attachments
 Вложения
+
+Attachments and sections
+Вложения и разделы
+
+Attachments and tags
+Вложения и метки
 
 Attach…
 Прикрепить…
@@ -3502,6 +3526,9 @@ Choose how they look and sound in Notifications.
 Choose one item alone to preview it.
 Выберите один элемент для предпросмотра.
 
+Choose one item alone to see its fields.
+Выберите один элемент, чтобы увидеть его поля.
+
 Choose the accounts of this computer’s Token Manager to sync.
 Выберите учётные записи Token Manager этого компьютера для синхронизации.
 
@@ -3597,6 +3624,9 @@ Claude Code and Codex started in a tab of a group whose tabs are in more than on
 
 Claude Code asks through its own hook, which holds its answer for the countdown: only a box showing what its hook asked is answered.
 Claude Code спрашивает через собственный хук, который придерживает ответ на время отсчёта: отвечают только на окно, показывающее то, о чём спросил хук.
+
+Claude Code can’t sign in here. Test OAuth in the signed-in program.
+Войти через Claude Code здесь нельзя. Проверьте OAuth в программе, где вы вошли.
 
 Claude Code keeps some commands for a person to check even after Auto Approve allowed them, among them one that deletes from the root folder (/). With Yes, Auto Approve answers those Yes for {} after its countdown, and they run with nobody asked.
 Claude Code оставляет некоторые команды на проверку человеку, даже когда автоодобрение их разрешило, в том числе удаляющую из корневой папки (/). С «Да» автоодобрение отвечает на них «Да» за {} после отсчёта, и они выполняются, никого не спрашивая.
@@ -3946,8 +3976,29 @@ Command palette
 Comment
 Комментарий
 
+Comment Menu
+Меню комментария
+
+Comment Role Agent
+агент
+
+Comment Role Lead
+ведущий
+
+Comment Role Person
+человек
+
+Comment on Pin
+Комментировать закреп
+
 Comment:
 Комментарий:
+
+Comments
+Комментарии
+
+Comment…
+Комментировать…
 
 Compact Context
 Сжать контекст
@@ -4207,6 +4258,9 @@ Contacts
 Container images and Flatpak runtimes
 Образы контейнеров и среды Flatpak
 
+Content filtered
+Содержимое отфильтровано
+
 Contents
 Содержимое
 
@@ -4252,14 +4306,32 @@ Cooling
 Copied
 Скопировано
 
+Copied a link to the pin “{}”.
+Ссылка на закреп «{}» скопирована.
+
 Copied a reference to {}.
 Ссылка на {} скопирована.
+
+Copied a reference to “{}” of “{}”.
+Скопирована ссылка на «{}» элемента «{}».
+
+Copied a reference to “{}”.
+Скопирована ссылка на «{}».
 
 Copied from {0}’s terminal: {1} characters
 one: Скопировано из терминала {0}: {1} символ
 few: Скопировано из терминала {0}: {1} символа
 many: Скопировано из терминала {0}: {1} символов
 other: Скопировано из терминала {0}, символов: {1}
+
+Copied references to {n} items.
+one: Скопирована ссылка на {n} элемент.
+few: Скопированы ссылки на {n} элемента.
+many: Скопированы ссылки на {n} элементов.
+other: Скопированы ссылки на {n} элемента.
+
+Copied the pin “{}” as text.
+Закреп «{}» скопирован как текст.
 
 Copied the reference to “{}”’s {}.
 Ссылка на поле «{1}» записи «{0}» скопирована.
@@ -4269,6 +4341,12 @@ Copied the {}.
 
 Copied {}. It leaves the clipboard in {} seconds.
 Скопировано: {}. Буфер обмена очистится через {} с.
+
+Copied “{}”.
+Скопировано: «{}».
+
+Copied “{}”. It leaves the clipboard in {} seconds.
+Скопировано: «{}». Через {} с значение будет удалено из буфера обмена.
 
 Copied!
 Скопировано!
@@ -4359,6 +4437,9 @@ Copy Version Info
 
 Copy a code no tab is waiting for
 Копировать код, если его не ждёт ни одна вкладка
+
+Copy as Text
+Копировать как текст
 
 Copy the Code That Just Came
 Скопировать только что полученный код
@@ -4606,8 +4687,14 @@ Couldn’t read the files pasted into {}: {}.
 Couldn’t read the key: {}
 Не удалось прочитать ключ: {}
 
+Couldn’t read this item’s fields
+Не удалось прочитать поля этого элемента
+
 Couldn’t read your password store: {}
 Не удалось прочитать ваше хранилище паролей: {}
+
+Couldn’t read “{}”: {}.
+Не удалось прочитать «{}»: {}.
 
 Couldn’t remove
 Не удалось удалить
@@ -4635,6 +4722,12 @@ Couldn’t save the settings: {}
 
 Couldn’t save your passwords: {}
 Не удалось сохранить пароли: {}
+
+Couldn’t save {} from the Vault on {}: {}.
+Не удалось сохранить {} из сейфа на {}: {}.
+
+Couldn’t save {} from this computer’s Vault: {}.
+Не удалось сохранить {} из сейфа на этом компьютере: {}.
 
 Couldn’t save {}: {}.
 Не удалось сохранить {}: {}.
@@ -5020,6 +5113,9 @@ Delete these {} backups? The space only they took is freed; files other backups 
 Delete this backup? The space only it took is freed; files other backups hold too stay in those. It can’t be undone.
 Удалить эту копию? Освободится место, занятое только ею. Файлы из других копий останутся доступны. Это действие необратимо.
 
+Delete this comment?
+Удалить этот комментарий?
+
 Delete to the line's start
 Удалить до начала строки
 
@@ -5133,6 +5229,12 @@ Deleting {}: {} of {}
 
 Deleting…
 Удаление…
+
+Delivered to {}
+Доставлено: {}
+
+Delivered to {} · {}
+Доставлено: {} · {}
 
 Deny
 Отклонить
@@ -5836,6 +5938,9 @@ Edit
 Edit Account…
 Изменить учётную запись…
 
+Edit Comment
+Изменить комментарий
+
 Edit Event…
 Изменить событие…
 
@@ -6014,7 +6119,7 @@ English (UK)
 Английский (Великобритания)
 
 English (US)
-Английский (США)
+Английская (США)
 
 Enhancement
 Улучшение
@@ -6685,6 +6790,9 @@ Find a free hour this week
 Find an app
 Найти приложение
 
+Find in Pins
+Найти в закрепах
+
 Find in document
 Найти в документе
 
@@ -6714,6 +6822,9 @@ Fine-tuned on your newest commands a minute after you type them
 
 Finger
 Палец
+
+Fingerprint
+Отпечаток
 
 Fingerprint:
 Отпечаток:
@@ -7342,6 +7453,15 @@ Go to Folder…
 Go to:
 Перейти к:
 
+Goes to the pin “{}”
+Ведёт к закрепу «{}»
+
+Goes to “{}” in the pin “{}”
+Ведёт к «{}» в закрепе «{}»
+
+Goes to “{}” in this pin
+Ведёт к «{}» в этом закрепе
+
 Going:
 Выполняется:
 
@@ -7495,6 +7615,9 @@ Handle
 Handle:
 Псевдоним:
 
+Handover:
+Передача:
+
 Hang Up
 Завершить вызов
 
@@ -7624,8 +7747,14 @@ Hide All
 Hide Chat List
 Скрыть список чатов
 
+Hide Comments
+Скрыть комментарии
+
 Hide Deskbar
 Скрыть Deskbar
+
+Hide Details
+Скрыть подробности
 
 Hide List
 Скрыть список
@@ -7813,6 +7942,12 @@ IMAP через TLS работает на порту 993.
 INI
 INI
 
+Imported From
+Источник импорта
+
+Imported “{}” into the Vault without its {}.
+«{}» импортирован в Сейф без следующего: {}.
+
 Its menu needs you: slow response
 Его меню ждёт вас: медленный ответ
 
@@ -7827,6 +7962,15 @@ one: Оставить {n} строку
 few: Оставить {n} строки
 many: Оставить {n} строк
 other: Оставить {n} строки
+
+Kept for {} until it runs again
+Хранится для {}, пока он не запустится снова
+
+Kept for {} until they run again
+Хранится для {}, пока они не запустятся снова
+
+Key Type
+Тип ключа
 
 Leftovers
 Остатки
@@ -8602,6 +8746,9 @@ Its harness says it is in this one
 Launch options to remove · {}
 Удаляемые параметры запуска · {}
 
+Looking… ({})
+Поиск… ({})
+
 Mail closes its window once the message being sent has gone.
 Mail закроет окно, как только отправляемое письмо уйдёт.
 
@@ -8632,14 +8779,59 @@ New items are shared with this project’s agents.
 Next Camera
 Следующая камера
 
+Next New Comment
+Следующий новый комментарий
+
+Next Pin That Asks
+Следующий закреп с вопросом
+
 No Camera
 Нет камеры
+
+No Comments Yet
+Комментариев пока нет
+
+No Conversation
+Без беседы
 
 No app can use it
 Недоступна приложениям
 
 No built-in camera
 Нет встроенной камеры
+
+No readable transcript was found for the old conversation. The new harness starts without it, and reminders are kept.
+Не найдена читаемая запись прежней беседы. Новая программа начнёт работу без неё, а напоминания сохранятся.
+
+Not delivered to {}
+Не доставлено: {}
+
+Not delivered to {}: {}
+Не доставлено ({}): {}
+
+Not delivered: {} are commands and take no messages
+Не доставлено: {} — команды и сообщений не принимают
+
+Not delivered: {} has left the project
+Не доставлено: {} больше не в проекте
+
+Not delivered: {} have left the project
+Не доставлено: {} больше не в проекте
+
+Not delivered: {} is a command and takes no messages
+Не доставлено: {} — команда и сообщений не принимает
+
+Not shown. Agents can sign in through SSH with it once it is shared.
+Не показывается. Агенты смогут входить с ним по SSH, когда к нему откроют доступ.
+
+Not shown. Agents sign in through SSH with it.
+Не показывается. С ним агенты входят по SSH.
+
+Not shown. Nothing uses it while Key Use is Disabled.
+Не показывается. Не используется, пока для «Назначение ключа» выбрано «Отключён».
+
+Not shown. Only release signing uses it.
+Не показывается. Используется только для подписи выпусков.
 
 Olo Doctor sets up this key
 Olo Doctor настраивает эту клавишу
@@ -8680,14 +8872,35 @@ Olo's camera service runs (olo-camera.service). Only a press of the key turns th
 Olo’s fan curve
 Кривая вентиляторов Olo
 
+Open Page
+Открыть страницу
+
+Open Page…
+Открыть страницу…
+
 Open Pictures Folder
 Открыть папку «Изображения»
 
 Open Videos Folder
 Открыть папку «Видео»
 
+Opens in your browser
+Откроется в браузере
+
 Photo
 Фото
+
+Private Key
+Закрытый ключ
+
+Public Key
+Открытый ключ
+
+Reading fields…
+Чтение полей…
+
+Recorded Conversation · {}
+Записанная беседа · {}
 
 Recording {}
 Запись {}
@@ -8710,11 +8923,35 @@ Removed the selected Vault items.
 Removing this account permanently deletes the Vault’s passwords and keys on this host.
 При удалении этой учётной записи все пароли и ключи из сейфа на этом хосте будут удалены навсегда.
 
+Reopen
+Открыть снова
+
+Reopen Pin
+Открыть закреп снова
+
 Reply withheld
 Ответ задержан
 
 Reply withheld by the provider
 Провайдер задержал ответ
+
+Reported Conversation · {}
+Указанная беседа · {}
+
+Resolve
+Решить
+
+Resolve Pin
+Решить закреп
+
+Resolved
+Решённые
+
+Resolved by {} · {}
+Решил {} · {}
+
+Reveal
+Показать
 
 Rotate automatically in tablet mode
 Автоматически поворачивать в режиме планшета
@@ -8737,6 +8974,12 @@ few: История прокрутки на {} теперь {n} строки.
 many: История прокрутки на {} теперь {n} строк.
 other: История прокрутки на {} теперь {n} строки.
 
+Select an item above to see its fields here.
+Выберите элемент выше, чтобы увидеть здесь его поля.
+
+Send Comment
+Отправить
+
 Setting up the Vault service…
 Настройка службы сейфа…
 
@@ -8745,6 +8988,24 @@ Share For
 
 Share with project’s agents
 Поделиться с агентами проекта
+
+Show Comments
+Показать комментарии
+
+Show Fewer
+Показать меньше
+
+Show Pins
+Показать закрепы
+
+Show the pin
+Показать закреп
+
+Show {n} More
+one: Показать ещё {n}
+few: Показать ещё {n}
+many: Показать ещё {n}
+other: Показать ещё {n}
 
 Start Recording
 Начать запись
@@ -8758,11 +9019,29 @@ That camera isn’t connected.
 The Vault service and its passwords and keys stay on this host.
 Служба сейфа, пароли и ключи останутся на этом хосте.
 
+The agent is no longer there.
+Агента больше нет.
+
 The camera stopped as the video started.
 Камера остановилась в начале видео.
 
 The host answered something else.
 Хост ответил чем-то другим.
+
+The link couldn’t be opened.
+Не удалось открыть ссылку.
+
+The new harness receives the conversation Armada recorded for {}: {}. Reminders are kept.
+Новая программа получит беседу, которую Armada записала для {}: {}. Напоминания сохранятся.
+
+The new harness receives the conversation {} says it is in: {}. Reminders are kept.
+Новая программа получит беседу, которую {} называет текущей: {}. Напоминания сохранятся.
+
+The new harness starts a new conversation.
+Новая программа начнёт новую беседу.
+
+The new harness starts a new conversation. Reminders are kept.
+Новая программа начнёт новую беседу. Напоминания сохранятся.
 
 The photo couldn’t be saved: {}
 Не удалось сохранить фото: {}
@@ -8791,6 +9070,9 @@ Stopped before anything was changed.
 Install {}, which is held back?
 Установить {}, который удерживается?
 
+The thread keeps a line that says you deleted one.
+В обсуждении остаётся строка о том, что вы удалили комментарий.
+
 The update needs {}, which pacman.conf (IgnorePkg or IgnoreGroup) or this review holds back. Without it, the update can’t be done.
 Обновлению нужен {}, но pacman.conf (IgnorePkg или IgnoreGroup) или этот просмотр его удерживает. Без него обновление выполнить нельзя.
 
@@ -8818,6 +9100,18 @@ Timer
 Timer:
 Таймер:
 
+To comment on a pin, choose Comment… from the pin’s menu.
+Чтобы прокомментировать закреп, выберите «Комментировать…» в его меню.
+
+Update Olo on this computer to see this item’s other fields here.
+Обновите Olo на этом компьютере, чтобы увидеть здесь остальные поля этого элемента.
+
+Update Olo on {} to see this item’s other fields here.
+Обновите Olo на {}, чтобы увидеть здесь остальные поля этого элемента.
+
+Vault Details
+Подробности Сейфа
+
 Video
 Видео
 
@@ -8830,8 +9124,29 @@ other: Удаляется то, что оставили прерванные з�
 Clean pacman’s package cache?
 Очистить кэш пакетов pacman?
 
+Websites
+Сайты
+
+Write a comment
+Напишите комментарий
+
+Write a comment…
+Напишите комментарий…
+
 Your account can’t read {}.
 Ваша учётная запись не может прочитать {}.
+
+attachments
+вложения
+
+attachments and sections
+вложения и разделы
+
+attachments and tags
+вложения и метки
+
+attachments, sections and tags
+вложения, разделы и метки
 
 can't reach the sound server
 нет связи со звуковым сервером
@@ -8839,14 +9154,26 @@ can't reach the sound server
 can't record
 запись невозможна
 
+couldn’t read its attachment “{}”: {}
+не удалось прочитать вложение «{}»: {}
+
 no windows open
 нет открытых окон
+
+sections
+разделы
+
+sections and tags
+разделы и метки
 
 the camera gave no picture before the video ended
 камера не дала ни одного кадра до конца видео
 
 the camera stopped before it gave the picture
 камера остановилась, не успев передать кадр
+
+the host answered something else
+хост ответил что-то другое
 
 the microphone the person agreed to couldn't be opened
 не удалось открыть подтверждённый микрофон
@@ -8896,11 +9223,62 @@ few: {n} строки
 many: {n} строк
 other: {n} строки
 
+{n} changed
+one: {n} изменён
+few: {n} изменено
+many: {n} изменено
+other: {n} изменено
+
+{n} comments
+one: {n} комментарий
+few: {n} комментария
+many: {n} комментариев
+other: {n} комментария
+
 {n} interrupted downloads
 one: {n} прерванная загрузка
 few: {n} прерванные загрузки
 many: {n} прерванных загрузок
 other: Прерванных загрузок: {n}
+
+{n} matches
+one: {n} совпадение
+few: {n} совпадения
+many: {n} совпадений
+other: {n} совпадения
+
+{n} new
+one: {n} новый
+few: {n} новых
+many: {n} новых
+other: {n} новых
+
+{n} new comments
+one: {n} новый комментарий
+few: {n} новых комментария
+many: {n} новых комментариев
+other: {n} нового комментария
+
+{n} pins changed since you last looked
+one: {n} закреп изменён с вашего последнего просмотра
+few: {n} закрепа изменено с вашего последнего просмотра
+many: {n} закрепов изменено с вашего последнего просмотра
+other: {n} закрепа изменено с вашего последнего просмотра
+
+{n} updating
+one: {n} обновляется
+few: {n} обновляются
+many: {n} обновляются
+other: {n} обновляются
+
+{} are in the middle of a step. Each reads this when its step ends.
+{} посреди шага. Каждый прочитает, когда его шаг закончится.
+
+{} deleted a comment · {}
+{} удалил комментарий · {}
+
+{} found
+Найдено: {}
 
 {} from {} replaces {}, which is removed.
 {} из {} заменяет {}, который будет удалён.
@@ -9625,6 +10003,90 @@ Launching…
 Layout:
 Раскладка:
 
+Keyboard layout:
+Раскладка клавиатуры:
+
+Keyboard:
+Клавиатура:
+
+Keyboard: {}
+Клавиатура: {}
+
+This Computer: {}
+Раскладка компьютера: {}
+
+Other Layouts…
+Другие раскладки…
+
+Keyboard Layouts
+Раскладки клавиатуры
+
+Use Layout
+Использовать раскладку
+
+Rare Layouts
+Редкие раскладки
+
+No Layouts Found
+Раскладки не найдены
+
+Language, country or layout
+Язык, страна или раскладка
+
+Try a language, a country or a layout’s name.
+Попробуйте язык, страну или название раскладки.
+
+Olo couldn’t read this computer’s list of keyboard layouts.
+Olo не удалось прочитать список раскладок клавиатуры этого компьютера.
+
+{n} layouts
+one: {n} раскладка
+few: {n} раскладки
+many: {n} раскладок
+other: {n} раскладки
+
+{n} layouts. Search finds rare ones too.
+one: {n} раскладка. Поиск находит и редкие.
+few: {n} раскладки. Поиск находит и редкие.
+many: {n} раскладок. Поиск находит и редкие.
+other: {n} раскладки. Поиск находит и редкие.
+
+{}: keyboards there use {} too.
+{}: там на клавиатурах тоже используется раскладка «{}».
+
+Couldn’t load {}. Olo is using {}.
+Не удалось загрузить раскладку «{}». Olo использует раскладку «{}».
+
+This computer’s layout is now {}. Olo uses it the next time it starts. To use it now, choose it above.
+Раскладка этого компьютера теперь: {}. Olo перейдёт на неё при следующем запуске. Чтобы использовать её сейчас, выберите её выше.
+
+This computer also lists {}. To use another layout, choose it above.
+В списке этого компьютера есть также: {}. Чтобы использовать другую, выберите её выше.
+
+This computer lists {}, which doesn’t type A to Z. Olo is using English (US).
+На этом компьютере задана раскладка: {}. С ней нельзя набрать буквы от A до Z. Olo использует раскладку «Английская (США)».
+
+This computer lists {}, which don’t type A to Z. Olo is using English (US).
+На этом компьютере заданы раскладки: {}. С ними нельзя набрать буквы от A до Z. Olo использует раскладку «Английская (США)».
+
+The login screen uses this computer’s layout, {}.
+Экран входа использует раскладку этого компьютера: {}.
+
+This computer’s keyboard is {}
+Клавиатура этого компьютера: {}
+
+Olo is set to English (US).
+В Olo выбрана раскладка «Английская (США)».
+
+Keep English (US)
+Оставить «Английская (США)»
+
+“{}” uses these keys on this layout.
+В этой раскладке эти клавиши использует «{}».
+
+No key types {} on this layout.
+В этой раскладке нет клавиши для {}.
+
 Lead Agent Configuration
 Настройка ведущего агента
 
@@ -9687,6 +10149,9 @@ Left empty, the tab shows what runs in it again: its program’s or coding agent
 
 Left Half
 Левая половина
+
+Left Out
+Не перенесено
 
 Left Third
 Левая треть
@@ -11397,6 +11862,9 @@ No Olo Agent Armada installation was found on this host.
 
 No Other Windows
 Нет других окон
+
+No Paired Devices
+Нет сопряжённых устройств
 
 No Project
 Нет проекта
@@ -15664,6 +16132,12 @@ Saved the vault “{}”.
 Saved to /etc/hosts.
 Сохранено в /etc/hosts.
 
+Saved {} from the Vault on {}.
+Файл {} сохранён из сейфа на {}.
+
+Saved {} from this computer’s Vault.
+Файл {} сохранён из сейфа на этом компьютере.
+
 Saved “{}”.
 «{}» сохранён.
 
@@ -15879,6 +16353,12 @@ Section:
 
 Section: {}
 Раздел: {}
+
+Sections
+Разделы
+
+Sections and tags
+Разделы и метки
 
 Secure Note
 Защищённая заметка
@@ -19096,6 +19576,12 @@ This computer runs Fedora {}.
 This computer's sensor sees when someone is in front of it.
 Датчик компьютера определяет, есть ли перед ним человек.
 
+This computer’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on this computer before you import.
+Olo на этом компьютере старее и сохраняет только поля и метки каждого элемента. Чтобы перенести также вложения и разделы, обновите Olo на этом компьютере до импорта.
+
+This computer’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on this computer before you import.
+Olo на этом компьютере старее и сохраняет только поля каждого элемента. Чтобы перенести также вложения, разделы и метки, обновите Olo на этом компьютере до импорта.
+
 This computer’s Token Manager
 Token Manager этого компьютера
 
@@ -19219,6 +19705,9 @@ This holds {}, which doesn’t show: it isn’t offered to copy.
 This holds {}, which don’t show: it isn’t offered to copy.
 Здесь есть {}, которые не видны: копировать не предлагается.
 
+This host can keep everything now. To bring the rest, import again. That adds new items, so remove the incomplete ones.
+Теперь этот хост может хранить всё. Чтобы перенести остальное, импортируйте снова. При этом добавятся новые элементы, поэтому неполные удалите.
+
 This host isn’t connected.
 Этот хост не подключён.
 
@@ -19272,6 +19761,12 @@ Olo Agent Armada на этом хосте устарел: обновите ег�
 
 This host’s Olo Agent Armada is older: update it with {} to install skills from here.
 Olo Agent Armada на этом хосте старее: обновите его через {}, чтобы устанавливать навыки отсюда.
+
+This host’s Vault can’t keep attachments or tags yet. To bring them too, set it up with “Set Up…” before you import.
+Сейф на этом хосте пока не может хранить вложения и метки. Чтобы перенести и их, до импорта настройте его кнопкой «Настроить…».
+
+This host’s Vault service is older and keeps only each item’s fields. To bring attachments, sections and tags too, update it with “Update…” before you import.
+Служба сейфа на этом хосте старее и сохраняет только поля каждого элемента. Чтобы перенести также вложения, разделы и метки, до импорта обновите её кнопкой «Обновить…».
 
 This host’s daemon is older than Run Again: update Olo there.
 Демон этого хоста старше функции «Запустить снова»: обновите Olo на нём.
@@ -19539,6 +20034,18 @@ To Do
 
 To allow it, you can also {}.
 Также можно разрешить доступ так: {}.
+
+To bring the rest, set up this host’s Vault with “Set Up…” and import again. That adds new items, so remove the incomplete ones.
+Чтобы перенести остальное, настройте сейф на этом хосте кнопкой «Настроить…» и импортируйте снова. При этом добавятся новые элементы, поэтому неполные удалите.
+
+To bring the rest, update Olo on this computer and import again. That adds new items, so remove the incomplete ones.
+Чтобы перенести остальное, обновите Olo на этом компьютере и импортируйте снова. При этом добавятся новые элементы, поэтому неполные удалите.
+
+To bring the rest, update Olo on {} and import again. That adds new items, so remove the incomplete ones.
+Чтобы перенести остальное, обновите Olo на {} и импортируйте снова. При этом добавятся новые элементы, поэтому неполные удалите.
+
+To bring the rest, update the Vault service with “Update…” and import again. That adds new items, so remove the incomplete ones.
+Чтобы перенести остальное, обновите службу сейфа кнопкой «Обновить…» и импортируйте снова. При этом добавятся новые элементы, поэтому неполные удалите.
 
 To do
 Сделать
@@ -23752,6 +24259,12 @@ few: Найдено событий: {n}
 many: Найдено событий: {n}
 other: Найдено событий: {n}
 
+{n} Items Are Incomplete
+one: Не полностью перенесён {n} элемент
+few: Не полностью перенесены {n} элемента
+many: Не полностью перенесены {n} элементов
+other: Не полностью перенесены {n} элемента
+
 {n} Items Selected
 one: Выбран {n} элемент
 few: Выбрано {n} элемента
@@ -25213,6 +25726,9 @@ The histories and pictures of {} will be deleted. Each screen’s Chrome profile
 {} is grabbing input devices: a mouse it has grabbed moves through its virtual pointer, and settings made here don't reach it.
 {} перехватывает устройства ввода. Мышь, которую оно перехватило, управляет виртуальным указателем и не реагирует на эти настройки.
 
+{} is in the middle of a step. It reads this when the step ends.
+{} посреди шага. Прочитает, когда шаг закончится.
+
 {} is installed
 Установлено: {}
 
@@ -25747,6 +26263,9 @@ other: {}: на этом хосте теперь хранится {n} строк
 {} starts with these the next time it starts: it isn’t restarted for them.
 {} запустится с этим при следующем запуске: ради этого он не перезапускается.
 
+{} starts without the old conversation. Its reminders are kept.
+{} начнёт работу без прежней беседы. Напоминания сохранятся.
+
 {} stayed in the Trash.
 Осталось в корзине: {}.
 
@@ -25935,6 +26454,9 @@ other: {}: на этом хосте теперь хранится {n} строк
 
 {} {}, {}, {}
 {1} {0} {2} г., {3}
+
+{} · edited
+{} · изменено
 
 {} · the fan service is stopped
 {} · служба вентиляторов остановлена
@@ -26262,6 +26784,12 @@ other: {}: на этом хосте теперь хранится {n} строк
 
 {}–{}% performance range
 Диапазон производительности {}–{}%
+
+{}’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on {} before you import.
+Olo на {} старее и сохраняет только поля и метки каждого элемента. Чтобы перенести также вложения и разделы, обновите Olo на {} до импорта.
+
+{}’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on {} before you import.
+Olo на {} старее и сохраняет только поля каждого элемента. Чтобы перенести также вложения, разделы и метки, обновите Olo на {} до импорта.
 
 {}’s Screens Can’t Be Reached
 Экраны {} недоступны
@@ -28416,6 +28944,9 @@ Notes appended from:
 
 Attachments carried over:
 Сохранённые вложения:
+
+Attachments, sections and tags
+Вложения, разделы и метки
 
 Kept differing “{}” from “{}” under {}
 Отличающееся значение поля «{}» из «{}» сохранено в разделе «{}»
@@ -31600,6 +32131,9 @@ Browser использует камеру. Нажмите, чтобы отклю
 Browser is using the microphone. Click to stop it.
 Browser использует микрофон. Нажмите, чтобы отключить его.
 
+Browser opens only HTML files from this computer.
+Browser открывает с этого компьютера только HTML-файлы.
+
 Browser reloads these pages when you return. If memory runs low, it can free sleeping tabs sooner.
 Когда вы вернётесь, Browser загрузит эти страницы заново. Если памяти мало, Browser может раньше выгрузить спящие вкладки.
 
@@ -31990,11 +32524,8 @@ On for {}
 Open Link in New Tab
 Открыть ссылку в новой вкладке
 
-Open Page
-Открыть страницу
-
-Open Page…
-Открыть страницу…
+Open File…
+Открыть файл…
 
 Open Passwords
 Открыть Passwords
@@ -33862,6 +34393,9 @@ Keep only the latest matching notification
 Layout
 Расположение
 
+Let go at a side for half the screen, in a corner for a quarter, or at the top for all of it.
+Отпустите окно у левого или правого края для половины экрана, в углу для четверти, у верхнего края для всего экрана.
+
 Main windows:
 Главные окна:
 
@@ -33921,6 +34455,9 @@ Show the placement guide when dragging a tab
 
 Skip spacing for a single auto-tiled window
 Убирать отступы для единственного окна в автоматической раскладке
+
+Snap at screen edges
+Привязывать окна к краям экрана
 
 Spacing
 Отступы

@@ -801,6 +801,11 @@ pub struct PinUpdate {
 pub struct PinInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updating: Option<PinUpdate>,
+    /// How far its changes go ([`crate::activity::PinCounted::to`]), as it is here: a change made
+    /// as it was read may be in it and not be counted here, never the other way. Said as it is
+    /// read, never kept with it. None to an agent, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_to: Option<u64>,
     pub tree_id: String,
     /// Its name within its tree, of its owner's choosing ("standup"): how it is set again.
     pub name: String,
@@ -878,6 +883,37 @@ pub struct PinInfo {
     /// only asks.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<PinWaits>,
+    /// The band it sits in ([`crate::pin_board::PinBand`]), as the project's lead or a
+    /// person put it (`oa pin set --band`). None, or a band the project no longer has: with
+    /// the pins above the first band. (An older app draws no bands.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band: Option<String>,
+    /// Where the lead put it in its band ([`crate::pin_board::rank`]). None: by when it was
+    /// made, newest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<f64>,
+    /// `strong` or `quiet` ([`crate::pin_board::EMPHASES`]); none, standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis: Option<String>,
+    /// Its hue ([`crate::pin_board::HUES`]): one chip before its title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<String>,
+    /// `compact` ([`crate::pin_board::DENSITIES`]); none, standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    /// Who resolved it and when: it sits folded in the board's last band, Resolved, until
+    /// it is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<crate::pin_board::PinResolved>,
+    /// Each person's own folds of it, by person, as [`Self::folds`] keeps the shared ones
+    /// (`""`: the whole pin; else a section's id): theirs win for them. Put here by the host
+    /// as it gives the pins, never kept in the pin.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub person_folds: std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>,
+    /// What its board says of its thread of comments, where it has one. Put here by the
+    /// host as it gives the pins, never kept in the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<crate::pin_board::PinThread>,
 }
 
 /// What a pin of a kind waits on the person for ([`PinInfo::waits`]).
@@ -1101,11 +1137,30 @@ impl PinInfo {
         self.folds.get("").copied().unwrap_or_else(|| self.view.get("collapsed").and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
+    /// Whether it is folded to its title for `person`: as they chose ([`Self::person_folds`]),
+    /// else folded where it is resolved, else as [`Self::is_folded`].
+    pub fn is_folded_for(&self, person: Option<&str>) -> bool {
+        match person.and_then(|p| self.person_folds.get(p)).and_then(|f| f.get("")) {
+            Some(folded) => *folded,
+            None => self.resolved.is_some() || self.is_folded(),
+        }
+    }
+
+    /// Whether its section or self-folding list `section` is folded for `person`: as they
+    /// chose, else as [`Self::is_section_folded`].
+    pub fn is_section_folded_for(&self, section: &serde_json::Value, person: Option<&str>) -> bool {
+        let id = section.get("id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty());
+        match (id, person.and_then(|p| self.person_folds.get(p))) {
+            (Some(id), Some(folds)) if folds.contains_key(id) => folds[id],
+            _ => self.is_section_folded(section),
+        }
+    }
+
     /// Whether its `section` block `section` (its block, with an `id`) is folded to its
     /// heading: as last chosen (by its id in [`Self::folds`]), else as the block says
     /// (`"collapsed": true`), else open.
     pub fn is_section_folded(&self, section: &serde_json::Value) -> bool {
-        let said = section.get("collapsed").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let said = crate::pin_view::starts_folded(section);
         match section.get("id").and_then(serde_json::Value::as_str) {
             Some(id) if !id.is_empty() => self.folds.get(id).copied().unwrap_or(said),
             _ => said,
@@ -1757,6 +1812,32 @@ pub struct VaultFieldPayload {
     pub value: String,
     #[serde(default = "default_secret_true")]
     pub secret: bool,
+    /// The title of the section it was in where it came from (a password store's item).
+    /// None: none, or a store that has none. Left out of the record when None, so a field
+    /// sealed before sections were kept is the same bytes as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// What kind of field it was where it came from, in lower case (`concealed`, `string`,
+    /// `email`, `otp`, `date`, `phone`, `sshkey`…), or `website` for one of an item's web
+    /// addresses ([`VAULT_WEBSITE`]). None: not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// The kind of a field that holds one of an item's web addresses: every address an item
+/// has is a field of its own, in the order it came, the first also its `url`.
+pub const VAULT_WEBSITE: &str = "website";
+
+impl VaultFieldPayload {
+    /// A field with no section or kind said (one added by hand).
+    pub fn new(key: impl Into<String>, label: impl Into<String>, value: impl Into<String>, secret: bool) -> Self {
+        Self { key: key.into(), label: label.into(), value: value.into(), secret, section: None, kind: None }
+    }
+
+    /// Whether it is one of the item's web addresses.
+    pub fn is_website(&self) -> bool {
+        self.kind.as_deref() == Some(VAULT_WEBSITE)
+    }
 }
 
 fn default_secret_true() -> bool {
@@ -1776,8 +1857,164 @@ impl Drop for VaultFieldPayload {
 /// one, is all it says.)
 impl std::fmt::Debug for VaultFieldPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VaultFieldPayload").field("key", &self.key).field("label", &self.label).field("value", &format_args!("<{} characters>", self.value.chars().count())).field("secret", &self.secret).finish()
+        f.debug_struct("VaultFieldPayload")
+            .field("key", &self.key)
+            .field("label", &self.label)
+            .field("value", &format_args!("<{} characters>", self.value.chars().count()))
+            .field("secret", &self.secret)
+            .field("section", &self.section)
+            .field("kind", &self.kind)
+            .finish()
     }
+}
+
+/// The most an attachment of a Vault item may hold: 8 MiB. Sealed and sent whole between
+/// the daemon and the Vault service, it is under that link's 20 MiB frame in base64.
+pub const VAULT_FILE_MOST: u64 = 8 << 20;
+
+/// The most of an attachment one request or reply carries: 2 MiB, which is under the
+/// daemon's 4 MiB request line in base64 with the rest of the request.
+pub const VAULT_FILE_PART: usize = 2 << 20;
+
+/// An attachment of a Vault item, as it is listed (never its content).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFileSummary {
+    /// The Vault's own id for it (`vf-…`), unique in its item.
+    pub id: String,
+    pub name: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The title of the section it was in where it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+/// An attachment for an item being imported: its content sent before, in parts
+/// ([`crate::Request::VaultFilePart`]) under `upload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFileUpload {
+    /// The id the parts were sent under: the sender's own, random.
+    pub upload: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+/// Which attachment of an item is asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultFileRef {
+    /// The one with this ID (`vf-…`). (An attachment can have another's ID for its name.)
+    Id(String),
+    /// As a person names it: by its ID, or by its name where no other attachment of the
+    /// item has it.
+    Named(String),
+}
+
+/// One field of an item as its outline says it: everything but a secret's value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFieldOutline {
+    /// What it is read by: no other field of the outline has it.
+    pub key: String,
+    pub label: String,
+    pub secret: bool,
+    /// It holds nothing.
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Its value where it is not a secret (a username, a web address); None for a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The key of the private key this is the public key of, which it is given in place of.
+    /// None for a field the item has as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_of: Option<String>,
+}
+
+impl VaultFieldOutline {
+    /// `field` as its outline says it: a secret's value left out.
+    pub fn of(field: &VaultFieldPayload) -> Self {
+        Self {
+            key: field.key.clone(),
+            label: field.label.clone(),
+            secret: field.secret,
+            empty: field.value.is_empty(),
+            section: field.section.clone(),
+            kind: field.kind.clone(),
+            value: (!field.secret).then(|| field.value.clone()),
+            public_key_of: None,
+        }
+    }
+}
+
+/// (A value is printed only where it is not a secret, as the outline carries it.)
+impl std::fmt::Debug for VaultFieldOutline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultFieldOutline")
+            .field("key", &self.key)
+            .field("label", &self.label)
+            .field("secret", &self.secret)
+            .field("empty", &self.empty)
+            .field("section", &self.section)
+            .field("kind", &self.kind)
+            .field("value", &self.value.as_ref().map(|v| format!("<{} characters>", v.chars().count())))
+            .field("public_key_of", &self.public_key_of)
+            .finish()
+    }
+}
+
+/// What an item holds without any secret: its fields' labels, sections and kinds, which
+/// are empty, the values that are not secrets, and its attachments. Asking for it reads no
+/// secret, so the Vault keeps no record of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItemOutline {
+    pub item: VaultItemSummary,
+    pub fields: Vec<VaultFieldOutline>,
+    #[serde(default)]
+    pub files: Vec<VaultFileSummary>,
+}
+
+/// Some of an attachment's content in base64 (standard alphabet, with padding): never
+/// printed, and wiped from memory as it is let go of.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VaultFileData(pub String);
+
+impl VaultFileData {
+    pub fn encode(bytes: &[u8]) -> Self {
+        use base64::Engine as _;
+        Self(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// Its bytes, or None where it isn't base64.
+    pub fn decode(&self) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(&self.0).ok().map(zeroize::Zeroizing::new)
+    }
+}
+
+impl std::fmt::Debug for VaultFileData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} base64 characters>", self.0.len())
+    }
+}
+
+impl Drop for VaultFileData {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// Part of an attachment's content, as read from the Vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFileContent {
+    pub item_id: String,
+    pub file: VaultFileSummary,
+    /// Where in the file this part starts.
+    pub offset: u64,
+    pub data: VaultFileData,
 }
 
 /// The only use a person permits for this key. Reserving it grants nobody permission to sign.
@@ -1938,6 +2175,18 @@ pub struct VaultSnapshot {
     pub supports_key_use: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_questions: Vec<SigningQuestion>,
+    /// This Vault keeps an item whole: its fields' sections and kinds and its attachments,
+    /// and gives an item's outline and attachments (a current Vault service under a daemon
+    /// since they were kept). False from an older daemon, a legacy Vault and a Vault
+    /// service that waits for its update.
+    #[serde(default)]
+    pub keeps_whole_items: bool,
+    /// This Vault keeps the sections and kinds of an item's fields: a legacy Vault, or a
+    /// current Vault service, under a daemon since they were kept. False from an older
+    /// daemon, which keeps only an item's fields, and from a Vault service that waits for
+    /// its update.
+    #[serde(default)]
+    pub keeps_sections: bool,
 }
 
 /// What the update that made a project's Vault every agent's changed for it.
@@ -2005,6 +2254,9 @@ impl std::fmt::Debug for VaultSecretValue {
 pub struct VaultItemDetail {
     pub item: VaultItemSummary,
     pub fields: Vec<VaultFieldPayload>,
+    /// Its attachments (read one by one: `oa vault get TREE ITEM --file ID`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<VaultFileSummary>,
 }
 
 /// Lightweight overview of an item discovered via local `op` CLI (Olo Passwords or 1Password).

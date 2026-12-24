@@ -93,8 +93,8 @@ pub trait LinuxClient {
     fn linger_for_clipboard(&self) -> bool {
         false
     }
-    fn external_modifiers(&self, _fourcc: u32) -> Vec<u64> {
-        Vec::new()
+    fn external_layouts(&self, _fourcc: u32) -> crate::ExternalLayouts {
+        crate::ExternalLayouts::default()
     }
 }
 
@@ -274,7 +274,7 @@ impl ApplicationHandler for MacAppRunner {
                     WinitKey::Named(n) => named_key_to_olo(*n).to_owned(),
                     _ => return,
                 };
-                let ks = Keystroke { modifiers: mods, key: key_name.to_lowercase(), key_char: event.text.as_ref().map(|t| t.to_string()) };
+                let ks = Keystroke { modifiers: mods, key: key_name.to_lowercase(), key_char: event.text.as_ref().map(|t| t.to_string()), names: None, composing: false };
                 if let Some(ref mut cb) = w.on_input {
                     match event.state {
                         ElementState::Pressed => {

@@ -448,6 +448,12 @@ Un coffre appartient à un projet. Lancez un agent principal pour créer le prem
 A Vault is a project’s: launch a lead agent to make this host’s first project.
 Un coffre appartient à un projet : lancez un agent principal pour créer le premier projet de cet hôte.
 
+A Vault item can have up to 100 attachments.
+Un élément du coffre peut avoir jusqu’à 100 pièces jointes.
+
+A Vault item’s attachments can hold up to 64 MB in all.
+Les pièces jointes d’un élément du coffre peuvent occuper jusqu’à 64 Mo au total.
+
 A WireGuard file (from the server, or wg-quick's) is kept with its keys; its DNS servers are asked alone while it's connected.
 Un fichier WireGuard (du serveur ou de wg-quick) est conservé avec ses clés ; tant qu’il est connecté, seuls ses serveurs DNS sont interrogés.
 
@@ -1598,6 +1604,12 @@ Une app
 An application is keeping the display awake.
 Une application garde l’écran allumé.
 
+An attachment can hold up to 8 MB.
+Une pièce jointe peut occuper jusqu’à 8 Mo.
+
+An attachment needs a name of one line, up to 255 characters.
+Une pièce jointe doit avoir un nom d’une seule ligne, de 255 caractères au maximum.
+
 An earlier Set Up gave olo-agent-armada passwordless sudo here, as its record on the host says: while it has it, every agent on this host can be root, with no sandbox.
 Une configuration antérieure a donné à olo-agent-armada sudo sans mot de passe ici, comme le dit son relevé sur l’hôte : tant qu’il l’a, chaque agent de cet hôte peut être root, sans bac à sable.
 
@@ -1950,6 +1962,12 @@ Armada est reparti de zéro
 
 Armada can’t save its settings: this host is kept until it quits, or for good once you start fresh.
 Armada ne peut pas enregistrer ses réglages : cet hôte est conservé jusqu’à ce qu’il quitte, ou pour de bon une fois que vous repartez de zéro.
+
+Armada couldn’t confirm which conversation {} is in.
+Armada n’a pas pu confirmer dans quelle conversation se trouve {}.
+
+Armada couldn’t confirm which conversation {} is in. Choose it in Advanced… ▸ Conversation, then try again.
+Armada n’a pas pu confirmer dans quelle conversation se trouve {}. Choisissez-la dans Avancé… ▸ Conversation, puis réessayez.
 
 Armada couldn’t put the file aside: it may not write in its folder.
 Armada n’a pas pu mettre le fichier de côté : il n’a pas le droit d’écrire dans son dossier.
@@ -2304,6 +2322,12 @@ Connexion au flux du terminal…
 
 Attachments
 Pièces jointes
+
+Attachments and sections
+Pièces jointes et sections
+
+Attachments and tags
+Pièces jointes et étiquettes
 
 Attach…
 Joindre…
@@ -3464,6 +3488,9 @@ Choisissez leur apparence et leur son dans Notifications.
 Choose one item alone to preview it.
 Sélectionnez un seul élément pour l’afficher ici.
 
+Choose one item alone to see its fields.
+Sélectionnez un seul élément pour voir ses champs.
+
 Choose the accounts of this computer’s Token Manager to sync.
 Choisissez les comptes du Token Manager de cet ordinateur à synchroniser.
 
@@ -3559,6 +3586,9 @@ Claude Code et Codex lancés dans un onglet d’un groupe dont les onglets sont 
 
 Claude Code asks through its own hook, which holds its answer for the countdown: only a box showing what its hook asked is answered.
 Claude Code demande par son propre hook, qui retient sa réponse pendant le compte à rebours : seule une fenêtre montrant ce que son hook a demandé reçoit une réponse.
+
+Claude Code can’t sign in here. Test OAuth in the signed-in program.
+Claude Code ne peut pas se connecter ici. Testez OAuth dans le programme connecté.
 
 Claude Code keeps some commands for a person to check even after Auto Approve allowed them, among them one that deletes from the root folder (/). With Yes, Auto Approve answers those Yes for {} after its countdown, and they run with nobody asked.
 Claude Code réserve certaines commandes à une personne pour vérification même après qu’Approuver d’office les a permises, dont une qui supprime dans le dossier racine (/). Avec Oui, Approuver d’office y répond Oui pour {} après son compte à rebours, et elles s’exécutent sans que personne soit consulté.
@@ -3902,8 +3932,29 @@ Palette de commandes
 Comment
 Commentaire
 
+Comment Menu
+Menu du commentaire
+
+Comment Role Agent
+agent
+
+Comment Role Lead
+principal
+
+Comment Role Person
+personne
+
+Comment on Pin
+Commenter l’épingle
+
 Comment:
 Commentaire :
+
+Comments
+Commentaires
+
+Comment…
+Commenter…
 
 Compact Context
 Compacter le contexte
@@ -4155,6 +4206,9 @@ Contacts
 Container images and Flatpak runtimes
 Images de conteneurs et runtimes Flatpak
 
+Content filtered
+Contenu filtré
+
 Contents
 Contenu
 
@@ -4200,12 +4254,28 @@ Refroidissement
 Copied
 Copié
 
+Copied a link to the pin “{}”.
+Lien vers l’épingle « {} » copié.
+
 Copied a reference to {}.
 Référence à {} copiée.
+
+Copied a reference to “{}” of “{}”.
+Référence à « {} » de « {} » copiée.
+
+Copied a reference to “{}”.
+Référence à « {} » copiée.
 
 Copied from {0}’s terminal: {1} characters
 one: Copié depuis le terminal de {0} : {1} caractère
 other: Copié depuis le terminal de {0} : {1} caractères
+
+Copied references to {n} items.
+one: Référence à {n} élément copiée.
+other: Références à {n} éléments copiées.
+
+Copied the pin “{}” as text.
+Épingle « {} » copiée comme texte.
 
 Copied the reference to “{}”’s {}.
 Référence à {1} de « {0} » copiée.
@@ -4215,6 +4285,12 @@ Copied the {}.
 
 Copied {}. It leaves the clipboard in {} seconds.
 {} copié. Il quitte le presse-papiers dans {} secondes.
+
+Copied “{}”.
+« {} » copié.
+
+Copied “{}”. It leaves the clipboard in {} seconds.
+« {} » copié. Il quittera le presse-papiers dans {} secondes.
 
 Copied!
 Copié !
@@ -4305,6 +4381,9 @@ Copier les infos de version
 
 Copy a code no tab is waiting for
 Copier un code qu’aucun onglet n’attend
+
+Copy as Text
+Copier comme texte
 
 Copy the Code That Just Came
 Copier le code qui vient d’arriver
@@ -4552,8 +4631,14 @@ Impossible de lire les fichiers collés dans {} : {}.
 Couldn’t read the key: {}
 Impossible de lire la clé : {}
 
+Couldn’t read this item’s fields
+Impossible de lire les champs de cet élément
+
 Couldn’t read your password store: {}
 Impossible de lire votre coffre de mots de passe : {}
+
+Couldn’t read “{}”: {}.
+Impossible de lire « {} » : {}.
 
 Couldn’t remove
 Retrait impossible
@@ -4581,6 +4666,12 @@ Impossible d’enregistrer les réglages : {}
 
 Couldn’t save your passwords: {}
 Impossible d’enregistrer vos mots de passe : {}
+
+Couldn’t save {} from the Vault on {}: {}.
+Impossible d’enregistrer {} depuis le coffre de {} : {}.
+
+Couldn’t save {} from this computer’s Vault: {}.
+Impossible d’enregistrer {} depuis le coffre de cet ordinateur : {}.
 
 Couldn’t save {}: {}.
 Impossible d’enregistrer {} : {}.
@@ -4966,6 +5057,9 @@ Supprimer ces {} sauvegardes ? L’espace qu’elles seules occupaient est lib
 Delete this backup? The space only it took is freed; files other backups hold too stay in those. It can’t be undone.
 Supprimer cette sauvegarde ? L’espace qu’elle seule occupait est libéré ; les fichiers que d’autres sauvegardes contiennent aussi y restent. Action irréversible.
 
+Delete this comment?
+Supprimer ce commentaire ?
+
 Delete to the line's start
 Supprimer jusqu’au début de la ligne
 
@@ -5071,6 +5165,12 @@ Suppression de {} : {} sur {}
 
 Deleting…
 Suppression…
+
+Delivered to {}
+Remis à {}
+
+Delivered to {} · {}
+Remis à {} · {}
 
 Deny
 Refuser
@@ -5764,6 +5864,9 @@ Edit
 Edit Account…
 Modifier le compte…
 
+Edit Comment
+Modifier le commentaire
+
 Edit Event…
 Modifier l’événement…
 
@@ -5942,7 +6045,7 @@ English (UK)
 Anglais (Royaume-Uni)
 
 English (US)
-Anglais (États-Unis)
+Anglais (US)
 
 Enhancement
 Amélioration
@@ -6595,6 +6698,9 @@ Trouver une heure libre cette semaine
 Find an app
 Rechercher une app
 
+Find in Pins
+Rechercher dans les épingles
+
 Find in document
 Rechercher dans le document
 
@@ -6624,6 +6730,9 @@ Affiné sur vos commandes les plus récentes une minute après les avoir tapées
 
 Finger
 Doigt
+
+Fingerprint
+Empreinte
 
 Fingerprint:
 Empreinte :
@@ -7252,6 +7361,15 @@ Aller au dossier…
 Go to:
 Aller à :
 
+Goes to the pin “{}”
+Mène à l’épingle « {} »
+
+Goes to “{}” in the pin “{}”
+Mène à « {} » dans l’épingle « {} »
+
+Goes to “{}” in this pin
+Mène à « {} » dans cette épingle
+
 Going:
 Présence :
 
@@ -7405,6 +7523,9 @@ Identifiant
 Handle:
 Identifiant :
 
+Handover:
+Passation :
+
 Hang Up
 Raccrocher
 
@@ -7534,8 +7655,14 @@ Tout masquer
 Hide Chat List
 Masquer la liste des discussions
 
+Hide Comments
+Masquer les commentaires
+
 Hide Deskbar
 Masquer la Deskbar
+
+Hide Details
+Masquer les détails
 
 Hide List
 Masquer la liste
@@ -7723,6 +7850,12 @@ IMAP sur TLS utilise le port 993.
 INI
 INI
 
+Imported From
+Importé depuis
+
+Imported “{}” into the Vault without its {}.
+« {} » importé dans le coffre sans ses {}.
+
 Its menu needs you: slow response
 Son menu a besoin de vous : réponse lente
 
@@ -7735,6 +7868,15 @@ Garder moins d’historique de défilement sur {} ?
 Keep {n} Lines
 one: Garder {n} ligne
 other: Garder {n} lignes
+
+Kept for {} until it runs again
+Gardé pour {} jusqu’à sa prochaine exécution
+
+Kept for {} until they run again
+Gardé pour {} jusqu’à leur prochaine exécution
+
+Key Type
+Type de clé
 
 Leftovers
 Restes
@@ -8502,6 +8644,9 @@ Son programme dit être dans celle-ci
 Launch options to remove · {}
 Options de lancement à supprimer · {}
 
+Looking… ({})
+Recherche… ({})
+
 Mail closes its window once the message being sent has gone.
 Mail fermera sa fenêtre une fois le message en cours envoyé.
 
@@ -8532,14 +8677,59 @@ Les nouveaux éléments sont partagés avec les agents du projet.
 Next Camera
 Caméra suivante
 
+Next New Comment
+Nouveau commentaire suivant
+
+Next Pin That Asks
+Épingle suivante qui demande
+
 No Camera
 Aucune caméra
+
+No Comments Yet
+Aucun commentaire
+
+No Conversation
+Aucune conversation
 
 No app can use it
 Aucune app ne peut l’utiliser
 
 No built-in camera
 Aucune caméra intégrée
+
+No readable transcript was found for the old conversation. The new harness starts without it, and reminders are kept.
+Aucune transcription lisible de l’ancienne conversation n’a été trouvée. Le nouveau programme démarre sans elle et les rappels sont conservés.
+
+Not delivered to {}
+Non remis à {}
+
+Not delivered to {}: {}
+Non remis à {} : {}
+
+Not delivered: {} are commands and take no messages
+Non remis : {} sont des commandes et ne reçoivent pas de messages
+
+Not delivered: {} has left the project
+Non remis : {} a quitté le projet
+
+Not delivered: {} have left the project
+Non remis : {} ont quitté le projet
+
+Not delivered: {} is a command and takes no messages
+Non remis : {} est une commande et ne reçoit pas de messages
+
+Not shown. Agents can sign in through SSH with it once it is shared.
+Non affichée. Les agents pourront s’en servir pour se connecter en SSH une fois qu’elle sera partagée.
+
+Not shown. Agents sign in through SSH with it.
+Non affichée. Les agents s’en servent pour se connecter en SSH.
+
+Not shown. Nothing uses it while Key Use is Disabled.
+Non affichée. Rien ne l’utilise tant que l’usage de la clé est désactivé.
+
+Not shown. Only release signing uses it.
+Non affichée. Seule la signature des versions l’utilise.
 
 Olo Doctor sets up this key
 Olo Doctor configure cette touche
@@ -8580,14 +8770,35 @@ Le service caméra d’Olo fonctionne (olo-camera.service). Seul un appui sur la
 Olo’s fan curve
 Courbe de ventilation d’Olo
 
+Open Page
+Ouvrir une page
+
+Open Page…
+Ouvrir une page…
+
 Open Pictures Folder
 Ouvrir le dossier Images
 
 Open Videos Folder
 Ouvrir le dossier Vidéos
 
+Opens in your browser
+S’ouvre dans votre navigateur
+
 Photo
 Photo
+
+Private Key
+Clé privée
+
+Public Key
+Clé publique
+
+Reading fields…
+Lecture des champs…
+
+Recorded Conversation · {}
+Conversation enregistrée · {}
 
 Recording {}
 Enregistrement {}
@@ -8610,11 +8821,35 @@ Les éléments sélectionnés ont été retirés du coffre.
 Removing this account permanently deletes the Vault’s passwords and keys on this host.
 La suppression de ce compte efface définitivement les mots de passe et les clés du coffre sur cet hôte.
 
+Reopen
+Rouvrir
+
+Reopen Pin
+Rouvrir l’épingle
+
 Reply withheld
 Réponse retenue
 
 Reply withheld by the provider
 Réponse retenue par le fournisseur
+
+Reported Conversation · {}
+Conversation signalée · {}
+
+Resolve
+Résoudre
+
+Resolve Pin
+Résoudre l’épingle
+
+Resolved
+Résolues
+
+Resolved by {} · {}
+Résolue par {} · {}
+
+Reveal
+Afficher
 
 Rotate automatically in tablet mode
 Faire pivoter automatiquement en mode tablette
@@ -8633,6 +8868,12 @@ Scrollback on {} is now {n} lines.
 one: L’historique de défilement de {} est maintenant de {n} ligne.
 other: L’historique de défilement de {} est maintenant de {n} lignes.
 
+Select an item above to see its fields here.
+Sélectionnez un élément ci-dessus pour voir ses champs ici.
+
+Send Comment
+Commenter
+
 Setting up the Vault service…
 Configuration du service du coffre…
 
@@ -8641,6 +8882,22 @@ Partager pendant
 
 Share with project’s agents
 Partager avec les agents du projet
+
+Show Comments
+Afficher les commentaires
+
+Show Fewer
+Afficher moins
+
+Show Pins
+Afficher les épingles
+
+Show the pin
+Afficher l’épingle
+
+Show {n} More
+one: Afficher {n} de plus
+other: Afficher {n} de plus
 
 Start Recording
 Démarrer l’enregistrement
@@ -8654,11 +8911,29 @@ Cette caméra n’est pas branchée.
 The Vault service and its passwords and keys stay on this host.
 Le service du coffre, ses mots de passe et ses clés restent sur cet hôte.
 
+The agent is no longer there.
+L’agent n’est plus présent.
+
 The camera stopped as the video started.
 La caméra s’est arrêtée au début de la vidéo.
 
 The host answered something else.
 L’hôte a répondu autre chose.
+
+The link couldn’t be opened.
+Impossible d’ouvrir le lien.
+
+The new harness receives the conversation Armada recorded for {}: {}. Reminders are kept.
+Le nouveau programme reçoit la conversation qu’Armada a enregistrée pour {} : {}. Les rappels sont conservés.
+
+The new harness receives the conversation {} says it is in: {}. Reminders are kept.
+Le nouveau programme reçoit la conversation dans laquelle {} indique se trouver : {}. Les rappels sont conservés.
+
+The new harness starts a new conversation.
+Le nouveau programme ouvre une nouvelle conversation.
+
+The new harness starts a new conversation. Reminders are kept.
+Le nouveau programme ouvre une nouvelle conversation. Les rappels sont conservés.
 
 The photo couldn’t be saved: {}
 La photo n’a pas pu être enregistrée : {}
@@ -8687,6 +8962,9 @@ Arrêté avant que quoi que ce soit ne soit modifié.
 Install {}, which is held back?
 Installer {}, qui est retenu ?
 
+The thread keeps a line that says you deleted one.
+Le fil garde une ligne qui dit que vous en avez supprimé un.
+
 The update needs {}, which pacman.conf (IgnorePkg or IgnoreGroup) or this review holds back. Without it, the update can’t be done.
 La mise à jour a besoin de {}, que pacman.conf (IgnorePkg ou IgnoreGroup) ou cette revue retient. Sans lui, la mise à jour ne peut pas se faire.
 
@@ -8714,6 +8992,18 @@ Retardateur
 Timer:
 Retardateur :
 
+To comment on a pin, choose Comment… from the pin’s menu.
+Pour commenter une épingle, choisissez Commenter… dans le menu de l’épingle.
+
+Update Olo on this computer to see this item’s other fields here.
+Mettez à jour Olo sur cet ordinateur pour voir ici les autres champs de cet élément.
+
+Update Olo on {} to see this item’s other fields here.
+Mettez à jour Olo sur {} pour voir ici les autres champs de cet élément.
+
+Vault Details
+Détails du coffre
+
 Video
 Vidéo
 
@@ -8724,8 +9014,29 @@ other: Ce qu’ont laissé {n} téléchargements interrompus est supprimé.
 Clean pacman’s package cache?
 Vider le cache des paquets de pacman ?
 
+Websites
+Sites web
+
+Write a comment
+Écrire un commentaire
+
+Write a comment…
+Écrire un commentaire…
+
 Your account can’t read {}.
 Votre compte ne peut pas lire {}.
+
+attachments
+pièces jointes
+
+attachments and sections
+pièces jointes et sections
+
+attachments and tags
+pièces jointes et étiquettes
+
+attachments, sections and tags
+pièces jointes, sections et étiquettes
 
 can't reach the sound server
 impossible de joindre le serveur audio
@@ -8733,14 +9044,26 @@ impossible de joindre le serveur audio
 can't record
 impossible d’enregistrer
 
+couldn’t read its attachment “{}”: {}
+impossible de lire sa pièce jointe « {} » : {}
+
 no windows open
 aucune fenêtre ouverte
+
+sections
+sections
+
+sections and tags
+sections et étiquettes
 
 the camera gave no picture before the video ended
 la caméra n’a donné aucune image avant la fin de la vidéo
 
 the camera stopped before it gave the picture
 la caméra s’est arrêtée avant de donner l’image
+
+the host answered something else
+l’hôte a répondu autre chose
 
 the microphone the person agreed to couldn't be opened
 impossible d’ouvrir le micro accepté
@@ -8788,9 +9111,46 @@ Mettre à jour le service
 one: {n} ligne
 other: {n} lignes
 
+{n} changed
+one: {n} modifiée
+other: {n} modifiées
+
+{n} comments
+one: {n} commentaire
+other: {n} commentaires
+
 {n} interrupted downloads
 one: {n} téléchargement interrompu
 other: {n} téléchargements interrompus
+
+{n} matches
+one: {n} résultat
+other: {n} résultats
+
+{n} new
+one: {n} nouveau
+other: {n} nouveaux
+
+{n} new comments
+one: {n} nouveau commentaire
+other: {n} nouveaux commentaires
+
+{n} pins changed since you last looked
+one: {n} épingle modifiée depuis votre dernier passage
+other: {n} épingles modifiées depuis votre dernier passage
+
+{n} updating
+one: {n} en mise à jour
+other: {n} en mise à jour
+
+{} are in the middle of a step. Each reads this when its step ends.
+{} sont au milieu d’une étape. Chacun le lira à la fin de son étape.
+
+{} deleted a comment · {}
+{} a supprimé un commentaire · {}
+
+{} found
+{} trouvés
 
 {} from {} replaces {}, which is removed.
 {} de {} remplace {}, qui est supprimé.
@@ -9511,6 +9871,86 @@ Lancement…
 Layout:
 Disposition :
 
+Keyboard layout:
+Disposition du clavier :
+
+Keyboard:
+Clavier :
+
+Keyboard: {}
+Clavier : {}
+
+This Computer: {}
+Cet ordinateur : {}
+
+Other Layouts…
+Autres dispositions…
+
+Keyboard Layouts
+Dispositions de clavier
+
+Use Layout
+Utiliser la disposition
+
+Rare Layouts
+Dispositions rares
+
+No Layouts Found
+Aucune disposition trouvée
+
+Language, country or layout
+Langue, pays ou disposition
+
+Try a language, a country or a layout’s name.
+Essayez une langue, un pays ou le nom d’une disposition.
+
+Olo couldn’t read this computer’s list of keyboard layouts.
+Olo n’a pas pu lire la liste des dispositions de clavier de cet ordinateur.
+
+{n} layouts
+one: {n} disposition
+other: {n} dispositions
+
+{n} layouts. Search finds rare ones too.
+one: {n} disposition. La recherche trouve aussi les plus rares.
+other: {n} dispositions. La recherche trouve aussi les plus rares.
+
+{}: keyboards there use {} too.
+{} : les claviers y utilisent aussi {}.
+
+Couldn’t load {}. Olo is using {}.
+Impossible de charger {}. Olo utilise {}.
+
+This computer’s layout is now {}. Olo uses it the next time it starts. To use it now, choose it above.
+La disposition de cet ordinateur est maintenant {}. Olo l’utilisera à son prochain démarrage. Pour l’utiliser dès maintenant, choisissez-la ci-dessus.
+
+This computer also lists {}. To use another layout, choose it above.
+Cet ordinateur propose aussi {}. Pour utiliser une autre disposition, choisissez-la ci-dessus.
+
+This computer lists {}, which doesn’t type A to Z. Olo is using English (US).
+Cet ordinateur propose {}, qui ne permet pas de taper de A à Z. Olo utilise Anglais (US).
+
+This computer lists {}, which don’t type A to Z. Olo is using English (US).
+Cet ordinateur propose {}, qui ne permettent pas de taper de A à Z. Olo utilise Anglais (US).
+
+The login screen uses this computer’s layout, {}.
+L’écran de connexion utilise la disposition de cet ordinateur : {}.
+
+This computer’s keyboard is {}
+Clavier de cet ordinateur : {}
+
+Olo is set to English (US).
+Olo est réglé sur Anglais (US).
+
+Keep English (US)
+Garder Anglais (US)
+
+“{}” uses these keys on this layout.
+« {} » utilise ces touches avec cette disposition.
+
+No key types {} on this layout.
+Avec cette disposition, aucune touche ne tape {}.
+
 Lead Agent Configuration
 Configuration de l’agent principal
 
@@ -9573,6 +10013,9 @@ Laissé vide, l’onglet montre de nouveau ce qui y tourne : le titre de son pro
 
 Left Half
 Moitié gauche
+
+Left Out
+Non importé
 
 Left Third
 Tiers gauche
@@ -11283,6 +11726,9 @@ Aucune installation d’Olo Agent Armada n’a été trouvée sur cet hôte.
 
 No Other Windows
 Aucune autre fenêtre
+
+No Paired Devices
+Aucun appareil jumelé
 
 No Project
 Aucun projet
@@ -15534,6 +15980,12 @@ Coffre « {} » enregistré.
 Saved to /etc/hosts.
 Enregistré dans /etc/hosts.
 
+Saved {} from the Vault on {}.
+{} enregistré depuis le coffre de {}.
+
+Saved {} from this computer’s Vault.
+{} enregistré depuis le coffre de cet ordinateur.
+
 Saved “{}”.
 « {} » enregistré.
 
@@ -15749,6 +16201,12 @@ Section :
 
 Section: {}
 Section : {}
+
+Sections
+Sections
+
+Sections and tags
+Sections et étiquettes
 
 Secure Note
 Note sécurisée
@@ -18946,6 +19404,12 @@ Cet ordinateur exécute Fedora {}.
 This computer's sensor sees when someone is in front of it.
 Le capteur de cet ordinateur voit quand quelqu’un est devant.
 
+This computer’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on this computer before you import.
+L’Olo de cet ordinateur est plus ancien et ne garde que les champs et les étiquettes de chaque élément. Pour importer aussi les pièces jointes et les sections, mettez à jour Olo sur cet ordinateur avant d’importer.
+
+This computer’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on this computer before you import.
+L’Olo de cet ordinateur est plus ancien et ne garde que les champs de chaque élément. Pour importer aussi les pièces jointes, les sections et les étiquettes, mettez à jour Olo sur cet ordinateur avant d’importer.
+
 This computer’s Token Manager
 Token Manager de cet ordinateur
 
@@ -19047,6 +19511,9 @@ Ceci contient {}, qui ne s’affiche pas : ce n’est pas proposé à la copie
 This holds {}, which don’t show: it isn’t offered to copy.
 Ceci contient {}, qui ne s’affichent pas : ce n’est pas proposé à la copie.
 
+This host can keep everything now. To bring the rest, import again. That adds new items, so remove the incomplete ones.
+Cet hôte peut maintenant tout garder. Pour importer le reste, importez de nouveau. De nouveaux éléments seront ajoutés : retirez donc les éléments incomplets.
+
 This host isn’t connected.
 Cet hôte n’est pas connecté.
 
@@ -19100,6 +19567,12 @@ L’Olo Agent Armada de cet hôte est plus ancien : mettez-le à jour pour voi
 
 This host’s Olo Agent Armada is older: update it with {} to install skills from here.
 L’Olo Agent Armada de cet hôte est plus ancien : mettez-le à jour avec {} pour installer les compétences d’ici.
+
+This host’s Vault can’t keep attachments or tags yet. To bring them too, set it up with “Set Up…” before you import.
+Le coffre de cet hôte ne peut pas encore garder les pièces jointes ni les étiquettes. Pour les importer aussi, configurez-le avec « Configurer… » avant d’importer.
+
+This host’s Vault service is older and keeps only each item’s fields. To bring attachments, sections and tags too, update it with “Update…” before you import.
+Le service du coffre de cet hôte est plus ancien et ne garde que les champs de chaque élément. Pour importer aussi les pièces jointes, les sections et les étiquettes, mettez-le à jour avec « Mettre à jour… » avant d’importer.
 
 This host’s daemon is older than Run Again: update Olo there.
 Le démon de cet hôte est antérieur à « Relancer » : mettez Olo à jour là-bas.
@@ -19365,6 +19838,18 @@ To Do
 
 To allow it, you can also {}.
 Pour l’autoriser, vous pouvez aussi {}.
+
+To bring the rest, set up this host’s Vault with “Set Up…” and import again. That adds new items, so remove the incomplete ones.
+Pour importer le reste, configurez le coffre de cet hôte avec « Configurer… » et importez de nouveau. De nouveaux éléments seront ajoutés : retirez donc les éléments incomplets.
+
+To bring the rest, update Olo on this computer and import again. That adds new items, so remove the incomplete ones.
+Pour importer le reste, mettez à jour Olo sur cet ordinateur et importez de nouveau. De nouveaux éléments seront ajoutés : retirez donc les éléments incomplets.
+
+To bring the rest, update Olo on {} and import again. That adds new items, so remove the incomplete ones.
+Pour importer le reste, mettez à jour Olo sur {} et importez de nouveau. De nouveaux éléments seront ajoutés : retirez donc les éléments incomplets.
+
+To bring the rest, update the Vault service with “Update…” and import again. That adds new items, so remove the incomplete ones.
+Pour importer le reste, mettez à jour le service du coffre avec « Mettre à jour… » et importez de nouveau. De nouveaux éléments seront ajoutés : retirez donc les éléments incomplets.
 
 To do
 À faire
@@ -23524,6 +24009,10 @@ other: {n} processus d’arrière-plan ralentis
 one: {n} événement trouvé
 other: {n} événements trouvés
 
+{n} Items Are Incomplete
+one: {n} élément est incomplet
+other: {n} éléments sont incomplets
+
 {n} Items Selected
 one: {n} élément sélectionné
 other: {n} éléments sélectionnés
@@ -24712,6 +25201,9 @@ Installation de {} ({}, {} %). Olo y passe une fois terminé : vos fenêtres r
 {} is grabbing input devices: a mouse it has grabbed moves through its virtual pointer, and settings made here don't reach it.
 {} capture des périphériques d’entrée : une souris capturée bouge via son pointeur virtuel, et les réglages faits ici ne l’atteignent pas.
 
+{} is in the middle of a step. It reads this when the step ends.
+{} est au milieu d’une étape. Il le lira à la fin de l’étape.
+
 {} is installed
 {} est installé
 
@@ -25244,6 +25736,9 @@ other: {} a réglé l’historique de défilement de cet hôte sur {n} lignes.
 {} starts with these the next time it starts: it isn’t restarted for them.
 {} démarrera avec ces réglages la prochaine fois : il n’est pas redémarré pour eux.
 
+{} starts without the old conversation. Its reminders are kept.
+{} démarre sans l’ancienne conversation. Ses rappels sont conservés.
+
 {} stayed in the Trash.
 Resté dans la corbeille : {}.
 
@@ -25432,6 +25927,9 @@ Resté dans la corbeille : {}.
 
 {} {}, {}, {}
 {1} {0} {2}, {3}
+
+{} · edited
+{} · modifié
 
 {} · the fan service is stopped
 {} · le service de ventilation est arrêté
@@ -25759,6 +26257,12 @@ quota de {}
 
 {}–{}% performance range
 plage de performances de {} à {} %
+
+{}’s Olo is older and keeps only each item’s fields and tags. To bring attachments and sections too, update Olo on {} before you import.
+L’Olo de {} est plus ancien et ne garde que les champs et les étiquettes de chaque élément. Pour importer aussi les pièces jointes et les sections, mettez à jour Olo sur {} avant d’importer.
+
+{}’s Olo is older and keeps only each item’s fields. To bring attachments, sections and tags too, update Olo on {} before you import.
+L’Olo de {} est plus ancien et ne garde que les champs de chaque élément. Pour importer aussi les pièces jointes, les sections et les étiquettes, mettez à jour Olo sur {} avant d’importer.
 
 {}’s Screens Can’t Be Reached
 Les écrans de {} sont injoignables
@@ -27871,6 +28375,9 @@ Notes ajoutées depuis :
 
 Attachments carried over:
 Pièces jointes conservées :
+
+Attachments, sections and tags
+Pièces jointes, sections et étiquettes
 
 Kept differing “{}” from “{}” under {}
 La valeur différente du champ « {} » de « {} » est conservée sous {}
@@ -31017,6 +31524,9 @@ Browser utilise la caméra. Cliquez pour l’arrêter.
 Browser is using the microphone. Click to stop it.
 Browser utilise le microphone. Cliquez pour l’arrêter.
 
+Browser opens only HTML files from this computer.
+Browser n’ouvre que les fichiers HTML de cet ordinateur.
+
 Browser reloads these pages when you return. If memory runs low, it can free sleeping tabs sooner.
 Browser recharge ces pages à votre retour. Si la mémoire vient à manquer, il peut libérer plus tôt celle des onglets en veille.
 
@@ -31407,11 +31917,8 @@ Activé pour {}
 Open Link in New Tab
 Ouvrir le lien dans un nouvel onglet
 
-Open Page
-Ouvrir une page
-
-Open Page…
-Ouvrir une page…
+Open File…
+Ouvrir un fichier…
 
 Open Passwords
 Ouvrir Passwords
@@ -33255,6 +33762,9 @@ Ne garder que la dernière notification identique
 Layout
 Disposition
 
+Let go at a side for half the screen, in a corner for a quarter, or at the top for all of it.
+Relâchez sur un côté pour la moitié de l’écran, dans un coin pour un quart ou en haut pour tout l’écran.
+
 Main windows:
 Fenêtres principales :
 
@@ -33314,6 +33824,9 @@ Afficher le guide de placement en glissant un onglet
 
 Skip spacing for a single auto-tiled window
 Ignorer l’espacement pour une seule fenêtre en mosaïque automatique
+
+Snap at screen edges
+Aimanter aux bords de l’écran
 
 Spacing
 Espacement

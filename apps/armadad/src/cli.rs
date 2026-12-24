@@ -159,12 +159,13 @@ AGENTS:
                                                  next start (-- replaces its flags; -- alone takes them
                                                  away). Never restarts it: oa agent show says while it runs
                                                  with what it started with
-  oa agent harness TREE HANDLE --cli CLI [--model M] [--effort E] [--restart-now] [--yes]
+  oa agent harness TREE HANDLE --cli CLI [--model M] [--effort E] [--handover recorded|reported|fresh] [--restart-now] [--yes]
                                                  A person or the project's named lead can change any
                                                  agent in that project, including the lead. Forks cannot.
                                                  The same harness takes the settings at its next start,
                                                  or Codex resumes now with an explicit model.
                                                  Another harness takes over the same agent with a handover.
+                                                 If the old conversation is unsure, the default is fresh.
   oa lead launch TREE --cli CLI --cwd DIR [--handle lead] [--model M] [--effort E]
                [--full-permissions] [--auto-approve] [--keep-going]
   oa assist TREE HANDLE [--auto-approve on|off] [--keep-going on|off] [--full-permissions on|off]
@@ -383,7 +384,39 @@ AGENT PINS (small windows of an agent's own making, pinned in the app; the skill
                                                  a file for its attach block BLOCK (left out where it
                                                  has one; a path with an = in it: ./NAME), put in the
                                                  owner's own folder and named to it with the press
-  oa pin list TREE | oa pin rm TREE NAME
+  oa pin list TREE | oa pin rm TREE NAME          (rm takes its comments with it)
+  oa pin outline TREE                            The board as the person sees it: each band, its
+                                                 pins and their first sections, with each pin's
+                                                 look, folds, changes, resolved state and comments
+  oa pin find TREE WORDS…                        Every match of all the words in the pins, folded
+                                                 parts too, with its pin and section
+  oa pin set TREE NAME [--emphasis strong|standard|quiet] [--hue NAME|none] [--density compact|standard]
+                                                 How it looks (its owner, the lead or a person); a
+                                                 hue: red, orange, yellow, green, teal, blue,
+                                                 purple or gray. No view needed
+       [--band BAND|none] [--first|--last|--before PIN|--after PIN|--by-date]
+                                                 Where it sits on the board (the lead or a person).
+                                                 In a band the wide pins stand above the others,
+                                                 and a pin is placed among those of its own width.
+                                                 It stays there as new pins come; --by-date lets
+                                                 the place go: newest first again
+  oa pin resolve|reopen TREE NAME                Done with: folded at the board's foot under
+                                                 Resolved (its owner, the lead or a person)
+  oa pin band list TREE | add TREE BAND [--before BAND|--after BAND] [--folded]
+  oa pin band rename TREE BAND NEW | rm TREE BAND
+                                                 The board's bands, in order (the lead or a person);
+                                                 a band removed leaves its pins with no band
+  oa pin comments TREE [NAME] [--open|--resolved|--new]
+                                                 The pins' threads, each comment's id, author,
+                                                 time and where it went; what is printed is read
+                                                 (--new: only the comments you haven't read, in
+                                                 open threads)
+  oa pin comment TREE NAME TEXT|--file PATH      Comment on a pin (any agent of the project): it
+                                                 goes to the pin's owner, the lead and the agents
+                                                 in its thread
+  oa pin comment-edit TREE NAME ID TEXT|--file PATH | comment-rm TREE NAME ID
+                                                 Your own comment, changed (delivered again) or deleted
+  oa pin thread resolve|reopen|read TREE NAME    Its thread resolved, reopened, or marked read
   oa pin source TREE NAME --every SECONDS [--cwd DIR] [--merge] [--always] -- COMMAND…
                                                  Your pin updates itself: COMMAND, run as you every
                                                  SECONDS while someone has the project's pins in
@@ -449,7 +482,8 @@ A PROJECT'S VAULT (AGENTS CAN USE SHARED ITEMS):
   oa vault add TREE TITLE [--username U] [--password-stdin] [--url URL] [--notes TEXT] [--category C]
                                                  People can also use --private, --use USE and --tag TAG
   oa vault import TREE op://VAULT/ITEM [--private] [--use USE]
-                                                 People can import from Passwords or 1Password with item tags
+                                                 People can import from Passwords or 1Password: every field,
+                                                 section, website, attachment (up to 8 MB each) and tag
   oa vault edit TREE ITEM [--use USE] [--tag TAG… | --clear-tags] [--ask | --no-ask]
                                                  USE is inactive, ssh, crx, ed25519 or ml-dsa-87
                                                  New signing keys start unshared. Stop sharing before changing use.
@@ -469,8 +503,16 @@ A PROJECT'S VAULT (AGENTS CAN USE SHARED ITEMS):
   oa vault allow-ssh SHA256:…                    Clear an SSH fingerprint after removing all reservations
   oa vault share TREE ITEM… [--for 1h | --off] [--ask | --no-ask]
                                                  Signing needs a grant. Ask defaults on except with --for 1h.
-  oa vault get TREE ITEM_ID [--field KEY]        Read a field, or the item (an SSH key isn't read: ssh and
-                                                 git sign with it through the agent's SSH agent)
+  oa vault get TREE ITEM_ID [--field KEY]        Read a field, or with no option every field of the item,
+                                                 its secrets too (an SSH key isn't read: ssh and git sign
+                                                 with it through the agent's SSH agent). An option it
+                                                 doesn't know is refused and nothing is read.
+  oa vault get TREE ITEM_ID --outline            List the fields, sections and attachments with no secret
+                                                 values (nothing is read, so nothing is logged as read)
+  oa vault get TREE ITEM_ID --file ID|NAME [--out PATH]
+                                                 Write an attachment's bytes to PATH (a new file only you
+                                                 can read) or to a pipe. Two attachments can share a
+                                                 name: give the ID that --outline lists.
   oa vault rm TREE ITEM_ID                       Remove an item: a person, or the agent that added it
 
 PROVIDERS, SKILLS, TOKEN MANAGER & DIRECT ACCOUNT SIGN-IN:
@@ -685,6 +727,29 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
     if clean[0] == "file" && clean.get(1).map(String::as_str) == Some("send") {
         return crate::file_cmd::send(&clean[2..], json_out);
+    }
+    // (An item imported whole, its attachments in parts; an attachment read in parts.)
+    if clean[0] == "vault" && clean.get(1).map(String::as_str) == Some("import") {
+        return match vault_options("import", clean.get(4..).unwrap_or_default()) {
+            Ok(options) => crate::vault_cmd::import(&clean[2..], options, json_out),
+            Err(why) => {
+                eprintln!("error: {why}");
+                2
+            }
+        };
+    }
+    if clean[0] == "vault" && clean.get(1).map(String::as_str) == Some("get") {
+        match crate::vault_cmd::Get::parse(&clean[2..]) {
+            Ok(get) if get.is_file() => return crate::vault_cmd::get_file(get, json_out),
+            Ok(_) => {}
+            Err(why) => {
+                eprintln!("error: {why}");
+                return 2;
+            }
+        }
+    }
+    if crate::pin_board_cmd::handles(&clean) {
+        return crate::pin_board_cmd::run(&clean, json_out);
     }
     if crate::pin_cmd::asks_more(&clean) {
         return crate::pin_cmd::set(&clean, json_out);
@@ -2331,7 +2396,7 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 if seqs.is_empty() || (seen.is_none() && archived.is_none()) {
                     return Err("usage: oa activity TREE mark SEQ… --seen|--unseen|--archive|--unarchive".into());
                 }
-                return Ok(Request::ActivityMark { tree_id, seqs, seen, archived });
+                return Ok(Request::ActivityMark { tree_id, seqs, seen, archived, counted_to: None });
             }
             let kinds = args
                 .iter()
@@ -2439,6 +2504,8 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                     // (Made of its data by the daemon: `pin_cmd` sends it only to one that
                     // makes kinds.)
                     kind: flag_val(args, "--kind"),
+                    // (Taken out of the words, and put here, by `pin_cmd`.)
+                    board: None,
                 }),
                 Some("data") => Ok(Request::PinData {
                     tree_id: tree_id()?,
@@ -2467,7 +2534,7 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                         // (As each one's view suggests: what anyone chose, let go.)
                         _ => None,
                     };
-                    Ok(Request::PinFold { tree_id: tree_id()?, names, fold, ids })
+                    Ok(Request::PinFold { tree_id: tree_id()?, names, fold, ids, mine: false, bands: Vec::new() })
                 }
                 Some("press") => Ok(Request::PinAction {
                     tree_id: tree_id()?,
@@ -2595,24 +2662,6 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 }
                 Ok(Request::VaultList { tree_id: a(2).ok_or("missing TREE")?.into(), agent_handle: None, from_shell: true })
             }
-            Some("import") => {
-                let tree_id = a(2).ok_or("missing TREE")?.to_owned();
-                let op_ref = a(3).ok_or("missing op://VAULT/ITEM")?.to_owned();
-                let mut options = vault_options("import", &args[4..])?;
-                let imported = olo_armada_proto::op_cli::fetch_item(&op_ref, None).map_err(|e| format!("import from `op`: {e}"))?;
-                if !imported.tags.is_empty() {
-                    options.tags = Some(imported.tags);
-                }
-                Ok(vault_add_request(olo_armada_proto::VaultPrivateImport {
-                    tree_id,
-                    title: imported.title,
-                    category: imported.category,
-                    url: imported.url,
-                    username: imported.username,
-                    source_op_ref: Some(imported.source_op_ref),
-                    fields: imported.fields,
-                }, options))
-            }
             Some("add") => {
                 let tree_id = a(2).ok_or("missing TREE")?.to_owned();
                 let title = a(3).ok_or("missing TITLE")?.to_owned();
@@ -2632,13 +2681,13 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 let category = flag_val(args, "--category").unwrap_or_else(|| "LOGIN".into());
                 let mut fields = Vec::new();
                 if let Some(ref u) = username {
-                    fields.push(VaultFieldPayload { key: "username".into(), label: "Username".into(), value: u.clone(), secret: false });
+                    fields.push(VaultFieldPayload { key: "username".into(), label: "Username".into(), value: u.clone(), secret: false, section: None, kind: None });
                 }
                 if let Some(ref p) = password {
-                    fields.push(VaultFieldPayload { key: "password".into(), label: "Password".into(), value: p.clone(), secret: true });
+                    fields.push(VaultFieldPayload { key: "password".into(), label: "Password".into(), value: p.clone(), secret: true, section: None, kind: None });
                 }
                 if let Some(ref n) = notes {
-                    fields.push(VaultFieldPayload { key: "notes".into(), label: "Notes".into(), value: n.clone(), secret: true });
+                    fields.push(VaultFieldPayload { key: "notes".into(), label: "Notes".into(), value: n.clone(), secret: true, section: None, kind: None });
                 }
                 Ok(vault_add_request(olo_armada_proto::VaultPrivateImport { tree_id, title, category, url, username, source_op_ref: None, fields }, options))
             }
@@ -2717,13 +2766,7 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
             }
             Some("share") => parse_vault_share(args, olo_armada_proto::now_ms()),
             Some("grant" | "revoke") => Err("Use `oa vault share TREE ITEM` to share with the whole project's agents.".into()),
-            Some("get") => Ok(Request::VaultRead {
-                tree_id: a(2).ok_or("missing TREE")?.into(),
-                item_id: a(3).ok_or("missing ITEM_ID")?.into(),
-                field: flag_val(args, "--field"),
-                screen_id: flag_val(args, "--screen"),
-                screen_token: std::env::var("OLO_ARMADA_SCREEN_TOKEN").ok().filter(|s| !s.is_empty()),
-            }),
+            Some("get") => crate::vault_cmd::Get::parse(&args[2..])?.request(),
             _ => Err("usage: oa vault list|add|import|edit|answer|reserve|allow-ssh|public|grant-signing|revoke-signing|check-signing|sign|share|get|rm".into()),
         },
         Some("agy") => match a(1) {
@@ -2817,7 +2860,7 @@ fn flag_vals(args: &[String], flag: &str) -> Vec<String> {
 }
 
 /// The words of `--file PATH`: the file's, or what is on stdin for `-`.
-fn words_of_file(path: &str) -> Result<String, String> {
+pub(crate) fn words_of_file(path: &str) -> Result<String, String> {
     if path == "-" {
         let mut words = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut words).map_err(|e| format!("read stdin: {e}"))?;

@@ -4668,6 +4668,22 @@ it.
   field's own). No view needs to ask whether a field of its has the
   keyboard before taking Space (the file panel's and Tracker's own
   checks are now belt and braces).
+- `style::find_mark(palette, current)`: what Find marks a match with
+  while its bar is open, the fill behind its words and their ink. The
+  fill is a translucent yellow, and orange for the match Find is on. The
+  ink is the primary one, whatever the words' own was. In the dark it is
+  black on the orange, and on the yellow lightened where the look's own
+  wouldn't read. A link keeps its underline (Agent Armada's Find in
+  Pins).
+- `found::marking(Some(Found::new(words, current)), || …)`: what Find
+  looks for, marked with that fill and ink in the words of the views built,
+  or the labels drawn, inside it: a `StringView`, a `LinkText`, and the
+  label of a `PaneSwitch`, a `BBox` or a wrapped `CheckBox`; a list's
+  cell painter wraps its own drawing in it. Capitals don't matter.
+  Nothing is laid out again, and a view whose marks didn't change draws
+  nothing again. Calls nest: a part with no match, inside one that has
+  one, is built with `None` (Agent Armada marks a pin's blocks one at a
+  time this way).
 - `widgets::find_bar` (with `find_said`): Find's bar over what it
   searches, a band as a tool bar is (painted with `style::fill_rect`, by
   which the layout review knows a band along the window's edge; at
@@ -4678,7 +4694,11 @@ it.
   "Looking… (12 of 38 pages)"), Previous, Next and Close; Escape
   closes. The view keeps the field and its matches, marks each (the
   yellow hue, see-through) and selects the one shown. Viewer's PDFs,
-  texts and formatted documents use it.
+  texts and formatted documents use it. `find_row` is its controls
+  alone, a control tall and as wide as it is told, for a page with
+  margins of its own over the well it searches (Agent Armada's Find in
+  Pins): what it found is whole there, its field gives way to it, and
+  Previous and Next become a pair of arrows where they don't fit.
 - A text selection's colour: `style::selection_behind(p, focused)`
   under the text (text fields, the editor, the text previews),
   `style::selection_over(p, active)` over a picture of it (a PDF page).
@@ -4744,6 +4764,39 @@ it.
   HTTP(S) address with a host. Mail offers web and mail links in
   plain text and in HTML messages. The kit checks the surface's
   policy when finding a link and again before opening it.
+  **Words with links outside a text view** (`widgets::link_text(cx,
+  id)`, a `LinkText`): words that wrap as a `StringView` with `wrap`
+  does, in its look (`LinkLook`: dim, bold, mono, a size, an ink), with
+  links among them that its owner found (`Words`: the text, each link's
+  range, target, tip and kind, and quiet stretches in the secondary
+  ink). The owner keeps one for each place and calls `set(words, look,
+  cx)` each time it draws: words that didn't change draw nothing again.
+  A link is in the link ink read against what is under it, the pointer
+  a hand over it. A web link is underlined at rest; a place is
+  underlined under the pointer. A press and a release on it
+  open a web address on a worker (`links::open_with_policy`, checked
+  again as it goes, `Policy::WebOnly`), and where it can't be opened an
+  alert says “The link couldn’t be opened.”, its Copy Link copying the
+  address and leaving the alert open (`alert::open_alert_keeping`); a
+  place is told to the owner (`LinkTextEvent::Go`, with whether it was
+  opened from the keyboard, so that the owner can put the keyboard at
+  the place it goes to). With links the
+  words are one stop of Tab, and Tab and Shift+Tab go from link to link
+  and on out past either end, the focused link drawn with the kit's
+  focus underline and its tip shown at once, brought into view of a
+  scroller given by `reveal_in`. Return or Space opens it. Its context
+  menu has Open Link and Copy Link, both for the link it was opened on,
+  even where the owner has set other words since. An address written out that would
+  take more than two lines is cut in its middle (`links::cut_address`),
+  whole in its tip and in Copy Link. Agents read the words as a label
+  and each link as a `Link`. Armada's pins use it (`pin_view::links`
+  finds a pin's links, for the app and for `oa`'s warnings alike).
+  **A long address wraps at its parts**: a word wider than its line
+  breaks after the last of a run of `/`, `?`, `&` or `=` before it
+  breaks anywhere else (`LineWrapper::breaks_inside`, for the wrapper
+  and the paragraph's layout alike), so `https://example.org/` goes on
+  as `docs/upgrade?from=` and not at whatever letter reached the edge. A
+  word that fits its line still goes down whole.
   A sentence's full stop or an unopened closing bracket stays out of
   the link (Wikipedia's `…_(planet)` keeps its own). A number is one only as
   numbers to dial are written: with its country code (`+1 650-555-0100`,
@@ -4763,9 +4816,15 @@ it.
   the agents' nodes and the underline (a device pixel thick, a device
   pixel under the baseline, drawn beside the text, which stays a plain
   run: an underlined run is painted glyph by glyph); a change of links
-  only draws it again. `Window::text_hit_at` is the character under
+  only draws it again. A link's `focus` colour draws the kit's focus
+  underline under it (whole device pixels a point under the words'
+  descent, as thick as a one-point line, under each line it is on), for
+  a link that has the keyboard. `Window::text_hit_at` is the character under
   the pointer, if it's over one (beside a line's end it's over none),
-  where `text_index_at` is the nearest.
+  where `text_index_at` is the nearest. `Cx::text_range_bounds(range)`
+  is where bytes `range` of the running handler's element's text are
+  drawn in the window, a rectangle a line: what a link given the
+  keyboard brings into view of its scroller.
 - `style::label_runs`/`label_runs_fit` (one line in runs, cut short to
   fit), `Cell::text_runs` (a list cell's), `ListModel::at_end` (its last
   row shows: a list following what's added keeps following only then),
@@ -4773,7 +4832,12 @@ it.
   `Control::pointing` (the pointing hand: a link).
 - The BeOS controls (see them all in the kit's `gallery`, `controls`
   and `widgets` examples, `crates/kit/examples`, run in a test
-  session): `Button` (`default`, `pushed`, `small`, `on_click`; its
+  session): `Button` (`default`, `pushed`, `small`, `on_click`;
+  `count(Some(figures), fill)` a count in a disc of `fill` after its
+  label, its middle on the label's capitals as a tab's count is, for how
+  many of what it opens are new (Agent Armada's Comments, in the slate
+  of what is new), read by agents as the button's value, and none drawn
+  for `None`; its
   width before it is drawn, `button_width(label, small)` for a literal,
   looked up as `Button::new` looks it up, and `button_width_of(words,
   small)` for words made in the language shown (a count's sentence, a
@@ -4851,7 +4915,12 @@ it.
   window that follows its content does; `bold(true)` sets its label
   bold, a heading of what it opens, and `max_width(w)` holds it to `w`,
   latch and all, a label longer cut with "…" and said whole in its tip:
-  a pin's `section`),
+  a pin's `section`; `size(points)` is for words smaller than the
+  window's; `link()` sets it in a link's ink a point smaller, for the
+  last row of a list that shows only its first few ("Show 3 More",
+  "Show Fewer"), `track_focus(&handle)` lets its owner give it the
+  keyboard, and `PaneSwitch::LABEL_INSET` is how far in its label
+  begins, for a line under it to start there),
   `MenuField` (label, divider, `quiet_label`: a field set among facts,
   its label theirs and its choice on their values' line; agents call a
   labelled field by its label without its colon, as each language
@@ -4866,9 +4935,14 @@ it.
   choice over the field, its words on the field's (the menu as far left
   of the field as its check column, and as much wider): `menu::popup_over`;
   that column covers the end of a label 10 points away, so
-  `label_shown_open()` starts a lone field 22 pt after its label.
+  `label_shown_open()` starts a field 22 pt after its label: a lone
+  one, or several that `line_up` puts under one another.
   This leaves 6 pt clear when the menu opens. See Camera's Timer
-  and the Speed field in the Controls example. `opens_below()` hangs
+  and the Speed field in the Controls example. `parted([1])` draws a line
+  before that choice, for groups that need no heading.
+  `on_desktop()` is for a field that stands on the desktop and not on a
+  panel, as the login screen's do: its label takes the ink of the words
+  there. `opens_below()` hangs
   the menu under the field instead, as a menu button's hangs, at least
   as wide as the field, its current choice checked and lit
   (`menu::popup_hung`): for a field in a head row or a tool bar, and
@@ -4953,7 +5027,9 @@ it.
   the sunken well around a `TextField`), `StringView` (`dim`, `bold`;
   `line(height)` a label beside a paragraph, on its first line's
   baseline as `LinkButton::line` is: About Olo's labels beside values
-  that may wrap, which centred stood a point low at 1× and 2×),
+  that may wrap, which centred stood a point low at 1× and 2×; words
+  smaller than the paragraph's say its size too, `beside(size)`, and
+  stand on its baseline),
   `BBox` (etched frame, bold label in its top line, cut with "…" where
   the line hasn't room for it beside its latch, mark and action (whole
   in a tip and in its `Group`'s name: an agent's long pin title ran
@@ -4967,7 +5043,28 @@ it.
   `DisclosureTriangle` named by it, checked while open; a click, or
   Space with the keyboard on it, tells `on_toggle` the new state, and
   whoever shows it keeps it and gives it what it holds closed: Agent
-  Armada's pins, a title and a line),
+  Armada's pins, a title and a line (`latch_focus(&handle)` lets its
+  owner give that latch the keyboard); how it is set: `lead()` its label
+  15 points and bold in a row 20 points tall, the box that leads what is
+  around it, `quiet()` its label regular in the secondary ink, a box that
+  steps back, `chip(colour, name)` a swatch 10 points square before its
+  label as a project's chip in its pop-up, for what the box belongs to
+  and never a state (read by agents as a label named `name`),
+  `checked(said)` a check in the secondary ink before its label, for a
+  box whose matter is finished with (a pin resolved; a `Status` named
+  `said`),
+  `compact(true)` 10 points over and under what it holds and its rows
+  `metrics::TIGHT` apart, and `line(trailing)` folded to its label's row
+  with its top line running to a few quiet words at its right end (a
+  folded pin's comments or its age), what it holds not drawn, a `lead()`
+  box's label as any other's, so a column of them is evenly spaced),
+  `group_heading(id, label, words, open, on_toggle)` (a `GroupHeading`
+  over a group of what a page holds, set as the sidebar sets HOST and
+  AGENTS: a latch that folds the group, its name in small bold capitals
+  in the secondary ink, and what the group holds after it in the same
+  size, plain ("7 pins", "6 pins · 2 changed"), `GROUP_HEADING` tall;
+  agents read a `DisclosureTriangle` named by its name, and the words as
+  its status: Agent Armada's bands of pins and their Resolved),
   `TextButton` (only its words, a push button's label's size, in the
   links' blue readable on the panel, no underline; under the pointer a
   push button's face, as a `GlyphButton`'s; held, a well a line deep
@@ -5374,7 +5471,16 @@ it.
   (`cell.text(..)`/`text_with(..)`, cut short with "…";
   `text_keeping(head, tail)` cuts the head and keeps the tail whole,
   where the tail tells a row from others alike: Armada's shares,
-  "Staging l… (username)"). A column of a
+  "Staging l… (username)"; `cell.link(g, words, target, tip)` draws
+  words that go somewhere, in the link ink read against the list's
+  ground, or the row's ink underlined while the row is selected; the
+  pointer over it is a hand and underlines it, its tip shows after the
+  usual rest (the whole words first where they were cut), agents read a
+  `Link` with `target` as its value, and a press and a release on it,
+  nothing dragged and no double click, call `on_link(f)` with the row as
+  shown and the column, where the row is still selected as a click
+  selects it; `ListModel::first_link(row)` gives the first link's column
+  and middle, for a keyboard's way to it). A column of a
   set width is given `Column::new(title, width).fits_title()`, which
   makes it no narrower than its title in the person's language (the
   ports' "Program", 70 points, read "Progra…" in German), measured as
@@ -5478,7 +5584,8 @@ it.
   selected in code into the middle (olo-kit: `reveal(cx, row)`, once
   the list is next laid out,
   `ScrollHandle::reveal_in_middle`: a list not yet shown has no view to
-  centre it in, and a time zone's list opened at its top);
+  centre it in, and a time zone's list opened at its top; what is taller
+  than the view is shown from its start, 8 points under the view's top);
   `typing()` says a name is being typed (a space is part of
   it). Agents read `Row`s (named by their cells' text, selected or
   not) and `ColumnHeader`s (one scrolled out of view sideways is none
@@ -5815,7 +5922,16 @@ it.
   words at the plain size and wrapped whole, its mark 24 points, every
   tone on that neutral fill in its own frame (a success's and a
   failure's tint, set among a pin's blocks, read as a pink or green
-  strip), a Status to agents: Armada's pin `callout`),
+  strip), a Status to agents: Armada's pin `callout`; `.quiet(true)`
+  draws it with no fill and no frame, a rule 3 points wide down its left
+  in the tone's ink (`Tone::rule_ink`: neutral slate for a note and a
+  success, `WARNING_AMBER` for a warning, the failure's red made readable
+  on the panel; never health's green or a link's blue, which mean
+  something else beside it), no mark, and `Banner::QUIET_INSET` in from
+  its left its title in bold and its words in primary ink, a note a pin may give as often
+  as it needs, where the framed banner is for the one thing not to be
+  missed; `.drawn(title, words)` takes the title and words as elements of
+  the caller's own, words with links among them),
   `widgets::alert_card(tone, title, detail, actions)` (a question asked
   in place, beside what it is about, as an inline confirmation is:
   BeOS's alert set into the view, the tone's 32-point mark (the alerts'
@@ -6004,7 +6120,11 @@ it.
   (`olo_kit_base::keys::terminal_app()`). `TextField`, `TextView` and
   the editor ask it for those keys; a widget that reads keys for text
   itself does too, and never `modifiers.shift` for them. (There ⇧⌘Z
-  can't be told from ⌘Z and undoes; ⌘Y redoes.) Checked headless with
+  can't be told from ⌘Z and undoes; ⌘Y redoes.) A window that matches
+  another chord of the command key itself, outside its menus, asks
+  `olo_kit_base::keys::command_here(key)` for it, never
+  `Shortcut::command(key)`: Armada's ⌘F in Manage Hosts, ⌘N in Advanced
+  and ⌘Return in a pin's comments did nothing (2026-12-22). Checked headless with
   the keys a person presses (Super with the letter, through
   app_server's own keymap): Rex's Add Host (⌘A ⌘C, ⌘V in the other
   field, ⌘X, ⌘Z), Rex's Find field in its terminal window, Terminal's
@@ -6341,11 +6461,10 @@ it.
   a host older than accent colours). Its opener's keys (`open_with`)
   follow the item's rule: shown while it has an item to choose, its
   detail in their place once all are dimmed, and the row is measured
-  for the one it draws (`shown_opener_keys`). Agents read a dimmed
-  row's detail as its value, where it has no other (a swatch's name,
-  an emoji's).
-  Enabled rows' details are drawn text only, which agents don't read
-  yet. Dark-mode popups use `frame_focused[0]` for a crisp 1 px outer
+  for the one it draws (`shown_opener_keys`). Agents read a row's
+  detail as its value wherever the row shows it, dimmed or not, and the
+  row has no other value (a swatch's name, an emoji's).
+  Dark-mode popups use `frame_focused[0]` for a crisp 1 px outer
   border over dark headers. A menu shows no separator at either end or two together, so one
   built with items it has only sometimes needs no care with them (a
   menu field's, whose items are counted, is left as it is). A press anywhere in the window a menu opened over puts it away
@@ -6761,8 +6880,19 @@ it.
     pixel: corners at whole points, then the device pixels the compositor
     rounds them to. Draw round that.
   - `olo_kit::external_modifiers(fourcc)` lists the modifiers the compositor
-    takes (linux-dmabuf v3's events). It's empty without a subcompositor,
-    viewporter or linux-dmabuf.
+    takes. It's empty without a subcompositor, viewporter or linux-dmabuf.
+    `olo_kit::external_layouts(fourcc)` gives them with the GPU the desktop
+    draws with, as a DRM device number. A program that has another process
+    paint the pictures needs both, as Browser does for its engine. The kit
+    reads them from the default feedback of linux-dmabuf version 4 and
+    keeps only the layouts for the main device. A compositor with version
+    3 sends its modifiers as events and names no GPU.
+  - The desktop can move to another GPU while a program runs. The kit
+    then refuses a picture whose layout the compositor no longer takes,
+    since importing it can end the program's connection. It calls the
+    buffer's `refused` and then its `released`. An `ExternalFrame` is
+    rejected as it is for a failed import. Ask for the layouts again, as
+    an Agent Screen's pane does to start a new watch.
   - On Wayland it's a desynchronized `wl_subsurface` with an empty input
     region (the pointer reaches the window under it), scaled by a
     `wp_viewport`. When the place changes with a frame, it's synchronized
@@ -7116,6 +7246,11 @@ it.
     chosen already or not, after `on_choose`. A page chosen with the
     arrow keys keeps the keyboard in the sidebar, and a page pressed
     gives it to the page: the app does the second in `on_press`.
+  - `ColumnListView::driven(field.is_focused(cx))` is for a list whose
+    selection follows the keys of a field beside it (Search in the
+    Keyboard Layouts dialog, which passes Up, Down and the Page keys on).
+    The field keeps the keyboard, so the list has `keyboard(false)`, and
+    its selected row is drawn as in a list that has it.
   - `ColumnListView::bare()` draws the list without its well, on the
     ground behind it, with a scroll bar only while its rows don't fit.
     Scrolled off its top it draws the sidebar's edge line across its
@@ -9054,11 +9189,17 @@ with `--revert-plymouth`.
   has queues made too). Nothing else the session starts has any of it,
   and a step that can't be read back ends that program before it starts
   anything. What holds it can't be looked into by the account's other
-  programs (its `/proc/PID/fd`, `exe`, `maps`, `io`): the supervisor
-  and Doctor know the display's session by its published process and
-  its compositor as that one's child on the seat, and Activity Monitor
-  says what it couldn't read. Taking the file away is for the next
-  login: a session running keeps what it was given.
+  programs (its `/proc/PID/fd`, `exe`, `environ`, `maps`, `io`): the
+  supervisor and Doctor know the display's session by its published
+  process and its compositor as that one's child on the seat, and
+  Activity Monitor says what it couldn't read. Agent Screens reads each
+  session's environment before it starts a screen, to see who uses an
+  old settings file. It passes over the desktop, known by `--tty-udev`
+  on its command line or by the capability in its status
+  (`is_desktop_session` in `crates/screen-pane/src/screens.rs`), and
+  won't start the screen while another session can't be read. Taking
+  the choice's file away is for the next login: a session running keeps
+  what it was given.
   **What the driver gives is asked of the driver.** Holding the
   capability isn't yet having the priority (the kernel's security
   module can refuse what it allows, and EGL says High whatever
@@ -9093,8 +9234,10 @@ with `--revert-plymouth`.
   app_server has said which display is main, the first window has it.
   The greeter's own app_server picks the main display from its own
   settings, so without a choice saved there it is the first display
-  connected. It remembers who logged in last and their session
-  (`$XDG_STATE_HOME/olo/greeter.json`, in `/var/lib/olo-greeter`). It
+  connected. It remembers who logged in last, their session and the
+  keyboard layout chosen (`$XDG_STATE_HOME/olo/greeter.json`, in
+  `/var/lib/olo-greeter`; "Keyboard layouts" has the row under the
+  panel). It
   used to put the panel on the first display in a hash map's order,
   which changed from one start to the next (2026-12-15).
 * **Remote Desktop before sign-in** (#152; the service's side is in
@@ -10707,7 +10850,9 @@ Preferences ▸ Rex's caution, isn't empty space at the foot).
   edges are its lengths', nor a piece of a line set in pieces, which
   starts where the piece before it on its line ends: “· Not saved”
   after each name in Save All's report),
-  `off-centre` (text or an icon off-centre in the band it sits in; only
+  `off-centre` (text or an icon off-centre in the band it sits in, or
+  lines one over the other in a band, such as the two characters on a
+  key of a keyboard's picture, when all of them together are; only
   bands no clip cuts, since a card at the foot of a scroll view is
   centred in the whole of it, not in what shows, and only icons no clip
   cuts: a row's half scrolled under a menu bar isn't in the bar's
@@ -12970,8 +13115,9 @@ workspace's: a click opens the modes for that display's workspace
 find the headings as `Button`s ("D1 Workspace 2", `selected` for the
 one showing).
 The tray's status icons (upgrade, a recording, DiskBackup, a share, a
-film playing on an AirPlay receiver ("AirPlay"), agent screens, battery, Ethernet,
-Wi-Fi, volume, notifications, the Caffeinated cup and the approval key,
+film playing on an AirPlay receiver ("AirPlay"), agent screens, battery,
+Bluetooth, Ethernet, Wi-Fi, volume, notifications, the Caffeinated cup
+and the approval key,
 `status::draw_key`, `approve.rs`: see "Approving without asking") sit on
 a 22 px grid in a recessed well, in as many rows as they need, shared
 out evenly among them and each row centred (eight are two rows of
@@ -12991,6 +13137,30 @@ DNS servers, interface, hardware address, bytes received and sent
 Network Preferences…. The addresses and rates aren't in `Status` (the
 tray doesn't draw them, and a rate changes every few seconds): the
 watch keeps them aside (`status::links`) for the menu to read.
+
+Bluetooth's rune (`status::draw_bluetooth`) shows while there's an
+adapter: dim while it's off or its hardware doesn't answer, with a dot
+at each side while a device is connected, or a dim one while the first
+connects. Its menu (`bluetooth.rs`) turns it on or off and lists the
+paired devices, each connected one with its level (the AirPods' from
+`olo-airpods`), where a click connects or disconnects one. Until BlueZ
+answers, what was asked for is dimmed there and says "Connecting…" or
+"Disconnecting…" (`Asks`), so a second click can't ask again. A
+notification names the device that didn't connect or disconnect. It
+isn't sent when BlueZ refuses because the device is connected already or
+is connecting by itself, or when Bluetooth was turned off meanwhile.
+
+Only the person's own session has the icon (`env::at_the_computer`):
+every session shares the computer's one adapter, and an agent that
+turned Bluetooth off on its screen would take the person's keyboard with
+it. It follows BlueZ's signals (`olo_system::bluetooth::watch`), which
+leave out devices nearby that aren't paired, and reads with
+`status_if_running`: `status` has the bus start BlueZ, so a follower
+asking with it as BlueZ stops would start it again.
+`OLO_BLUETOOTH_DEMO=1` shows a made-up adapter and devices anywhere, and
+its other values show a state (`status::bluetooth_demo` lists them); its
+menu never asks BlueZ for anything. `bluetooth_test.rs` runs Deskbar's
+code against a stand-in BlueZ on a bus of its own.
 
 Other programs' tray icons come first in the well (`sni.rs`): Deskbar is
 the session's StatusNotifierWatcher (`org.kde.StatusNotifierWatcher`,
@@ -13817,6 +13987,430 @@ Chrome and other programs bind the seat at the version they know: those
 at 9 or under repeat by their own timers still, and a late release can
 still type their key again.
 
+## Keyboard layouts (olo_system host_keyboard and xkb_registry, olo_protocol letters.rs, app_server computer_layout.rs, Preferences keyboard_layouts.rs)
+
+`KeyboardSettings` holds one layout as xkb names it: `layout` ("us"),
+`variant` ("dvorak", or empty) and `options` ("compose:ralt"). While
+`layout_from_computer` is on, app_server reads the first two from the
+computer at each start. If the computer's layout has changed since,
+Preferences shows the layout in use by its name and offers the new one.
+app_server never takes the computer's options.
+
+**A new desktop starts on the computer's layout.** Olo used to start on
+a US keyboard whatever the computer was set to (#222: a Dvorak typist got
+QWERTY, on the login screen too). `host_keyboard::sources` reads the
+layout from these places, and the first one that names any counts:
+
+1. the person's GNOME (`~/.config/dconf/user`): the input source used
+   last (`mru-sources`), then the others (`sources`);
+2. their Plasma (`~/.config/kxkbrc`), unless its `Use` is off;
+3. the administrator's dconf databases, in the order
+   `/etc/dconf/profile/user` has them;
+4. the system: `/etc/vconsole.conf` (`XKBLAYOUT`),
+   `/etc/X11/xorg.conf.d/00-keyboard.conf`, `/etc/default/keyboard`
+   (Debian and Ubuntu), and last `KEYMAP`, all that an Arch set up by
+   hand has, by systemd's `kbd-model-map` or by its own name.
+
+Olo reads these files in process and only up to a set size. It passes
+over one that is damaged or isn't a plain file. A place whose layouts
+type no Latin letters is passed over too, for the next one that has a
+Latin layout.
+
+**Olo goes by the first of them that types A to Z** (13 of the letters or
+more without modifiers: `letters::is_latin`). Olo can't switch between two
+layouts yet, and with Russian alone nobody could type a password in Latin
+letters. A computer that lists Russian and nothing else gets English (US).
+
+**A layout set by name turns `layout_from_computer` off.** Any
+`Request::SetSettings` that changes the layout or variant to something
+other than the computer's does it (`computer_layout::settle_choice`), so a
+client that doesn't know the field can't undo the person's choice. Turning
+the field on again takes the computer's layout. For both, a thread reads
+the computer's files (`ask_the_computer`), because a home folder can be
+slow to answer. Its answer counts only while no other layout has been
+chosen since. Settings with the layout they already had never change it,
+even when the computer's is another one by then.
+
+**A layout that xkb can't load leaves the one in use as it was.**
+app_server tries it again when someone chooses it again, and never at a
+change of another setting. For the one that is set already, a program sends
+`Request::LoadKeyboardLayout` (`Prefs::choose_layout`), because the same
+settings change nothing. Where Olo goes by the computer's layout, that reads
+the computer's again too.
+
+**Someone who used Olo before it read these keeps `us`.** Their settings
+file has no `layout_from_computer`. Where the computer's layout types
+something else, app_server shows them one notice with `Keep English (US)`
+and `Use …` (`offer_computer_layout`), then writes the field so that the
+notice never comes back. A click on it opens Preferences ▸ Keyboard.
+`Use German` gives them German: followed if the computer still has it, and
+otherwise set by its name. Choosing a layout anywhere else closes the
+notice, or stops it if it hasn't been shown yet. A file with any other
+layout is taken as their choice, with no notice.
+
+**The login screen always has the system's layout** (4, above). Its
+app_server reads it at each start, whatever is in its own settings file.
+Headless and nested desktops and Agent Screens never read the computer's
+layout. `OLO_KEYBOARD_ROOT=DIR` gives a test a made-up computer: `DIR/etc`,
+`DIR/usr`, and the person's config folder at `DIR/config`.
+`OLO_GREETER=1` beside it makes a test desktop read what the login screen
+would.
+
+`Request::KeyboardLayouts` answers with the layout set, the one in use
+(they differ when xkb couldn't load the first), the computer's list for
+the person and the login screen's list. Each entry says whether xkb loads
+it and whether it is Latin.
+
+**An Agent Screen's keyboard is a US one** (`screen_settings`), whatever
+the person's is. `olo-screen key`, its typing and the viewer's keys all
+name a key by what a US keyboard types there. A character that no US key
+types, such as ü or д, goes from the viewer to the screen as text
+(`ScreenSource::send_text`), in its place among the keys. A screen on
+another computer takes no text yet, so there the key is pressed by its
+place. The first key of a character that two keys make (^ and E for ê)
+sends nothing: `Keystroke::composing` marks it.
+
+### Shortcuts go by the letter (olo_protocol letters.rs)
+
+A shortcut is stored with its key's place on a US keyboard (evdev's code:
+⌘C is 46). `letters::Letters` says which key that is on the layout in use,
+and it is the only place that does. app_server matches the desktop's
+shortcuts with it, the kit matches a program's (`olo_kit::keys::presses`),
+and every label is written with it. The file's own first comment has the
+order in which the keys are given out. The results worth knowing:
+
+- On Dvorak, ⌘C is the key that types C.
+- On German, Spanish, Italian and Portuguese, Back and Forward (⌘[ and
+  ⌘]) are the two keys right of L: ⌘Ö and ⌘Ä on German.
+- A symbol typed with Shift takes Shift along: ⌘/ is ⇧⌘7 on German.
+- A layout that types fewer than 13 of A to Z keeps the US places and
+  labels. Russian and Greek do.
+- Some layouts have no key for a shortcut, or two shortcuts for one key
+  (`shortcuts::shadowed`). Lock, the Palette and Activity Monitor keep
+  their keys from every other shortcut. After them a shortcut someone
+  recorded wins over a default, and a default that needs no borrowed Shift
+  wins over one that does. A shortcut loses its keys only to one that has
+  its own: three on one key in a row leave the first and the third working
+  where the second alone is in the way of both. Menus, the shortcuts sheet and the palette
+  leave out the keys that don't work (`shortcuts::working_keys`, for every
+  list of keys). Preferences keeps the row, dim, with the reason in its
+  tip.
+- A key no US name fits (German ß) is stored as 4096 and its place
+  (`Key4108`). A release from before 2026-12-22 leaves such a shortcut
+  alone.
+
+The same keys can have several names: ⌘/ and ⇧⌘7 on German, or a key by
+its place and by what it types. `Letters::settled` gives the one that
+app_server's keymap and the kit's groups go by. Two groups begun by the
+same keys are therefore one, and a shortcut with a part that no key types
+is never installed, so it can't begin a group.
+
+`KeyboardSettings::command_keys` has the keys of the person's own command
+shortcuts, and nothing else of them. app_server puts them in the settings
+it sends, so that no program's menu shows keys that start a command. They
+are not in the settings file, and what a client sends in the field is
+ignored.
+
+A program learns the layout from the keymap app_server sends it, and
+`Keystroke::names` has what the shortcut's key is called, by its place too
+where it has that name (Х on a Russian keyboard, the key left of Z). Code
+that keeps labels or key tables compares
+`olo_kit_base::keys::generation()`, which changes with the profile and with
+the layout.
+
+Shortcuts recorded before 2026-12-22 were stored by place.
+`KeyboardSettings::from_before_letters` converts each one that would move,
+once, so it stays on the key it was recorded on. That takes the layout they
+were recorded on. Where xkb can't load it, `KeyboardSettings::recorded_on`
+lists the keys that wait for it, each with the layout, the profile and the
+shortcut, and app_server converts them when the layout loads. Whoever
+changes the settings keeps the list. `KeyboardSettings::record` gives a
+shortcut keys and takes it off the list, also when the new keys have the old
+name. `save_profile_as` copies a profile together with what waits in it.
+app_server goes by the list a client sends, and works one out only for a
+client from before the list (`keep_recorded`). Preferences' Undo puts the
+list back with the keys.
+
+A shortcut that waits can come to keys the person has given to something
+else since. The newer one keeps them. The older one keeps the name it has
+and stops waiting, so it doesn't move when the newer one is removed later.
+If its name is in the way of another that waits, that one stays too
+(`shortcuts::rename`). The rule holds among the command shortcuts, and among
+the shortcuts recorded in one profile.
+
+The person's command shortcuts are in `commands.json`. Older releases had
+them in the settings file (`keyboard.commands`). Until `commands.json` can
+be read and written, app_server leaves them there as they were, with the
+layout they were recorded on in `keyboard.commands_on`. Once it has read a
+`commands.json`, it doesn't go back to those in the settings, even if that
+file is removed while app_server is still converting it or saving another
+list. It also takes them out of the settings file then, as described below.
+
+A command's keys that wait for a layout are listed in its `recorded_on`,
+each with the layout, in `commands.json` and in what clients get and send. A
+command without that field in the file is from an older release, and all its
+keys wait for the layout in `commands_on`, or else the one in the settings.
+Preferences writes the field into the commands of an older backup as it
+restores them, also when the backup's settings aren't restored. It writes it
+into the commands it exports when the person chose which parts to export,
+because the settings may not be among them.
+
+An export has `commands.json` and `app_server.json` as they were at one
+moment. app_server may be moving an earlier version's commands from one to
+the other, and a backup could have them in neither, or with the layout of
+settings that were written later. So Preferences keeps `commands.json` open
+while it reads the settings once. It lists the files and reads both again if
+there is another `commands.json` after that, the same one has changed, or
+one has come or gone. If there is no `commands.json`, one may have come and
+gone meanwhile, while the settings had no commands either. So once
+Preferences has opened the settings, it checks that there is still none and
+that the open settings are the ones there, unchanged. If not, it starts
+again. It also does that if another program was writing into the settings as
+it read them, and, if the settings are exported, if they came while it
+listed the files, or were saved then and the list left them out. They
+wouldn't be in the backup otherwise. Settings that are saved again and again
+hold no export up. Nor does a folder that can't be listed: nothing in it is
+found, and Preferences looks no further. Preferences reads the settings only
+if they are exported or a command that is exported doesn't say its layout,
+and the commands only if they are exported. It takes no lock for that,
+because app_server's loop saves the settings without one. If a command needs
+the layout and there is an `app_server.json` that is damaged or can't be
+read, also a link whose file has gone, nothing is exported and Preferences
+says which file it was. The same happens if the settings are gone by the
+time Preferences lists the files or reads them, or couldn't be read before
+they went, and the person chose them for the backup, or a command needs the
+layout. Everything else in the commands is exported as it is written, also
+fields Preferences doesn't know and numbers too long for it.
+
+When the layout loads, app_server writes the names it gave the keys to
+`commands.json` too, because the layout may be gone at the next start. It
+remembers those names until it ends (`named_commands`), and gives them to a
+command that a client sends as it was before, until a client records those
+keys again or that command gets others. Another command that gets the keys by
+that name was given them anew (`before_the_change` says which command is
+which). A layout that loads while commands are being
+saved names them after the save. Several such layouts name them in the order
+they loaded (`layouts_to_name`), so keys that two commands come to go to the
+same one as without the save. Once app_server has started, only a thread
+writes that file. The one that writes the names checks first that app_server
+still has the list they belong to (`COMMANDS_LIST`). It writes nothing if a
+client has saved a list since or app_server has read another one from the
+file.
+
+Once nothing is left to do of the commands in the settings file, a thread
+takes them out of it (`tidy_settings`): after a start that found or wrote a
+`commands.json`, after the names of a layout were written, and after every
+save of the commands, whether that succeeds or not. After a start with
+settings from before shortcuts went by the letter, it also writes the new
+names of the shortcuts there. The client that saved commands has its answer
+before that, and other clients can save theirs, so a slow disk with the
+settings keeps nobody waiting. One thread at a time does it, and goes over the
+file once more if it was asked to meanwhile.
+
+A backup may have been restored since app_server read its settings, so the
+thread reads the file again. It removes `commands` only if they are the ones
+app_server has read, as they are written there and with the same layout for
+those that don't say theirs, and `commands_on` when nothing needs it.
+Another program may have put a `commands.json` there whose commands don't
+say their layout. `commands_on` stays then, and so does one that is new
+there, unless it says the layout of the commands that go. app_server gives
+such commands that layout at the next save or start. It reads the settings
+file for that (`recorded_by_the_settings`), once for each list it finds, and
+once more before it puts the list with the layout in place. If they say
+another layout by then, it starts again. If it can't read them, or they are
+damaged, the list stays as it is. app_server then refuses the save, or has
+no command shortcuts after a start, until it can. Everything else stays as
+it is written, also what this Olo doesn't know. In a list that has other
+entries by then, a profile keeps that by its name, and keys that wait for a
+layout by what is said of them (`entries_before`). Once its temporary file
+is on the disk, it reads the settings a second time. It puts its file in
+place only if a link still leads to the same file, and that has the same
+permissions and text. If not, it starts again. `SETTINGS_FILE` has the
+commands there that app_server has read or written and hasn't taken out, so
+whatever couldn't be taken out is tried again with the next save. Commands
+that the thread finds there and leaves don't become those: nobody has read
+them, so they stay the next time too. The thread holds it for the rename and
+never while it reads, writes or looks whether a folder is still there,
+because the loop needs it to save a setting. The loop counts its saves
+there, and the thread starts again if there was one since it began to read.
+
+app_server never writes over a `commands.json` it can't read: one from a
+later release, a damaged one, or a link to a disk that isn't there. A row
+without a `command` counts as a later release's. A field app_server doesn't
+know stays with its row, or with its entry in `recorded_on`, also when a
+client from before `recorded_on` sends the row back without it
+(`keep_unknown`). app_server writes it as the row it came from has it
+(`commands_written`), because a number there may be longer than it can hold.
+It looks for that row among those where the field is the same to it. If all
+of them have it written the same way, nothing else matters. If not, the row
+is the command's own when no client changed that. (If one of two commands
+that look the same has gone, app_server doesn't know which.) For a changed
+command it is the row whose name and program the command has, or one of its
+keys. app_server refuses the save if the command has something of a second
+such row, or another command has as much of the first (`Rows::written`). A
+name or a program alone isn't enough, because a client may have given the
+command those of another.
+
+If the file can't be read when app_server starts, the person has no command
+shortcuts. If it can't be read later on, the ones app_server has keep
+working. app_server reads the file before each save, and refuses the save if
+it can't.
+
+app_server also keeps the text of the file as it last read or wrote it
+(`COMMANDS_FILE`). If the file says something else before a save, or is
+gone, another program did that, for example by restoring a backup.
+app_server then reads the commands again. If they aren't the ones the client
+changed, it refuses the save and goes by those in the file from then on
+(none, if the file is gone), and Preferences says that the commands changed.
+The same happens when the file couldn't be read at the start and can be by
+then. Only the commands count. If app_server has none and the file is gone,
+or says `[]` where it couldn't be read before, that is the same empty list
+and the save goes through. If app_server can't read the commands, or the
+settings that say their layout, it keeps the text it had, also if it could
+read the file a moment before. The next save then finds another text there
+and reads the file again, instead of writing over it.
+
+app_server compares the text again once its temporary file is on the disk,
+right before the rename. It locks the folder (`flock`) for the comparison
+and the rename, and Preferences locks it while it restores
+`config/commands.json`, so neither writes over the other's. Both do the same
+for `app_server.json` when app_server brings an earlier version's up to date
+and when Preferences restores it. app_server's own threads share the lock
+(`hold_config_folder`), so a save of the commands doesn't wait for one that
+is at the settings. If another folder has been put in the place of the
+locked one, they lock that one, and so does Preferences. It looks for that
+before it writes, and also where the locked folder has the same file
+already. It goes on until the folder stays, or until the person cancels the
+import. An import has the state folder locked from its beginning, and
+`flock` would wait for that for good. If the settings' folder has become the
+state folder, the import ends and says which file couldn't be written. The
+temporary file and the rename stay in the folder as it was opened, and
+nothing is renamed if that isn't the one there any more
+(`replace_config_file`). The files are read again then. As it starts,
+app_server doesn't wait for that lock to convert the commands. If
+Preferences has it, app_server uses the ones it read and converts the file
+at the next start. On a disk that has no such locks (`EOPNOTSUPP`, `ENOSYS`)
+both go on without one (`shortcuts::cannot_lock`). Any other error stops the
+save or the import, also `ENOLCK`, which says that the kernel had no room
+for one more lock.
+
+A client says which commands it changed (`was` in `SetCommands`). app_server
+refuses the save if it has others by then, because the client's list would
+undo another client's change. It ignores the names that a layout gave their
+keys since, but not keys that another client recorded again. Those can have
+the name already that the layout gave them, so a client lists the keys that
+were recorded for a change in `recorded`, and app_server no longer takes that
+name for the one from before. The thread that saves compares the lists. A client from before `was` leaves it out, and only
+the file is compared. An app_server from before `was` saves whatever it gets.
+Its commands have no `recorded_on`, so Preferences compares them with its own
+before it sends a change to such a host.
+
+If the connection ends after app_server has saved a change and before
+Preferences has read the commands again, Preferences shows the list it sent.
+A new command in that list has no `recorded_on` yet. Commands that
+Preferences read from an earlier app_server, before that was upgraded, don't
+have it either. Before each change, Preferences asks for the commands and
+gives such a command what app_server has for the one with the same name,
+program and keys. It makes the change to that list, so a command that gets
+another name and program keeps what is known of it, and its keys go on
+waiting. Keys that the person recorded again in the editor don't wait, even
+if they are called the same.
+
+Preferences asks for the commands again when the layout changes or is
+loaded again and when `command_keys` changes. app_server may have named them
+anew. It sends `SettingsChanged` with the settings as they were when the
+layout is loaded again, and when the commands are others after a save but
+`command_keys` is the same. That can be so when a command's program is gone.
+
+app_server also reads a key by its letter where it stands one program's
+shortcut for another (Chrome's keys, ⌘[ and ⌘], ⌘⌫ in a terminal), and
+sends the key that types the other's letter. `Request::PressKeys` works
+the same way. Where no key types one of the keys asked for, it presses
+none and answers with an error.
+
+app_server builds the keymap again only when the layout, variant or
+options change. A program controlling the computer over libei is then
+given a new keyboard, because one of libei's keeps its keymap for life.
+
+**A virtual keyboard's keymap is for its own keys** (app_server
+`virtual_keyboard.rs`). An on-screen keyboard or a tool that types brings a
+keymap with it, and the seat has only one. app_server puts the program's on
+the seat before a key of that keyboard, and the person's back before the
+next real key, or when the program's keyboard goes. Caps Lock, Num Lock and
+the shortcuts come back with it. The person's comes back from its own
+text, so it doesn't matter if the layout's file is gone. When the program's
+is on the seat again, its keyboard is on the layout and holds the modifiers
+it had set. An input method brings back the keymap it was given, which
+changes nothing.
+
+### Choosing one (Preferences ▸ Keyboard ▸ Typing)
+
+`Keyboard layout:` is a menu: `This Computer: …`, the 20 layouts most
+people want, and `Other Layouts…`. Dim lines under the field say when
+the computer has another layout by now than the one Olo had from it, when
+it lists several, when none of them types A to Z, and when the login
+screen has another layout. A line in error ink says when xkb couldn't load
+the one chosen (`keyboard_layouts::Row`).
+
+`Other Layouts…` opens the `Keyboard Layouts` dialog
+(`keyboard_layouts/dialog.rs`). It lists every layout and variant of
+xkb's registry and finds one by its name, its code, its languages or its
+countries. The rarer layouts (`evdev.extras.xml`) appear only in a search.
+A variant of the US layout is also found by a country whose own layout
+types English, when another word typed matches the variant: "australia
+dvorak" finds English (Dvorak). A layout found by its own names is
+selected before one found through a country: "united kingdom dvorak"
+selects English (UK, Dvorak). The keyboard under the list shows what the
+keys type (`keyboard_layouts/picture.rs`). It is a US keyboard with a key
+left of Z, one left of the right Shift (Brazil and Japan) or one left of
+Delete (Japan) where that key types a character no other key drawn does. A
+worker thread builds the keymap for it. When that fails, the line under the
+list says so and `Use Layout` is disabled.
+
+**The names** come from xkb's registry (`xkb_registry::entries`:
+`evdev.xml` and `evdev.extras.xml` in each folder libxkbcommon looks in,
+a person's `~/.config/xkb` first), in the person's language from
+xkeyboard-config's own message catalogs. xkeyboard-config has no Hindi, so
+there they are in English. Plain `us` always has Olo's own word for
+`English (US)`, which whole sentences of Olo's have in them.
+`xkb_registry::regions` names the countries and languages, from the
+`iso-codes` package where it is installed and from the time zones'
+`iso3166.tab` otherwise.
+
+### On the login screen (apps/greeter keyboard.rs)
+
+`Keyboard:` stands under the panel, below `Session:` where there is one.
+With one layout it is text, and with several a menu. The choice applies
+at once and the password typed so far stays. The menu shows the layout
+app_server says is in use, so a change that failed can be made again. The
+greeter remembers the choice beside the session in `greeter.json` and
+makes it again by itself at the next login, but not while a password is
+being typed or checked. Then it waits until the field is empty or the
+password is refused, also when the panel goes to another display meanwhile.
+
+The field takes nothing while app_server changes the layout, so that no
+password is typed on two. The greeter holds it as the last thing before it
+sends a change (`Msg::Hold`), and gives it back with the keyboard's focus
+and what was in it as the row changes. The person's own choice always holds
+it. The last login's layout doesn't come when the field has something in it
+or a password is being checked. A hold lasts five seconds at the most,
+counted from its start: the panel's answer and both requests to app_server
+come out of the same five. `Greeter::held` holds the field of a panel that
+comes to another display meanwhile.
+
+When app_server was told of a change and didn't say what came of it, the
+menu reads `Unknown` with no row ticked, any row can be chosen, and
+`greeter.json` keeps the layout asked for. The greeter doesn't try the last
+login's again by itself then. It asks which layouts there are until
+app_server answers, a second after a connection that ended before the whole
+answer had come. app_server reads the computer's files once for everyone who
+asks at the same time, because a disk that hangs would keep one more thread
+waiting for each new request.
+
+A plain English (US) keyboard shows no row until a password is refused,
+because the layout may be why. A layout in use that the computer doesn't
+list is in the menu too.
+
 ## Keyboard profiles (olo_protocol::shortcuts and app_keys, app_server keymap.rs, olo_kit_base::keys)
 
 **Each keyboard's own** (Preferences ▸ Keyboard ▸ Keyboards): Alt and
@@ -14086,8 +14680,9 @@ alone, Rescue, emergency quit (Ctrl+Alt+Backspace) and text consoles
 (Ctrl+Alt+F1 to F12). Start with Ctrl, Alt or Cmd, or use F1 to F24,
 Print or a spare launch key. Right Alt stays available for typing.
 The second key must leave protected shortcuts and their prefixes free,
-both with the first key's modifiers held and with them released.
-`bindings_with` checks again when the profile changes.
+both with the first key's modifiers held and with them released. One of
+those three shortcuts that lost its keys to another of them reserves
+nothing. `bindings_with` checks again when the profile changes.
 
 `commands_live` prevents a command from starting while the screen is
 locked, during Rescue, while a layer or popup takes the keyboard or
@@ -14103,7 +14698,7 @@ screen keeps that file. Deleting the screen removes it under the
 lifecycle lock. Only a missing file permits migration from the older
 `keyboard.commands` field. Migration copies the list and can retry a
 failed write on the next start. A malformed or unreadable file gives
-no commands. A worker checks programs at startup. A missing program
+no commands at a start, and the older field stays as it is. A worker checks programs at startup. A missing program
 or bad quoting leaves that row's keys free. The check looks for an
 executable file. A program can still fail to start or disappear later.
 
@@ -14111,9 +14706,17 @@ executable file. A program can still fail to start or disappear later.
 uses `CommandKeys` for active names and keys only. Clients with access
 to app_server's socket can read full arguments with `Commands` and
 replace the whole list with `SetCommands` (an empty list clears it).
+Send a row's `recorded_on` back as it came, without the keys that were
+recorded again. Send the list as `Commands` gave it in `was`. app_server
+then refuses the change if another client has changed the commands since.
+Send the keys that were recorded for the change in `recorded`, also if they
+are called what they were before.
 Keep secrets out of arguments. Only one save runs at a time. A worker
-checks the list and writes an exclusive temporary file with mode
-0600 in the same folder, then renames it into place. app_server
+checks the rows that changed and writes an exclusive temporary file with
+mode 0600 in the same folder, then renames it into place unless another
+program has changed `commands.json` by then. A row app_server
+already has isn't refused, whatever became of its program or of its keys on
+the keyboard's layout. No other row can have its keys. app_server
 updates bindings before replying. A rejected list or failed write
 leaves the previous shortcuts active.
 
@@ -14462,9 +15065,12 @@ edge; `window_under`, which input, hints and drops use instead of
 `Space::element_under`, finds it at points on that display only;
 `keep_in_tile_area` and `keep_on_screen` leave it where Scrolling put
 it, which pulled a column past the edge back onto whichever display
-its middle was over). Its part says where it is in the strip: left of
-0 or past 1 for one out of view. A window moved to another display,
-or a tree no longer Scrolling, frees its windows (`auto_unconfine`).
+its middle was over). Beside locked slots it is drawn and found only in
+the strip they leave, and while it is zoomed or full screen on the whole
+display, over the slots too (`WindowElement::kept_to`). Its part says
+where it is in the strip: left of 0 or past 1 for one out of view. A
+window moved to another display, or a tree no longer Scrolling, frees
+its windows (`auto_unconfine`).
 
 In the layout's order, as dwm, xmonad and Amethyst move (`in_order_step`,
 `windows_in_order`: Main and Stack's main windows then its stack, each
@@ -14709,7 +15315,10 @@ that workspace's, `main_place`, `main`, `previous_main`, `main_pinned`). Between
 window changing size its size in one round (`auto_apply`: a collected
 round, as an edge drag's last, `rounds.rs`), so they land in the same
 frame, each held till the others have drawn or 50 ms pass; a drag's
-last round collecting already, they join it. Tried in a tsession: four
+last round collecting already, they join it. An app can answer a size by
+drawing another, as one does that never gets as narrow as its tile.
+Asked for that size again it has nothing new to draw, so the round only
+moves its window (`auto_place`). Tried in a tsession: four
 apps opened in Main and Stack (the newest main; Telegram's least width
 holding the main edge at 624 rather than 55%); Tile All (three columns)
 then Main and Stack chosen again rebuilt it (the leftmost main at 691
@@ -15938,7 +16547,134 @@ Auto-Tiling mode, dragging a tile and letting go with no key pressed runs
 `auto_dropped` (the same path as when Preferences ▸ Windows ▸ Dragging a
 Window is switched off): dropping on the middle of another tile swaps them,
 dropping on an unlocked tile's edge puts it beside that tile, and dropping
-elsewhere returns it to its tile.
+elsewhere returns it to its tile. All of this holds unless the person
+turns on Snap at screen edges (below).
+
+**Snap at screen edges** (issue #231, whose opt-in design Ben approved
+as proposed). Preferences ▸ Windows ▸ Placement & Dragging has a box
+for it under the guide's, Off by default (`TilingSettings::edge_snap`,
+an `Option<bool>` that an older client which leaves it out keeps as it
+was: `keep_omitted_rex_settings`). With it on, a tab moved to an open
+edge of a display shows where the window goes, and letting go there puts
+it there as the key would:
+
+- The left and right edges give the halves (`A`, `D`), the top the
+  whole screen (`S`). The last 96 pt of each edge from a corner (at most
+  a quarter of that edge) give the corner's quarter (`Q E Z C`). The
+  bottom edge gives only its corners: its middle is left to Deskbar and
+  the windows above it. `W`, `X` and swaps stay on the keys.
+- The pointer has to be on the edge's outermost point (`EDGE_REACH`,
+  1 pt): the first at the left and top, the last at the right and
+  bottom, where a pointer that comes in whole points stops (Remote
+  Desktop's is kept on `0 … w - 1`). The right and bottom are measured
+  from where the display's picture ends (`Edges::far`), not from its
+  size rounded up to whole points, and reach at least a device pixel:
+  at 150 % a display 2048 pixels wide is 1365⅓ pt, and the last pixel,
+  at 1364⅔, is the edge. A finger counts within 16 pt (`TOUCH_REACH`)
+  when the finger made the press that moves the window. A press that
+  begins the move itself (`begin_press_drag`: the drag key held, a
+  bundle's tab) says which device made it (`Taken::finger`), since the
+  seat hasn't recorded the press yet. When an app asks for the move, the
+  press is the one `seat_buttons` has. Once a zone shows, it
+  stays until the pointer is 8 pt further in (`EDGE_LEAVE`), so a hand
+  that shakes at the edge doesn't make it flicker. That margin keeps
+  only the zone shown: another zone shows only at its own edge.
+- Where another display continues past an edge, that stretch is a way
+  across, not a zone (`Edges::of`, worked out when the move begins and
+  again when the pointer crosses onto another display).
+- A move pressed at an edge (a tab taken at the top of the screen)
+  shows nothing until the pointer has left every edge once, so taking a
+  window out of a zoom doesn't put it straight back. It counts where the
+  press was, on its display, so a quick move whose first motion reaches
+  an edge shows that edge at once, and it carries across displays: a
+  tab slid along the top onto the display beside it still shows nothing.
+- While the window is in hand, each frame compares what the edges and
+  the outline were worked out from (`Laid`: the displays' frames, the
+  display's scale and its size in device pixels, its room for windows,
+  the gaps, whether it auto-tiles, the least sizes the outline gives way
+  to, and in Auto-Tiling mode that display's tiling layout, tiles and
+  locks) and works them out again when that changed (`snap_relay`): a
+  display plugged in, taken out, moved, scaled or given another mode,
+  new margins, Deskbar's room, Auto-Tiling switched on or off, another
+  tiling layout, an app asking for another least size, or a window
+  joining or leaving the tiles. The other tiles' least sizes are read
+  only while a zone shows (`snap_mins`), all of them in one pass over
+  the windows (`least_frames`), however many tiles there are.
+- What can come before that frame checks first too (`snap_catch_up`):
+  letting go, so the window goes where the outline shows; a key of the
+  guide, so it is one the guide still has; and a display plugged in or
+  taken out, so an agent reads what shows on the displays there are.
+  With the last one taken out, the zone, the outline and the guide are
+  cleared, and the first display back is worked out afresh.
+- While an edge's outline shows, the window under the pointer isn't
+  told it could take the dragged one as a tab (`snap_at_edge`), since
+  letting go puts it at the edge. A zone that shows without a motion
+  (`snap_relay`) takes that hover away too, and `grabs.rs` joins the
+  windows only while the hover shows (`ghost`). A finger called off by
+  the touch screen puts the window back, as Escape does.
+- It applies only to the windows the guide places (`Self::placeable`),
+  and never to the guide a shortcut shows (`by_keys`).
+
+What the person sees is a tinted outline of the tile the window would
+take (`snap_frame`, the same frame the key gives, gaps and margins
+included). In Auto-Tiling mode it is the slot as the tiles are built
+round the locks and laid out with each window's least size
+(`auto_lock_frame`), so a half the window beside can't give up shows
+narrower. Its fill and border are in the palette's `keyboard_navigation`
+colour, at 18% and 90%, the border 2 pt in whole device pixels. Inside
+the border is a line 1 pt wide, at least a device pixel, in `ink_on`
+that colour at 60%, so the outline shows on any wallpaper, Be Blue in
+light mode and Aqua in dark included. A window with Olo's frame is
+outlined where its frame is drawn (`deco::drawn_frame`: the border and
+the content round apart, so at 150 % that can be a pixel more than the
+frame scaled as a whole). It is drawn under the dragged window and over
+the rest (`snap::outline`, placed by `render::space_elements` right
+after that window, or where that window is in the stack when it isn't
+drawn on that display: a Scrolling column kept to the display it came
+from shows its outline over a zoomed window on the next one). The window
+doesn't glide or change size while the outline shows. It stays under the
+pointer, also when its app draws meanwhile (`auto_in_hand`: a tile is
+otherwise kept inside its display's area at each frame it draws,
+`keep_in_tile_area`). On the guide the zone's key is drawn pressed
+(`GuideLayout::lit`). Letting go with the outline showing goes through
+`snap_keep`, as a key does: in Auto-Tiling the edge locks the slot as
+the tiling keys do, and a tile dropped anywhere else behaves as above.
+A display's tiles are the windows kept to it (Scrolling's columns,
+`confined`) or else whose middle is over it. So before a window is
+placed on another display, `bring_onto` ends its keep to the one it came
+from, and a glide it is still on, and puts its middle where it is going,
+however wide it is. The tiles are laid out only then, and the display
+whose edge it was let go at takes it. A lock is in place before that
+(`lock_into`), so the new tile takes only the slots it overlaps. A tile
+whose app has yet to draw the size of its tile is on that tile's display
+(`following_to`): at that size, where it was let go, its middle can be
+over the next one. In Standard mode a column also leaves the tiles it
+came from (`leave_tiles`), which close up. Whether a window tiles or
+floats is asked of the display it is going to (`floats_on`), for the
+outline and the placement alike: one with a largest size can fill a
+small display's tiles and float on a bigger one, where the edge places
+it with no lock.
+
+A window in hand that is in no display's tiles (from a display in
+Standard mode, say) stays out of them till it is let go (`snap_holds`):
+held over another display's tiles, it moves none of them and costs none
+its lock. The guide's key for one of those tiles brings it in as any new
+window and then trades the two, with their locks (`auto_swap_in`). A
+window on its way somewhere is on the display it goes to, not the one it
+passes over (`glide_goal`, in `auto_units_all`), and whether it floats
+is asked of that display. So one that Escape sends back from another
+display joins no tiles there, and keeps the lock it has.
+
+Undo Window Arrangement takes back a lock on another display, or a trade
+with a tile there by a window that was in no tiles, in one step
+(`Undo::Moved`): the window goes back to the display and the frame it
+was taken from, and the tiles and locks of both displays are as they
+were before it left the one and came into the other. Redo does the
+reverse. If the display it came from is out, Undo does nothing.
+
+Escape puts everything back, the outline too. With the guide switched
+off, the outline still shows. Hot corners stay quiet for the whole move
+(`entering_hot_corner` refuses while the pointer is grabbed).
 
 **The guide** (`snap::guide_layout`, a pure function of the display's tiling
 area, eligible other windows, auto-tiling state, locked slot, and scale,
@@ -15959,8 +16695,9 @@ quadrant panes) with the nine places marked by keyboard-hint key caps
 
 The corner caps (`Q E Z C`) sit inside their quadrants, the side caps
 (`W A D X`) straddle the split between two quadrants, and `S` sits over the
-center intersection. The letters are key positions (`hints::letter`), the
-same physical keys on every keyboard layout.
+center intersection. The nine are key positions, the same physical keys on
+every keyboard layout, and each cap shows what its key types there
+(`Letters::cap`): `' , .`, `A O E` and `; Q J` on Dvorak.
 
 Under the screen picture, below an etched horizontal rule, the guide lists
 up to `MAX_LINES` (6) extra keys (fewer if a very small display has less
@@ -16204,7 +16941,15 @@ and cached (`DRAWN`): pointer motion on one display makes zero new
 pictures, and `snap::elements` checks an atomic `ACTIVE` flag so idle
 frames do zero locking and place zero elements (`SnapInfo::pictures_made`
 and `SnapInfo::elements_placed` report both counts). Scale or theme changes
-during a drag rebuild the guide in `snap_tick`.
+during a drag rebuild the guide in `snap_tick`. The edge outline is nine
+solid-colour rectangles (`SolidColorRenderElement`), not a picture: it
+changes only when the zone does, which moves its commit counter, so a
+pointer moving along one zone repaints nothing of it. Each display keeps
+its outline and guide in a slot stamped with the write that filled it
+(`SHOWN`): a display taken out keeps an old stamp, and back again it
+draws nothing from before. A key drawn pressed
+is part of the guide's cache key, so each lit key is one picture, made
+the first time and kept.
 
 A key cap's letter (keyboard hints' and Twitcher's caps too) that hangs
 below the line, Q's tail and J's hook, is raised until a point of the
@@ -16216,8 +16961,13 @@ is where its capitals' height centres it (tested at every scale).
 (or the one the shortcut showed the guide for, with `keyboard: true`),
 the display, `guide` (the guide panel's global logical rectangle),
 `pictures_made`, `elements_placed`, and `pads` (each key listed on the
-guide with its `letter`, `place`, `lock`, `inside: false`, and global
-logical `(x, y, width, height)` of its cap or row inside `guide`).
+guide with its `letter`, `place`, `lock`, `inside`, and global logical
+`(x, y, width, height)` of its cap or row inside `guide`). With Snap at
+screen edges on and the pointer at an edge, `zone` names the place
+(`Left`, `TopRight`, `Whole`…), `outline` is the frame the window would
+take (global logical), and the pad of that place has `inside: true`;
+with the guide switched off, the answer has only the window, the
+display, `zone` and `outline`.
 Dragging uses `synthetic` pointer events and placing uses a key press.
 Without a drag, `run_shortcut` with `show-places` toggles the guide for
 a key press to answer (check `{"type":"snap"}` for `keyboard: true` and
@@ -16284,7 +17034,21 @@ then.
 pointer moves through every former hotspot, every guide key (`Q W E A S
 D Z X C`, swap `J`, `U` Unlock, `Escape`) in floating and Auto-Tiling
 modes, the setting switched off, idle and motion counts, and shortcut
-glides. `places_input_tests.rs` presses the shortcut's keys on an
+glides. Its `edges` module turns Snap at screen edges on and checks each
+zone and its outline, that the outline holds a few points in and goes
+further in, that one zone's motion makes no picture, a drop at an edge,
+a finger near one, Escape at one, a move begun at the top, a shared edge
+between two displays, a slot locked in Auto-Tiling, a Scrolling column
+let go at each kind of edge of another display and zoomed beside a
+locked slot, a lock on another display undone and redone, a window from
+a Standard display held over locked tiles and traded for one, Escape
+between displays of two sizes, an app that keeps its own size, and a
+display taken out, the last one too. `press_drag_tests.rs` has the
+finger that takes a window with the drag key, by a bundle's tab, and
+over its app's other window, a tile whose neighbours are still to draw,
+a window let go while it still glides or near the next display, and the
+guide's letters pressed before a frame has shown a change.
+`places_input_tests.rs` presses the shortcut's keys on an
 in-process server and checks that putting the guide away moves nothing
 and that the keys the guide takes reach no window. It also asks for the
 guide over the server's socket and presses `Q` to lock the top-left slot
@@ -16297,14 +17061,14 @@ begins each thing that waits for the next key with the guide up, and
 checks that the guide goes and that the key goes where that thing sends
 it.
 
-## Keyboard hints (app_server hints.rs, Preferences ▸ Keyboard ▸ Shortcuts)
+## Keyboard hints (app_server hints.rs, Preferences ▸ Keyboard ▸ Typing)
 
-Opt-in (`KeyboardSettings::hints`), in the Keyboard Hints box on the
-Shortcuts tab, under the keyboard profile. Pressing Control twice quickly
+Opt-in (`KeyboardSettings::hints`), under Keyboard Hints on the Typing
+tab. Pressing Control twice quickly
 (either Control, or Caps Lock when it is one), with nothing else down or
 typed in between, is the keymap's `Action::Hints`: the second press must
 come within `KeyboardSettings::double_press_ms` of the first (Preferences
-▸ Keyboard ▸ Shortcuts ▸ Double-press speed, 400 ms by default) and each press be
+▸ Keyboard ▸ Typing ▸ Double-press speed, 400 ms by default) and each press be
 shorter than that. A yellow key cap with a letter goes on everything
 that can be picked, as Vim's EasyMotion does. Typing a letter picks it; Backspace goes back a level;
 Esc, Control (tapped once: on its release, and it still goes on to be
@@ -16313,8 +17077,10 @@ them away. A letter typed with Control held picks it as ever, but
 another window's (on its tab) makes it its tiles' main window where
 they are Main and Stack's (`make_main`), and the hints go (Ben,
 2026-11-14: "if i hold down ctrl and type the letter of a window it
-makes it main"). Letters are by key position, as on a
-US keyboard, home row first (`LETTERS`).
+makes it main"). The letters are given out by key position, the
+home row first, and each is the one its key types on the keyboard's
+layout (`hints::letters`): A O E U on Dvorak. A key that types no
+letter there is skipped.
 
 They must show at once, however busy the screen. What can be picked
 comes from the kit's trees, asked for only the surfaces showing
@@ -19054,6 +19820,44 @@ certificate would change the fingerprint every device saved.
   that doesn't take `KeepAwake` (busy, or starting) is asked again after
   1 s, doubling the wait each time, six times at most, and after that
   only once its socket changes.
+- **Upgraded in place.** Both copies become the new version in the same
+  process once no device is connected or at the password: the unit when
+  its program's file changes (see "Before sign-in", above), and either
+  copy at olo-session's SIGURG. A SIGURG is passed over only while the
+  program's file is the one running, so one that reaches the unit just
+  after it upgraded by itself doesn't start it again. Where the file
+  can't be looked at (its volume gone for a moment), the copy takes
+  olo-session's word for it. Each copy also looks at its file once its
+  signal listeners are in place, since the SIGURGs sent while it waited
+  for its lock went unheard. While a device keeps a copy on the old
+  version, the copy writes olo-session's marker
+  (`$XDG_RUNTIME_DIR/olo-upgrade-waits/PID`, `World::upgrade_waits`), so
+  olo-session doesn't stop it 90 s after the upgrade. The unit writes it
+  too. A unit started from a running desktop has the session's
+  `WAYLAND_DISPLAY`, which olo-session gave systemd, so olo-session's
+  `check_stale` finds it. A marker that can't be written is tried again
+  at each wake, and every 2 s for 90 s at most (`MARK_AGAIN`), so it can
+  still be there in time when nothing else wakes the service. One that
+  has gone since it was written is written again at olo-session's next
+  SIGURG. The service makes the marker with `O_EXCL`, so it never writes
+  through a link left there, and makes or removes one only in a markers'
+  folder that is a folder of its account's, not a link. It removes the
+  marker as it ends, and removes one left under its pid as it starts. A
+  stop heard with the upgrade comes first: olo-session has already let
+  the copy go, so the copy ends instead of carrying on as the new
+  version. That includes a SIGTERM or SIGINT that comes while the old
+  version puts the sound back, after the runtime that heard signals has
+  gone. The same signals set a flag (`signal-hook`), which `run` reads
+  once SIGTERM and SIGINT are back to their default action, just before
+  it starts the new version. The copy starts the new version with
+  `olo_xdg::exec_self`, which keeps SIGPIPE ignored. It reads the
+  program's path as bytes, which keeps an install folder's name intact
+  when it isn't UTF-8, and takes the kernel's ` (deleted)` off once,
+  never from a file of that name that is the one running. Only the unit
+  is given `--before-sign-in`. Until 2026-12-23 the session's copy
+  ignored SIGURG, and olo-session stopped it 90 s into every upgrade,
+  which cut off the device connected then. app_server's own reload still
+  ends the connection, since the capture of `REMOTE-1` ends with it.
 - **Notices.** The service posts “sam-macbook connected” once the
   device has passed the lock screen (the desktop's `Locked { locked:
   false }`: `Session::passed`). At the next unlock at the computer it
@@ -19151,8 +19955,19 @@ Recent Connections that can't be read, and a new password made while the
 keyring is locked or while the unit serves are among them. So are a
 password's file that can't be written, a unit that ends before it writes
 its state or that is no longer enrolled, a session's copy that starts
-while the unit serves, and an upgrade heard as a handshake finishes.
-tests/status.rs runs `--status` against files of its own.
+while the unit serves, an upgrade heard as a handshake finishes or
+while a device is connected to either copy (the session's copy's first
+marker refused under a link where the markers' folder goes and written
+at the next try, a marker gone and written again at the next SIGURG, a
+link where the unit's marker goes, a marker of the old version's at the
+new one's start), and a stop
+heard with an upgrade. tests/status.rs runs `--status` against files of
+its own. tests/upgrade.rs runs both copies from an install folder whose
+name isn't UTF-8, the program named as the kernel names a replaced
+file. It replaces the file and sends SIGURG as olo-session does: before
+and after the upgrade, to a copy that waits for its lock, and while the
+folder is out of reach. The unit there stays up because its settings
+can't be read.
 `sound_comes_back_after_a_crash` and the `sound::tests` are live tests,
 run in a private sound server (`tools/dev/pw-sandbox`) one at a time:
 each asserts `audio::sandbox()` first and takes the same lock.
@@ -19216,10 +20031,20 @@ messed up / scrambled"; driver 615.71). So:
   refuses it, and a buffer a client said was for that GPU
   (`set_sampling_device`) is then read on the GPU that can and copied
   as any other (`import_on_src_node`).
-- **Apps aren't offered linear buffers for such a GPU's displays**
-  (`get_surface_dmabuf_feedback`): an app drawing with Intel's would
-  take the offer (linear is the one layout both know), draw slower for
-  it, and gain nothing.
+- **Windows on such a GPU's displays are offered the primary GPU's
+  layouts and no others** (`surface_dmabuf_feedback`), whether they're
+  composed or could go on a plane: the primary GPU checks every buffer
+  that comes in, so it has to read them all. Linear is among them, and
+  an app on Intel's GPU still takes one of Intel's tiled layouts over it
+  (Mesa 26.1.8). NVIDIA's own layouts used to come first, without
+  linear, and Mesa's Vulkan driver reads no further than the first
+  tranche with its format: `vkCreateSwapchainKHR` failed with
+  `ERROR_OUT_OF_HOST_MEMORY`, and the window stayed on its last frame
+  (NVIDIA's driver 595.112). Mesa's EGL tries each tranche in turn, so
+  OpenGL programs weren't affected. What this costs: an app drawing with
+  NVIDIA's GPU isn't offered that GPU's own layouts on its own display,
+  until buffers only it reads can be taken in. With driver 595.112,
+  `vkcube` on that GPU gave linear buffers instead.
 
 **`olo-app-server --probe-shared [FOLDER [SIZES]]`** is how it was
 found and is how to check it, with no display plugged in: for each pair
@@ -21733,7 +22558,8 @@ Its input comes one of two ways, as the portal says:
   olo-portal), connects, and hands the program that socket. app_server
   takes a connection only from the process that holds a grant (its
   `SO_PEERCRED` pid; a grant lapses after 10 s), and gives its seat the
-  granted devices only: a keyboard on the session's layout, with a text
+  granted devices only: a keyboard on the session's layout (a new one
+  when the layout changes), with a text
   device; a pointer and an absolute pointer whose regions are the
   displays (`mapping_id` the connector, as the screen shares' streams
   name theirs), updated as the displays change; a touch screen. Its
@@ -31142,9 +31968,9 @@ shell's words, and **only what that app is started with for a note**
 follow it, none of them another option: Terminal's `--show-shell ID`,
 Calendar's and To-Do's `--show`, Rex's `--focus-block`, `--session`,
 `--focus-host`, Screenshot's `--saved ACTION PATH RECEIPT`,
-StyledEdit's `--show-saved=RECEIPT`; anything else is dropped as the
-note comes and refused if it's asked, so that a note saying it's
-Screenshot's can't have a click start a recording).
+StyledEdit's `--show-saved=RECEIPT`, Preferences' `keyboard`; anything
+else is dropped as the note comes and refused if it's asked, so that a
+note saying it's Screenshot's can't have a click start a recording).
 StyledEdit's is one word, the receipt 64 lowercase hex digits
 (`notifications::styled_edit_receipt`), so an older StyledEdit given it
 never reads it as a file to open, and it is kept only for a click and
@@ -32349,7 +33175,7 @@ clients send it (a GVariant `a{smv}`, read by its framing alone in
 never decoded and encoded again), makes it in the database as it is on
 disk then (read again each time, so nothing another writer did is
 lost; a folder path with no value resets the folder), writes the file
-whole (GLib's GVDB format, `gvdb.rs`, as dconf's writer makes it: every
+whole (GLib's GVDB format, `olo_xdg::gvdb`, as dconf's writer makes it: every
 folder up to "/" an `L` item listing its children, each item keyed by
 what it adds to its parent's key, one bucket per item, no bloom
 filter), renames it into place with its mode kept, sets the readers'
@@ -50076,7 +50902,15 @@ fits. Losing access ends that watch instead.
   agent its own alone.
 - **The news**: every app of the people's is told the projects again
   (`ServerPush::TreesUpdated`) when one is made, renamed, given another
-  folder or a lead, or taken away; an older app skips the push. An
+  folder or a lead, or taken away; an older app skips the push. Where the
+  projects can't be read (one pin of any of them that can't be is enough,
+  since each is told with how many of its pins want a person), no app is
+  told of any: told of none, it would leave its project. Whoever made or
+  changed one is refused with `db_error` and told that the change was
+  made (`DbError::refusal_once_kept`: never `busy`, whose words are that
+  nothing was changed and to try again, which would only find the name
+  taken), and every app is told once they can be read, after a second and
+  then each minute (`projects_changed`, `Untold::Projects`). An
   agent saved and not started (`oa agent add` without `--start`, another
   desktop) is told to every app as one started is (`AgentUpdated`): it
   wasn't, and a lead added so was in no window, which offered Launch
@@ -50773,13 +51607,18 @@ first, and from its screen where it says nothing:
   since the run began are listed. Where that doesn't single one out
   (none, or several), none is recorded: said once, at the end of the
   first turn asked of it ("isn't recorded yet: …"), still looked for at
-  each turn's end, and said again when it is found ("is recorded now").
-  Known, never guessed. A run taken up from an earlier daemon keeps its
-  start: read from its process (`/proc/PID/stat`, on the boot's clock,
-  which counts a sleep). Where nothing can be known (no start, a file
-  system that gives no time of making) the notice says which. Pi's
-  sessions aren't read (no host it was tried on has Pi): nothing of a Pi
-  agent's is recorded, said at its first turn's end.
+  each turn's end, and said again when it is found ("is recorded now"),
+  with whether the next start resumes it: a Codex conversation its run
+  holds open is recorded also where a second rollout of its name, or a
+  folder that can't be listed, would have that start refused. Known,
+  never guessed. What a look finds, or doesn't, is of the run it looked
+  at: nothing is recorded or said once another start is admitted or a
+  person has chosen a conversation since. A run taken up from an earlier
+  daemon keeps its start: read from its process (`/proc/PID/stat`, on
+  the boot's clock, which counts a sleep). Where nothing can be known
+  (no start, a file system that gives no time of making) the notice says
+  which. Pi's sessions aren't read (no host it was tried on has Pi):
+  nothing of a Pi agent's is recorded, said at its first turn's end.
 - **Nothing read of a harness is changed by the reading.** Antigravity's
   databases are read from copies, with their `-wal`, in the daemon's
   own `reads` folder (read where they were, a database got a `-wal` and
@@ -51559,8 +52398,12 @@ and what each person did (People, ARMADA-HOST-7 part 2: below).
   (`PIN_CHANGES_EVERY`): the first is written at once, the rest are
   counted and written as one `PinChanged` carrying its `count` when the
   minute is up, by one thread that sleeps until then and is gone when
-  nothing is counted. **A pin's changes in a row** (nothing else of that
-  pin between them) **are one item**, seen or not: new while any is
+  nothing is counted. What else is done to a pin (made, removed, given a
+  source, its source taken off) writes what is counted first, and the
+  change after it begins the next minute (`pin_event`), so a mark on the
+  changes before it goes no further. **A pin's changes in a row**
+  (nothing else of that pin between them) **are one item**, seen or not:
+  new while any is
   unseen (those after the newest the person saw); its count of the
   unseen ones while there are any, of all of them otherwise; its time
   the newest's, "since" the oldest's. What is still counted is on it
@@ -51568,7 +52411,36 @@ and what each person did (People, ARMADA-HOST-7 part 2: below).
   the counted changes are written as, before any app hears of it
   (`pin_changes_marked`): what they saw as one event, seen, and what
   came after it as another, so a count they saw is no news to them and
-  the changes after it are, alone. A person's own changes come to them
+  the changes after it are, alone. The daemon numbers a pin's changes,
+  and its making and removal: each number is higher than any before it
+  of a pin of that name, whatever the clock says and whatever of the pin
+  Activity still keeps. All pins take theirs from one row of numbers, its
+  highest kept in memory (`Numbers`). Each run of the daemon numbers from
+  a range of its own (2³² numbers, the runs counted in the database),
+  since one that ended without writing what it had counted has told people
+  those numbers; a run that can't be counted yet gives none and writes
+  nothing of a pin till it is. What is done of a pin's source shows
+  nothing new on it and has the pin's last number, read as it is written,
+  or one of its own where retention has taken every event that said one.
+  What can't be written (a full disk, a number that can't be read) waits
+  in its order, on the row it was counted on, the marks put on it too
+  (`Pending`), and is tried again once its minute has passed or the pin's
+  next request comes. Until it is written the daemon refuses every request
+  that would change the pin and lets go what a run of its source printed
+  (`pin_writable`), so what waits is never more than a minute's changes
+  and one request's. It is written
+  in one transaction (`Db::append_pin_events`), and the apps are told of
+  it after that. The row says how far it counted, written or not
+  (`ActivityItem::counted_to`), and the mark brings that back. The
+  person's own changes after what they saw are taken by the mark too,
+  and another's never is: not seen, not archived with the row, and its
+  "since" is its own time. A mark that comes once the changes are
+  written finds the events it is of by the same number (each event's
+  `counted_to`: `Db::pin_events_shown`), as far as the pin's removal:
+  one made again by its name is another pin. An event that has a change
+  past the mark in it stays new as a whole, even where the mark names it:
+  the list may say a change before the pin that shows it has come. A
+  person's own changes come to them
   seen, and a run of them with another's in it is not theirs alone
   (`by_others_too`). Its line names one changer only where every change
   it counts is theirs ("b-1 changed the pin “build” 12 times": `act_by`
@@ -51583,9 +52455,41 @@ and what each person did (People, ARMADA-HOST-7 part 2: below).
   **a daemon stopped any other way loses those counts** (the pins
   themselves are kept), and none is held across.
 - **A tree's pins are pushed to the apps at most once a second**
-  (`PINS_PUSHED_EVERY`, `pins_pushed`): the first change at once, the
+  (`PINS_PUSHED_EVERY`, `pins_told`): the first change at once, the
   newest of the rest read and pushed when the second is up, by the same
-  thread. A pin changed ten times a second pushed every pin of its tree
+  thread. Pins that can't be read are never pushed as none, which would
+  empty every app's board: the push stays asked for, and is made again
+  each minute until they can be read. The second is counted from when the
+  apps were told, however long the pins took to read. What was saved is
+  told even where the request failed after that, and its caller is
+  refused and told that it was made (`refusal_once_kept`): a pin removed
+  as another couldn't be read, a comment whose thread couldn't be. The
+  folds of several pins and the change of a band are kept whole or not at
+  all, so a refusal of one that says nothing was changed is true. The
+  thread is read again after a second and then each minute
+  (`Untold`), by itself and at a time of its own: neither a push of the
+  pins nor another thread that can't be read puts it off or hurries it.
+  What is new of the same one does: it is read in a second again, however
+  much of its minute is left.
+  A comment's receipt names its pin, so `Db::confirm_given` says whose
+  threads a delivery changed, whether or not the comments can be read
+  then, and each of those is owed from that moment too
+  (`ArmadaEngine::confirmed_given`). It is told before anything that waits
+  for a pin being written (`pin_writes`): the presses given with it, and
+  what else the writer does. What is owed is a thread, never a
+  comment, so as much is kept as there are pins to tell of, whatever the
+  agents are given. One row of numbers orders it all
+  (`Db::pin_threads_said`): a thread is owed as of the number its change
+  was kept before, and anyone who tells it as it was read under a later
+  one settles it, whichever ended first (`Waiting::owe`,
+  `Waiting::was_told`). What was told is remembered only while something
+  that began before it goes on. A comment whose own row can't be read
+  leaves its receipts over, and its thread is refused, never given
+  without it (`DbError::CommentUnread`): the other pins' are told at once.
+  One lock (`pin_changes.telling`)
+  is held from the reading of the pins to their push, so pins read before
+  a change are never pushed after it.
+  A pin changed ten times a second pushed every pin of its tree
   to every app as often, and `broadcast` lets go of a subscriber whose
   queue is full.
 - New event kinds reach only readers that say a wire level
@@ -51656,8 +52560,8 @@ and what each person did (People, ARMADA-HOST-7 part 2: below).
   longer waiting, an agent it lists stopped running again
   (`activity_agent_changed`), a decision it lists open moved off
   Decisions (`activity_board_changed`), a file removed, a pin it shows
-  seen whose changes, still counted (a minute at most before they are
-  one event), are news (`ServerPush::PinNews`, which the daemon sends
+  seen, here or on Agent Pins, whose changes, still counted (a minute at
+  most before they are one event), are news (`ServerPush::PinNews`, which the daemon sends
   once as they become news to someone: the first counted, one by
   another than the person who made the rest, one after a person saw the
   row; a person's own are not news to them). Nothing is asked at rest. In front, what it lists is marked seen on
@@ -52266,14 +53170,20 @@ Seen on Codex 0.174 against `tools/dev/mock-openai` and on Antigravity
   command `hook`"), with `--dangerously-bypass-hook-trust` (below), and the run's
   record of it (`StartedWith::codex_hooks`): a report from a run started
   without them changes nothing and is answered with nothing. Answered:
-  `SessionStart` names its conversation (its rollout under its
-  `CODEX_HOME/sessions`, there, naming its folder, its id no other
-  agent's record holds), and, with `source: compact`, carries the
-  reminders kept again after a compaction (below); `PostCompact` its
-  compaction; `UserPromptSubmit` who typed what reached it from its
-  terminal ("[Typed in your terminal by sam, through Olo Agent
-  Armada]", a person's handle and the agents', never an email or a
-  key); `PermissionRequest` as Claude Code's, but under Codex's own
+  `SessionStart` names its conversation (the one rollout of its name
+  under its `CODEX_HOME/sessions`, whose first line gives the same id
+  and its folder, and no other agent in it now: one an agent has left,
+  in its history alone, is free; that rollout is recorded, whatever
+  file the report named; one heard before the start has saved its
+  record is taken after, though its run has ended by itself since; where
+  a folder under `sessions` or the rollout itself can't be read, the
+  report is kept and the next start refused, `conversation_unread`,
+  until they can be or a person chooses), and, with `source: compact`,
+  carries the reminders kept again after a compaction (below);
+  `PostCompact` its compaction; `UserPromptSubmit` who typed what
+  reached it from its terminal ("[Typed in your terminal by sam, through
+  Olo Agent Armada]", a person's handle and the agents', never an email
+  or a key); `PermissionRequest` as Claude Code's, but under Codex's own
   reviewer (below). **Codex runs every hook its settings have for this
   agent, unreviewed: Armada's, the account's own and the folder's.**
 - **Antigravity's own folder trusted for one run by `--settings FILE`**
@@ -52628,12 +53538,29 @@ is proven, and asks a person where it isn't (`crates/armada-core/src/follow.rs`)
   on that conversation's own record: `derived-from` back to the recorded
   one through `/clear`s alone, each in the project, at most 16 steps (a
   `SessionStart` missed, or an agent taken up from an earlier build with
-  `/clear`s behind it). A `SessionStart` heard before its start has
-  saved its record is kept and taken as it saves. Each move is said
+  `/clear`s behind it). Each move is said
   (`conversation_changed`, a `daemon_notice`, with `from`, `to` and
   `via`), and the one left is kept in the record (`lineage.left`, the
   last 16, and `prior_session_ids`, by which replies to it still find
   the agent).
+- **A run's reports are dealt with in turn.** `SessionStart`,
+  `SessionEnd` and what parts them wait in one queue for each run
+  (`RunMarks::heard`), in the order their hooks asked: a report takes
+  its place as its request arrives, before the daemon reads which agent
+  sent it or looks for the process (`follow::place_heard`). Each is
+  dealt with against the record as the one before left it, and none
+  before the start has saved that record (`follow::heard_taken`). Where
+  the record can't be read or written, that report and those after it
+  are kept. The next report of any kind, a 2 s one-shot timer, the run's
+  end or the next start tries them again, and a start is refused while
+  they can't be settled. A report whose sender is never known (the
+  process couldn't be told, or the next start came first) keeps its
+  place and still parts the two around it, a `SessionStart` too. So does
+  a `SessionStart` or a `SessionEnd` that names no conversation, and a
+  `SessionStart` `source: fork` that names the one just left. A
+  choice a person saves (`SessionUse`, an import, a harness change)
+  drops them all. A start that can't save its record ends the run it
+  began, so no run goes on whose reports would never be dealt with.
 - **`/branch` is followed.** Claude Code 2.1.339 (`armada-live`'s run
   1208-190541) says `SessionEnd` of the conversation it was in, then
   `SessionStart` `source: fork` under the branch's id, both from its one
@@ -52645,21 +53572,33 @@ is proven, and asks a person where it isn't (`crates/armada-core/src/follow.rs`)
   branch's record is a copy of the conversation recorded; and the same
   `claude` said `SessionEnd` of that one just before or just after,
   nothing else of it heard between, within `follow::BRANCH_WITHIN` (2 s:
-  what a loaded host may take to start one hook process after another).
+  what a loaded host may take to start one hook process after another),
+  measured between the times the two hooks asked.
   The half heard first is held for the other (`RunMarks::branch`) and
   settles at any other report of its harness's, at the run's end, or
-  after 2 s by a one-shot timer armed only while a fork is held. A stop
-  or a restart takes the run out before it ends its harness, so the
-  `SessionEnd` Claude Code says as it ends never reaches the daemon's
-  reading of it: the run's own socket, still open, refuses it at once,
-  as a process of a run being ended (`Whose::Ending`, kept for the
-  length of `end_taken_out`), and changes nothing; `oa hook` says
-  nothing. That refusal is the run's own and is logged at debug level;
-  a reach for the socket by any other process is warned of as ever.
-  Without it, the gate waited half a second for a run it didn't know
-  and warned at every stop (the lead's run of 1208-221005). An agent
-  started before this build was given no `SessionEnd` hook: its
-  `/branch` is asked, as before, and nothing need be restarted for it.
+  after 2 s by a one-shot timer armed only while a fork is held. Where
+  the run ends while a report still waits for its sender, that report is
+  dealt with first: it may be the other half. The fork stays held until
+  the record names it or says a person is asked, and is settled before
+  the next `SessionEnd` or fork is read. Where that couldn't be saved,
+  its timer, the run's end or the next start settles it
+  (`branch_settled`): followed if both halves were heard and the
+  branch's record still says it is a copy of the one before, asked if
+  not. The run remembers it from then on (`RunMarks::forks_settled`):
+  the same fork reported again changes nothing, nor does it settle
+  another fork held since. Once a person is to be asked, a half heard
+  later changes nothing. A stop or a restart takes the run out before it
+  ends its harness, so the `SessionEnd` Claude Code says as it ends
+  never reaches the daemon's reading of it: the run's own socket, still
+  open, refuses it at once, as a process of a run being ended
+  (`Whose::Ending`, kept for the length of `end_taken_out`), and changes
+  nothing; `oa hook` says nothing. That refusal is the run's own and is
+  logged at debug level; a reach for the socket by any other process is
+  warned of as ever. Without it, the gate waited half a second for a run
+  it didn't know and warned at every stop (the lead's run of
+  1208-221005). An agent started before this build was given no
+  `SessionEnd` hook: its `/branch` is asked, as before, and nothing need
+  be restarted for it.
 - **What 2.1.339 offers besides, never run live.** Read from the
   installed program's own strings, not run (2026-12-08): `/fork` ("Copy
   this conversation into a new background session and keep working
@@ -52683,12 +53622,16 @@ is proven, and asks a person where it isn't (`crates/armada-core/src/follow.rs`)
   read, another agent's present conversation: the record stays and is
   marked (`lineage.unsure`, `[CONVERSATION UNSURE]` in `oa list`), said
   once a conversation reported (`conversation_to_choose`, to its events
-  and its tree's people). Its start is refused
+  and its tree's people), the mark and its event saved in one step
+  (`Db::update_agent_telling`). Its start is refused
   (`conversation_to_choose`), naming the verb with each id: `oa session
   use TREE HANDLE ID` (its record's, or the one its harness named) or
   `--fresh`. A start finds the same where Claude Code's records say a
   conversation was begun from the recorded one by `/clear` since it was
-  recorded. A tree's start passes over it and says so once; a restart
+  recorded, and asks even where the record can't be marked. A fork held
+  from the last run that can't be settled, its record unread or
+  unmarked, refuses the start with that error and stays held for the
+  next. A tree's start passes over it and says so once; a restart
   doesn't end it.
 - **Its resume proven by its harness's word** (`lineage.resume_verified`,
   false at every start until then). Claude Code: its own `SessionStart`
@@ -52703,7 +53646,48 @@ is proven, and asks a person where it isn't (`crates/armada-core/src/follow.rs`)
   is followed (Codex's `/new`), and a mismatch where a resume was asked.
   Codex keeps the conversation it left open beside the one its `/new`
   began: of several, its turn went into the one it wrote last, followed
-  where none other was written at that moment; else unsure. (Codex's hooks,
+  where none other was written at that moment; else unsure. Each file is
+  read and timed through the run's own descriptor, taken once: its path
+  is asked of what was taken, since the run may close that descriptor
+  and have another file at its number. Two files of one name count as
+  two. Two of them at most are kept open, the one written last and the
+  recorded conversation's, so a run that holds hundreds costs the daemon
+  two (`conversations::held_now`). Where one of them, or the list of
+  what a run has open, can't be read (no descriptor free, a rollout it
+  may not open), nothing is followed, proven or said at that turn's end,
+  and a resume is proven at the next. A process of another account is
+  passed over. ` (deleted)` at the end of a file's own name is part of
+  that name. A path is recorded only while the file that was read is
+  still there, at a start and at a hook's word as at a turn's end. That
+  file is kept open from the lookup until its path is saved
+  (`conversations::RecordFile`), so no file made since can have its
+  device and inode. Its path is looked at before the locks of the starts
+  and of the database are taken, and again once the path is saved and
+  they are let go (`ArmadaEngine::record_stands`, which takes the path
+  out again where another file is there by then: only the path that save
+  wrote, never one that another run, choice or turn's end has named
+  since. Where the database refuses that, the watch tries again at each
+  look until it is done): a disk that doesn't answer keeps no other
+  agent waiting. Where the file a run holds is at no path any more, the
+  record names none, and the watch takes neither a path nor a model from
+  a file put in its place (`follow::held_record`). Where the run holds
+  none open, the rollout named in the record is its own only while its
+  first line still gives that conversation and folder
+  (`conversations::record_looked_for`). One that can't be looked at just
+  then (no descriptor free, a disk's error) stays named, and nothing is
+  read from it. The watch reads a rollout's turns only once the first
+  line of the file it opened gives that conversation and folder, and
+  asks again where another file is at the path or its first KiB has
+  changed (`TurnRecord::of_conversation`); another conversation's is
+  left unread until it changes. The last words of a turn come from the
+  file its end found, by its descriptor. A path that isn't text isn't
+  recorded, since the nearest text names another file. The agent's list
+  of conversations leaves such a path out, and a handover gives the next
+  agent the plain-text copy alone. Nor does the watch read a rollout
+  that was removed, or whose place a link has taken, for a turn, its
+  last words or a model, whatever the rollout's name: it goes by the
+  screen (`conversations::open_transcript`), and a turn it had read as
+  under way there no longer keeps a restart waiting. (Codex's hooks,
   ARMADA-HOST-21, will give its `SessionStart` to the same
   `conversation_reported`.) Pi, and Claude Code without the daemon's
   hooks: its record written past its size by its first turn. Nothing is
@@ -52721,14 +53705,60 @@ is proven, and asks a person where it isn't (`crates/armada-core/src/follow.rs`)
   `oa session list TREE HANDLE` (the one it resumes, the one its harness
   said it is in where that is unproven, `ConversationInfo::reported`,
   those it left, those begun from them, with their first words), and
-  `oa session import`,
+  `oa session import` (refused too where the conversation is another
+  agent's present one),
   which never changes a harness's record: from another home it is written
-  whole, its home and folder rewritten, beside where it goes and linked
-  into place (never over a file there, which is refused); onto the file
-  it already is, nothing is read or written, the record pointed at it
-  (the lead's 478 MB conversation was read whole and written back over
-  itself, 2026-12-08), and where its folder would have to be rewritten
-  in it, refused.
+  whole, its home and folder rewritten in one pass
+  (`harness::paths_moved`: the longer of two at one place, and what is
+  put in isn't rewritten again; only where a path begins, and only whole
+  names, so with `/src/site` moved, `/archive/src/site`, `/src/site-old`
+  and `/src/site+old` stay as they are; a JSON string that is one path,
+  by its key (`cwd`, `path`, `file_path`) or its look, is compared name
+  by name, so `/src/site!old` and `/archive/dir!/src/site` stay too; a
+  `/` after either folder's name counts for nothing, in what is moved,
+  in where the record goes and in the folder the agent is given; and of
+  the root only a record's own `cwd` is moved), beside where it goes and
+  linked into place (never over a file there, which is refused); onto
+  the file it already is, that file is left as it is and the record
+  pointed at it (the lead's 478 MB conversation was read whole and
+  written back over itself, 2026-12-08), Codex's once the first line of
+  the file there has been checked as its next start checks it. Where its
+  folder would have to be rewritten in it, it is refused. An import that
+  is refused, or can't be saved, leaves a start that is waiting as it
+  is. One that is saved ends that start in the same write, the agent's
+  state from before it put back, as `SessionUse` does. One for a name no
+  agent has makes the agent only while the name is free: an agent made
+  under it meanwhile is left alone (`exists`).
+- **Whose a Codex conversation is** is read from the first line of the
+  rollout Codex names by its id (`rollout-YYYY-MM-DDTHH-MM-SS-ID.jsonl`,
+  every part of it checked by `conversations::codex_rollout_id`), up to
+  32 MiB of it
+  (`conversations::RECORD_BYTES`). A copy kept beside it under another
+  name counts for nothing, nor does a longer id that ends in this one,
+  and two hard links to one file are one rollout. A symbolic link of
+  that name counts as one more, whether it leads to the rollout beside
+  it, to another file or to nothing, and is never read: what it leads to
+  could change. A start, a choice, a harness change, an import and the
+  watch all go by this (`conversations::codex_rollouts`). A start
+  doesn't resume a conversation whose first line is longer (it is never
+  read whole), is cut short or no `session_meta`, doesn't say it is that
+  conversation's (`id`, and `session_id` where there is one) or names no
+  folder by its whole path (one with a NUL in it is no path), nor one
+  with two rollouts of its name or a link in place of one, nor any while
+  a folder under `sessions` can't be listed: it is refused (`not_its_conversation`), the record kept for a
+  person to choose. An import checks the first line as its source has
+  it, within the same 32 MiB, before it rewrites any of it, and again as
+  it writes it, before the file is put in place: it must give that id
+  and the folder the agent works in. It is refused where the source is a
+  link or the target home has another rollout of that name, a link to
+  the source among them. Without a rollout to read, the recorded
+  conversation is resumed, and that is said; where Codex then finds none
+  either, the start is a `resume_mismatch`.
+- **What is said of the next start** where a Codex conversation is found
+  or followed (`next_start_says`) is what that start does with the
+  records as they are: it resumes it, is refused (a managed start's
+  refusal in its own words), forgets it for another folder's and starts
+  afresh, or can't resume it because its record is gone.
 - **Where a person chooses** (part 2). In the app, the agent's
   Advanced… window has a **Conversation** section
   (`apps/armada/src/advanced/conversation_pane.rs`): `oa session list`'s
@@ -53299,13 +54329,17 @@ Pins tab in front of them, and the pin's data is what it printed
   updating itself"; a build before it keeps one unhanded, as a kind it
   doesn't know, the agent's later entries waiting behind it).
 - **One order of locks.** The engine's `pin_writes` (held by every pin
-  request that reads and writes a pin again, folds too, and let go
-  before a set's look waits on the app; and by a run's end), then
+  request that reads and writes a pin again, folds too, till what it did
+  is recorded (`pin_event`, `pin_changed`), so that Activity has a pin's
+  changes, its source's and its removal in the order they were made; let
+  go before a set's look waits on the app; and held by a run's end), then
   the sources' own. Nothing holding the sources' lock asks for
   `pin_writes`, a pin's write, a push or a delivery; the pin writer's
   own lock (`pin_changes.pending`) is let go before either push takes
-  the sources'. Every push of a project's pins (`PinsUpdated`: at once
-  in `pins_pushed`, or held and sent by the pin writer) has each
+  the sources'. A push takes `pin_changes.telling` after `pin_writes`
+  and after the lock the numbers are written under, never before them.
+  Every push of a project's pins (`PinsUpdated`: at once
+  in `pins_told`, or held and sent by the pin writer) has each
   source's state laid over it as only the daemon knows it (its last
   run, its period now and why), read with only the sources' lock held,
   so the app's foot is as new as the push. A source's period that
@@ -53709,6 +54743,269 @@ The service records the grant, actor, item, role and SHA-256 digest
 before returning a signature. The daemon records the same details
 in its audit log and the project's Activity before replying to the agent.
 Neither record includes the manifest or the private key.
+
+#### Whole items: sections, websites and attachments (issues #177 and #187)
+
+Import brings an item over whole: every field, empty ones too, with its
+section and its kind (`concealed`, `string`, `otp` and so on), every
+website, and every attachment. Each website is a field of kind `website`
+(keys `website`, `website_2` and so on), and the primary one is also the
+item's `url`. When two of the store's fields would have the same key,
+the later one gets `_2`, `_3` and so on, so each can be read by its key.
+A number that would make another field's key is passed over, also where
+that field comes later. An earlier release kept such fields under one
+key. Such an item stays as it is stored, and its later field gets the
+next free key wherever the item is outlined or read (`vault_read_keys`),
+so no two fields of an outline have the same key. A field can be found
+by its label too, so a number that would make another field's label is
+passed over (`FieldKeys`): `--field TOTP_2` still finds the field
+labelled so. A field the store gives no ID gets its key from its label,
+in lower case with white space and control characters as `_`.
+`op_cli::fetch_item` reads the item, `op_cli::read_file` reads each
+attachment's bytes with `op read --no-newline` and keeps them exactly, and
+`op_cli::whole_import` turns both into the requests below. Olo Passwords'
+`op` lists attachments in `op item get` (`files`, each with its ID and
+section) and gives their bytes to `op read` (`CliQuery::FileGet`), as
+1Password's `op` does. Two attachments of an item can have the same name,
+so each is read by its ID, as `op://VAULT/ITEM/ID?attribute=content`,
+which names an attachment and never a field. Olo's `op read` still takes
+a plain `op://VAULT/ITEM/NAME` for a field, or for an attachment where
+no field has that name. An import fails if the store lists an attachment
+without a name, with the ID of another one in any case (1Password takes
+a reference in any case), or with an ID that can't be one part of a
+reference (blank, or with a `/` or an `é` in it, for example: 1Password
+documents only the letters and digits of ASCII, `-`, `_`, `.` and
+spaces, though Olo's `op` takes letters of any script). The IDs of its
+vault, its item and its section have to be such parts too, and a section
+that lists no ID is not taken for none. This is checked before anything
+is read (`files_named`), also where the host keeps no attachments. It
+also fails if an attachment has another size than the store listed. No
+more than the listed size and one byte is read, and `op` is ended there.
+After the last attachment the item is listed again, and the import fails
+if one that was read is no longer listed as it was, or if two have one
+ID by then: `op` looks for an attachment by its ID, then by its name, so
+one deleted meanwhile is given as another whose name is that ID, and one
+added meanwhile with the ID of another may be given for that.
+
+`op_cli::printed` runs `op` for an import. It reads both of its pipes on
+the import's own thread, asks every 100 ms whether the import was stopped,
+and ends `op` and waits for it wherever the reading stops early, so Stop
+works on an `op` that no longer answers. What it returns takes only the
+memory its bytes need, since an item's attachments are all held at once.
+
+The Vault keeps an item's username unsealed, to list it by. A username
+that is one of the item's secrets stays among its fields and is not
+listed (`vault_listed_username`). An earlier release listed it, so as the
+Vault service opens its store it takes such a username out. It keeps a
+hash of the username and the sealed fields it looked at in the row
+(`items.username_checked`), and looks again only at an item that no longer
+fits its hash. An earlier release's service knows nothing of that column,
+so what it adds or changes, put back for a while, is looked at when this
+release opens the store again. An item it can't unseal loses its username
+from the list too. A
+legacy Vault's rows stay as they are, since the move to the service
+checks every row, and the daemon leaves the username out of what it
+answers. It unseals each such row once, and again when the row changes
+(`Vault::listed_by_name`), not for every list. A list holds that lock from
+before it reads the rows, so one that began earlier can't put back what it
+knew over what a later one found.
+
+An attachment can hold up to 8 MB, and an item up to 100 attachments and
+64 MB of them. `armada-proto`'s `vault_files.rs` holds these limits, and
+the app and `oa` check them before they read an attachment from the store.
+A request line is at most 4 MiB, so the app and `oa`
+send each attachment in parts of up to 2 MiB (`VaultFilePart`), then the
+item with the attachments it names (`VaultImportWhole`). The daemon holds
+the parts in memory, keyed by who sent them and a random upload ID, up to
+8 MiB an attachment and 64 MiB in all, and wipes each part as it lets go
+of it. It lets go of an upload when the import takes it, when the import
+is refused or fails, when whoever sent it says so (`VaultUploadsDrop`,
+which the app and `oa` send after an import that didn't go through), or
+when no part has come for five minutes. The Vault worker wakes at that
+time, and not otherwise. Only people can send parts and import.
+The daemon passes the item to the service as `PutWhole`, with each
+attachment's content in a frame of its own after the call, and the
+service stores the item, its fields and its attachments in one
+transaction. It seals each attachment with associated data naming the
+project, item and attachment
+(`olo-armada-vault:v1:file:TREE:ITEM:FILE`).
+
+`oa vault get TREE ITEM --outline` (`VaultOutline`) lists an item's fields,
+sections, kinds and attachments with the values of non-secret fields alone.
+It reads no secret, so it is not logged as a read. An agent can outline
+only items shared with it. `oa vault get TREE ITEM --file ID|NAME`
+(`VaultReadFile`) reads an attachment 2 MiB at a time, by its ID from the
+second part on (`VaultFileRef`: an attachment can have another's ID for its
+name, so the app asks by ID alone), and writes it to `--out PATH` (a new
+file only its owner can read) or to a pipe, never to a terminal. The file
+gets its name once it is all on the disk, so a full disk leaves nothing at
+PATH and the same command can be run again. It is given its name by
+`olo_files::file::publish_new`, which can't replace a file, not even on a
+file system without `RENAME_NOREPLACE`. There the file gets PATH as a
+second name, by a link, and then loses its first. Where the first can't be
+removed the file is saved all the same (`Published::Twice`), and `oa` says
+which hidden file is left. It says so too when the save failed and the
+hidden file couldn't be removed, after the error. The app writes both to
+its log (`saving.rs`), also for a save the person stopped.
+
+`oa vault get` reads its arguments whole before it connects
+(`vault_cmd::Get`). It refuses an option it doesn't know, an empty value
+and two forms at once, with exit code 2 and nothing asked: with the
+option left out, the rest was a read of every secret of the item.
+The service logs the read once, at its first part. `oa` and the app read
+an attachment through `VaultFileReceiver`, which refuses a part of another
+item or attachment, one from the wrong place, one that is longer than it
+should be, and a size that changes between parts.
+
+What a host keeps depends on its Vault:
+
+- The Vault service of this release keeps all of it
+  (`VaultSnapshot::keeps_whole_items`).
+- A legacy Vault keeps sections and kinds. It refuses an item with
+  attachments: "Set up the Vault service to import attachments."
+- A Vault service from an earlier release would drop sections and
+  attachments. Until a person updates it, the daemon refuses an item
+  that has either: "Update the Vault service to import sections and
+  attachments." It keeps an item that has neither, without its fields'
+  kinds. Outlines and attachment reads are refused too.
+- A daemon from an earlier release refuses the new requests as unknown
+  (`invalid_json`, "unknown variant").
+
+The app's Import dialog (`vault_import_dialog::import_whole`) sends each
+host what it keeps (`ArmadaApp::vault_import_keeps`), as the Vault's
+snapshot says it: `keeps_whole_items` for attachments, `keeps_sections`
+for sections and kinds (a legacy Vault or a current Vault service, under
+a daemon of this release). It reads no
+attachment for a host that won't keep it, takes sections off the fields
+for one that drops them, and sends an older daemon the request it knew
+before. Where it kept less, the status line says what was left out of
+what the item had ("Imported “Stripe” into the Vault without its
+attachments."). For a host that keeps less, the dialog says what it leaves
+out and what to do about it before anything is chosen, in the place where
+it says who can use what is imported.
+
+The dialog stays open after an import that failed for an item or left
+something out of one. It lists each incomplete item with what was left out
+and says how to bring the rest. The list goes at Close or at the next
+Import. The app tells an open dialog when its Vault's snapshot or its
+host's connection changes (`ArmadaApp::vault_changed`), and each Import
+uses the latest of both. Stop and closing the window end what the import is
+reading from the store, and it sends nothing more. An item whose last
+request had gone out by then is still imported, and of any other nothing is
+kept. After Stop, the items that failed and those not yet tried stay
+selected, each by its own row: a store may list items without IDs. Search
+and the vault menu are off while an import runs, so the list still holds
+every item it was given. The store is read once at a time: a Reload during
+a read or an import does nothing, and an answer is taken only for the read
+under way (`VaultImportDialog::reads`). If the host changes what it offers for sharing,
+the dialog keeps the person's choice or a stricter one.
+Search gets the keyboard back at the end if it had it at the start and
+the person gave it to nothing else (`Child::focus_if_none`: a window's
+fallback, `FocusHandle::focus_if_none`, counts as nothing).
+
+#### The details pane and Copy Reference (issue #177)
+
+The Vault tab is laid out as Activity is: the table, the kit's `Split`
+("Vault Details", 240 points high at first, 132 at least) and the pane
+under it, then the footer. Its height and whether it is put away are
+saved with the window (`SavedWindowState::vault_split`), and View ▸ Hide
+Details puts it away. The table keeps its header and three rows: in a
+window too short for that, the pane gives way. There is no pane over the
+tab's whole-page states. The room for the table and the pane is what the
+last layout gave (`on_bounds_changed`), so nothing above them is
+estimated. `vault_details.rs` holds the pane.
+
+Selecting one item asks its outline on a worker (`VaultOutline`), which
+holds no secret. A reply to an earlier ask is dropped. Until it comes, and
+where the host can't give one (an older daemon, or a Vault service waiting
+for its update), the pane shows what the table already knows: the username
+and the first website. An imported SSH key keeps its own public key and
+key type as secrets, so the pane takes Public Key, Key Type and
+Fingerprint from the public key the daemon derives. The outline says which
+private key it stands for (`public_key_of`). Its key is `KEY_public`, or
+`KEY_public_2` and so on where the item has a field with that key
+(`vault_read_keys`). The private key's own row is never read: it says
+that agents sign in with the key, or why they can't (Key Use is Disabled,
+or the key isn't shared, as when a timed share has ended).
+
+The item's fields come first and About after them, in the order the Down
+key goes through them. A pane too narrow for two columns puts About
+under the fields, with one column of labels for both. Up to the first
+row scrolls to the item's title, and Down to the lowest row to the
+pane's very end. An empty field shows as "—", and an item without
+attachments has no Attachments heading. Field labels are the item's own,
+except that 1Password's `password` and `notesPlain` read Password and
+Notes. A row's highlight reaches 6 points past its words and buttons on
+both sides, and a website's address, not its whole row, takes the
+pointer's hand, the underline and the click that opens it.
+
+A secret is read only when the person presses Reveal or Copy, as
+`VaultRead` with the field's key, which the Vault logs as a read. The app
+keeps it in one zeroizing buffer (`SecretText`) and forgets it when the
+selection, the tab or the project changes, when the item is changed, when
+the pane is put away, and when the host is lost. Each button, menu command
+and key names what the pane was drawn of (`Stamp`: the connection, the
+project, the item and its last change) and does nothing once that is
+another, or once the pane is out of sight: a menu's choice can come after
+the person went to another tab, or to the agents' list where that covers
+the page in a narrow window. The value that comes has to be of the item
+and field asked for, and the pane has to show that item still. A copy is
+dropped when anything else is copied in the app before its value comes
+(`olo_kit::clipboard::copies` counts what this program copies). In the
+window's tree, a secret's row always says `••••••••`, revealed or not. A
+revealed value is painted line by line with nothing noted of it: no tip, no
+cut note, no review record. `TextSystem::layout_secret_line` lays it out,
+since the other layout calls keep the text of what they shape in caches
+that last as long as the program. A copied secret leaves the clipboard
+after Passwords' Preferences ▸ Security time (`clear_seconds`, read from
+the desktop's settings on the worker), or after 90 seconds where that can't
+be read.
+
+An attachment's Save… reads it part by part (`VaultReadFile`) and saves
+it where Activity saves a host's files, in Downloads ▸ Olo Agent Armada ▸
+HOST, under the next free name. The file is readable only by the person
+(`saving::write_private`, mode 0600) from the moment it is made, since an
+attachment can be a key or a certificate. A save belongs to its host and
+project: its progress and Stop show in that Vault alone, another Vault can
+save at the same time, and it goes on while the person looks elsewhere.
+When it ends there, the status line names the host.
+
+Copy Reference (the table's menu, View ▸ Actions, and each row's menu)
+copies one line for an agent, as an agent's reference does. It names the
+item, its project, kind and ID, the host where it isn't this computer,
+and says "not shared with agents" where sharing is off or its time has
+ended. It names a field by the item's own label, or by Olo's in English
+(Username, Password, Notes, Public Key, Fingerprint, Key Type) whatever
+the person's language. Then it gives the `oa` command that reads it. It
+never holds a secret's value:
+
+- An item: `oa vault get TREE ITEM --outline`.
+- A field or a website: `oa vault get TREE ITEM --field KEY`.
+- An attachment: `oa vault get TREE ITEM --file ID --out NAME`, which
+  writes a new file rather than putting its bytes in the agent's terminal.
+- An SSH key: `oa vault get TREE ITEM --field KEY`, with the field its
+  Public Key row shows: the item's own `public_key` where that isn't a
+  secret, else `KEY_public`. For a key reserved for release signing it is
+  `oa vault public TREE ITEM`. A key with neither is given as any item is,
+  with `--outline`. The reference says that agents sign with the key only
+  where the host could make a public key from it. The Private Key row's
+  names the public key made from that private key, or uses `--outline`.
+  While the app has no outline of the item as it is now (the pane is
+  hidden, several items are selected, or it hasn't come yet), the item
+  is given with `--outline`, and nothing is said of who signs. A host
+  too old to give outlines gives an imported key's public key as
+  `private_key_public`, so there the reference names that.
+
+Every argument is one shell word, and labels lose their line ends and
+control characters (`vault_reference.rs`). A field's key is given exactly
+(`vault_field_option`): as `--field=KEY` where it starts with `-`, since
+`oa` would take the word for another option, and in `$'…'` where it holds a
+line end or a control character, so the reference stays on one line. No
+command can be given a key that is blank or holds a NUL, which an earlier
+release may have kept. Its reference ends with `--outline`. An
+attachment in a section is named with it (“cert.der” … in section “ai”), as
+the pane's row shows it, and a `--out` name that starts with `-` is written
+`./-name`.
 
 The Vault tab offers Set Up on legacy hosts. One administrator approval
 creates the account and starts its systemd service. Set Up enables the
@@ -56713,16 +58010,90 @@ in it is a fixture, a demo or a painted stand-in):
     (`ServerPush::to_json_line(true)`, about 4/3 the byte count plus
     fixed JSON framing). Older apps and raw `SUBSCRIBE_PUSH` still get
     every agent's PTY pushes as JSON integer arrays.
-  - Each presence channel has a 4 MiB queue budget. Scoped terminal
-    output costs its byte count with a 1 KiB minimum, so a redraw can
-    arrive in up to 4,096 short writes. Other pushes cost 8 KiB each,
-    keeping their previous limit of 512 (`PUSH_QUEUE_CAP`). The writer
-    returns the credit as it takes each push. When the budget runs out,
-    the sender collects the full channel under the push lock and evicts
-    it after releasing every lock, shutting down its socket so
-    `serve_presence` exits cleanly. The client sees EOF, reconnects,
-    re-attaches, and redraws from a fresh terminal snapshot.
-    On SSH, a snapshot can occupy thousands of packets on one JSON
+  - A scoped presence channel has two lanes (`presence_queue.rs`,
+    issue #246), and its writer empties the first before it takes from
+    the second. The **control** lane has every push but a terminal's
+    numbered changes. A push costs the length of its line, and the lane
+    holds 8 MiB or 4,096 pushes. A list told whole (`PinsUpdated`,
+    `TreesUpdated`, `PresenceUpdated` and the like) takes the place of
+    the same list still queued. These lists have 64 MiB of their own,
+    because one project's pins can be larger than the whole lane. When
+    either budget is full, the sender evicts the channel after releasing
+    every lock. The app sees EOF and reconnects. The **output** lane has
+    `PtyOutput`, `PtyResized` and `PtyScrollback`, up to 4 MiB or 8,192
+    changes, taken from each terminal in turn. It takes changes only of
+    a run the app asked for with `PtyAttach`, until the app leaves that
+    terminal or asks for another run of it. `PtyExited` is in the
+    control lane, and what the program wrote last still follows it.
+  - A push is queued for every channel in one hold of the push lock, and
+    weighed after it (`queue_for_all`, `Queue::weigh`). Weighing makes
+    the push's line, which can be megabytes, so never do it under a lock
+    that terminal output waits for. Never do it before the push is
+    queued either: a newer and shorter list then overtakes an older one,
+    which takes its place when it comes.
+  - A full output lane never closes the channel. The terminal's further
+    changes are let go until the app asks for its screen, and only the
+    newest is kept, one for each terminal beside the lane. Once what was
+    queued is written and a wait is over, the app is told that newest
+    change. `TermSync` sees the missing numbers and sends one
+    `PtyAttachPacked`. The attach clears the terminal's lane before the
+    snapshot is read, so that the changes after the snapshot follow it
+    with none missing. A channel without `scoped_pty` can't find a gap:
+    it keeps one lane of 512 pushes of any size (`PUSH_QUEUE_CAP`) and
+    is evicted when that is full.
+  - The daemon waits before it tells an app that it fell behind
+    (`Terminal::due`). An app from before #246 throws away a snapshot
+    with a change missing after it. Told of a gap before each answer
+    came, it would show nothing new for as long as the program wrote.
+    The daemon can't see an answer arrive, but the app attaches again
+    only once it was told and its last answer is in. So no answer takes
+    longer than from one attach to the next, and an attach long after
+    the app was told means that the answer was late by about that much
+    (`Late`). The next three waits (`HELD_ASKS`) last until a quarter
+    past that longest time, 45 s at most after the attach. None goes on
+    for longer after the gap than 200 ms and four times as long as the
+    answer was late. The wait after those three is short again, and
+    measures the link anew. The daemon forgets the measure of a
+    terminal that was in step for 45 s, or that is asked for as another
+    run.
+  - `TermSync` shows every snapshot that is newer than the screen, also
+    where a change after it is missing, and then asks again. Changes can
+    come faster than snapshots over a link that never fills the output
+    lane: 3 MiB a second for the 4 s a snapshot takes is more than the
+    8 MiB the app keeps (`KEPT_MOST`). Such a copy is not whole
+    (`attached_pty` is none), and nothing is sent to its program. An
+    agent's pane holds what is typed meanwhile for up to 2 s from the
+    first key, and sends it once the copy of the same run is whole
+    (`TerminalView::hold_input`). A job's terminal holds nothing: it
+    takes no typing until its copy is whole (`set_nothing_reads`).
+  - An agent can stop while its app is behind on it. The host then has
+    no terminal to answer the attach with (`no_live_pty`), and the app
+    keeps the last whole screen it has (`TermSync::gone`). A listing of
+    the stopped agent names no run, and leaves that screen too. The run
+    shown and the run that takes typing are therefore two things:
+    `screen_pty` and `input_pty`. Ask `ArmadaApp::shown_over` whether
+    the run shown has ended. The view hides the cursor of such a run
+    (`TerminalView::set_cursor_shown`) and sends nothing to it. Never
+    write an escape sequence of our own into a live copy: the program's
+    last write can end in the middle of a sequence, and the next one
+    goes on with it.
+  - Only output still in the daemon's queue can be passed. What the
+    writer has handed to the socket, the bridge and QUIC arrives in
+    order, up to the stream's window. On QUIC the bridge sends `RPC`,
+    `KEYS` and `ACCOUNT_LOGIN` streams first (priority 10). All the
+    others take turns (0), `PRESENT` among them: it holds the terminals'
+    output, and streams that waited behind that ran into time limits
+    (`FILES` 60 s, `HELM_PREVIEW` 30 s, the last lines of a job's log
+    15 s). Look for such a limit before you give a stream a lower
+    priority than `PRESENT`. An app that stops taking a `PRESENT` stream
+    ends it, also while the host has nothing to say on it.
+  - **Why a connection ended is in the logs.** The daemon logs one
+    warning for each presence channel that ends, with its number, its
+    person's handle, the cause and what was queued. The QUIC bridge logs
+    a connection or a `PRESENT` or `RPC` stream that failed. The app
+    logs the same of its own ends, and repeats what its QUIC bridge
+    logged. No line has a terminal's text or a token in it.
+  - On SSH, a snapshot can occupy thousands of packets on one JSON
     line. The client looks for a newline only in the new bytes and
     decodes text once the line is complete.
   - Live personal terminals (`role == TERMINAL_ROLE`) show a green dot
@@ -56924,11 +58295,23 @@ in it is a fixture, a demo or a painted stand-in):
   waiting. Pi’s handover waits for its empty editor and context footer.
   If writing the transcript copy fails after Stop, the old harness and
   conversation stay recorded on the stopped agent.
+  Changing harness does not resume the old conversation. When its
+  identity is unsure, Review offers the readable transcripts Armada
+  can verify as belonging to the agent’s folder. No Conversation is
+  selected by default. The replacement starts afresh with its reminders
+  even if a transcript is unavailable. Both verified old conversations
+  stay in Advanced… ▸ Conversation.
   A person or the project’s named lead (`owner_role_handle`) can run
   `oa agent harness TREE HANDLE --cli CLI` for any agent in that project.
-  A fork cannot. `--yes` confirms without a terminal question. A lead
-  can replace itself. Armada verifies the sender before stopping that
-  run, so the handover names the lead even after its socket closes.
+  A fork cannot. `--handover recorded|reported|fresh` chooses the
+  transcript when changing harnesses. Without it, Armada uses the
+  recorded transcript if it is verified and the conversation is not
+  unsure, and starts without a transcript otherwise. The confirmation of
+  such a preview uses a request an older daemon will refuse if the host
+  was rolled back in the meantime. `--yes` confirms without a terminal
+  question. A lead can replace itself. Armada verifies the sender before
+  stopping that run, so the handover names the lead even after its socket
+  closes.
   The preview and audit name the launch options and provider variables
   Armada removes and count the approval rules it drops. Armada keeps
   no copy of their values. Project templates remain available to
@@ -57389,9 +58772,14 @@ in it is a fixture, a demo or a painted stand-in):
   the daemon's, kept and told to every app; the view may suggest
   `"collapsed": true`; a person, the pin's owner (its own) and the
   lead (any) choose, the last to choose winning; a person's is theirs
-  in People ("sam collapsed “Standup”"). In the app the box's latch
-  (`BBox::folds`), its menu's Collapse, Collapse All and Expand All;
-  folded, a pin is its title and foot, and placed by the blocks of its
+  in People ("sam collapsed “Standup”"). Since the board (below) a
+  person's fold in the app is their own (`PinFold::mine`, kept by the
+  daemon, `pin_person_folds`), and one with no `mine` is how the pin
+  starts for everyone. Resolving a pin clears every person's fold of it
+  (not of its sections), so it is folded for all of them until one opens
+  it again. In the app the box's latch (`BBox::folds`), its
+  menu's Collapse or Expand, and View's Collapse All Pins and Expand All
+  Pins, which leaves resolved pins folded; folded, a pin is one line, its title and a few words, and placed by the blocks of its
   view (`pin_view::blocks_in`) folded or open, so folding one moves no
   other between columns. `oa pin collapse|expand|unfold TREE NAME…|--all`
   (an agent's `--all`: its own pins), `oa pin look`, and `oa pin press`
@@ -57409,6 +58797,219 @@ in it is a fixture, a demo or a painted stand-in):
   reader (`broadcast`), so no app is sent a view shaped for it: an app
   older than a block says it doesn't know it, and draws nothing of what
   a section holds (the skill says so).
+  *The board* (`armada-proto`'s `pin_board`, the daemon's
+  `armada-core/src/pin_board.rs` and `db/pin_board.rs`, the app's
+  `pins/board.rs`; level `PINS_BOARD`, 8): a project's bands, the band a
+  pin sits in and its place there, its emphasis, hue and density, and
+  whether it is resolved. `pin_board::page_order` is the board's order:
+  the app draws it, `oa pin outline` prints it and the daemon places a
+  pin by it. Pins in no band come first, then each band under a
+  `group_heading`, and Resolved last, folded. In a band the newest pin
+  is first until the lead places one. One put first or last stays there
+  as pins come, and one put before or after another stays beside it,
+  until `--by-date` lets the place go (`pin_board::placed`). The pins set
+  wide stand above the others in their band, so a pin is placed among
+  those of its own width, and `--before` or `--after` a pin of the other
+  width is refused. Its place goes with the rest of its set
+  (`PinSet::board`), checked before anything is kept. The
+  daemon checks who may do what whatever asks: the lead and people keep
+  the bands and place pins, a pin's owner may also set its look and
+  resolve it. Going to a pin (`pin_reveal`: from Activity, a note, a
+  `pin:NAME` link, a comment's card) opens its band for the person
+  first. A pin that shows whole already isn't scrolled to; one that fits
+  the board goes to its middle, and a taller one shows its title 8 points
+  under the board's top. A link (`pins_go`) opens a folded pin too. A link
+  to a section (`#ID`, `pin:NAME#ID`) opens that section and what is
+  folded over it (`pin_view::way_to`) as the person's own folds, and
+  brings the open section into view by the same rule (`Landing`).
+  Followed from the keyboard, it gives the keyboard to the section's
+  latch, or to the pin's for a link to a pin.
+  A pin's dot goes once it has been on screen, open, for `SEEN_FOR`
+  without a break and without another change (`glimpses_kept`). Scrolled
+  away, folded, behind another window or behind the Comments pane, it
+  starts again when it comes back.
+  *Find in Pins* (`pins/find.rs`; ⌘F with the tab in front): it looks
+  through every pin's own words, folded parts too
+  (`pin_view::outline::gather`, which `oa pin find` uses): each place as
+  far as the app draws it, its line ends kept, with the label and lines
+  of a command, the label of steps, and the files no block places, at the
+  pin's foot. It counts blocks and links in the order they are drawn, so
+  past the last block drawn (`MOST_BLOCKS`) nothing is found. A folded
+  section counts as the one block it is drawn as: what stands after it is
+  found, what is in it is counted from there, as it is drawn once opened,
+  and a file only it places is found at the pin's foot too, with the note
+  it has there. At most 4,000 blocks are read of all a pin's folded
+  sections together (`MOST_FOLDED_BLOCKS`). The board draws none of them
+  and counts their links as far (`PinsPane::left_after`), so a link after
+  them is a link in both. A section that only Find holds open is drawn
+  whole, its blocks still counted as read of a folded one
+  (`PinsPane::held_open`): past the last read, a link in it is as it is
+  written. What comes after it is drawn and counted as if it were folded
+  (`PinsPane::held_blocks`). The app's words are searched in the person's language
+  (`PinsPane::words_shown`, which Copy as Text copies). Past
+  the 500th link (`MOST_PIN_LINKS`), or to a pin the project hasn't, a
+  link is found as it is written. The caption of a picture the pin
+  hasn't, who a list's item names, a chart's words, a table's column
+  titles, figures the app works out and times are not searched. A pin's
+  words are gathered again when it has changed (`PinsPane::changes_of`;
+  its times can't say, since two changes may come in one millisecond),
+  where it links to other pins, its links read with its data, when a pin
+  or a part of one that folds comes or goes (`PinsPane::places`), and
+  where its folds say what is drawn, when one changes
+  (`PinsPane::folds`). Its blocks are marked from
+  them (`Gathered::of_block`). A match is known by its block's place in the view as well as its
+  words, so two blocks that say the same are two matches. Find stops at
+  999 and says “1 of 999+”. The matches are marked by `found::marking` as the
+  blocks are built. A grid's row is one match, whatever is in its cells.
+  Where Find is on it, a list or a section in them that hides some of the
+  words is held open too, and the first of its parts with most of the
+  words is brought into view (`RowOn`): of a table there, that row.
+  What the person has folded over the match Find is on (its band,
+  pin, sections and list: `find::Held`) is drawn open and nothing is sent
+  to the host. When Find goes to another match, that is folded again as
+  they had it. Closing Find, a press in the pin or the keyboard coming
+  into it opens it for the person (`find_keep`). A press on the latch of
+  something held folds it and ends the hold. So `PinsPane::folded` says
+  how a pin is drawn and `own_folded` how the person has it: a changed
+  pin's dot goes by the second. What was typed, the match and the hold
+  come back with the window. When an agent changes a pin under Find
+  (`find_kept`), Find stays on its match if the same words are still in
+  that section, or if the same place still matches. Otherwise it is on no
+  match: the bar says how many it found, nothing is marked as current or
+  scrolled, and what it held stays open while its pin has it
+  (`find_parts_kept`). Next and Previous then go on
+  from the place the match had, and if the words come back there, Find is
+  on them again. Words moved to another section have gone from theirs, so
+  that section stays folded. What now hides a match that was drawn is
+  held open too: the band its pin was put in, the list it is now past
+  the end of, or a band, pin or section that someone else has folded over
+  it. What the person folded themselves stays folded, in another band
+  too. Closing Find opens for the person whatever is held then,
+  with a match or without one. A host older than each person's own folds
+  (`PINS_BOARD`) would open that for everyone, so there it is open in this
+  window alone (`PinsPane::opened_here`), as what a link opens is.
+  A host knows a section's or a list's fold by its id. A list without
+  one, and any of either in a grid's cell, where each row may have the
+  same id, is folded in this window alone, kept by its place in the view
+  (`rows::LOCAL_FOLD`). A section in a cell starts folded as it says
+  itself (`pin_view::starts_folded`), whatever the pin keeps of another
+  of its id. As the pin changes, such a fold goes with its block to where
+  that is now, and is let go once nothing that folds is there
+  (`pins/folds.rs`): a list put there after that comes up folded. Where a
+  block went is `pin_view::moved`'s: the one of its kind and id, else the
+  same block wherever it is in the view, and of several the same the one
+  still under its heading, else the one next to what stayed, after it
+  before one ahead of it. The headings are paired before what is under
+  them (`Pairs::headings`: what is before a list and has nothing in it
+  that folds), those that are the same in their order where there are as
+  many of them as there were. Where what is under its heading now is like it and not the
+  same, it is that one, though the same block is under another heading
+  (`Pairs::under`): each block under a heading that stayed, in its order,
+  is left what is like it there (`Pairs::still_under`), before the same
+  block elsewhere is given to any. One that changed is the one next to what stayed,
+  else the one with words of its own that no other there has (all of them
+  paired so that together they keep the most of those, and by their first
+  words where that is even: `most_kept`, which looks only at those that
+  share words: `MOST_LOOKS` times in the view and its grids' rows
+  together, and once more at most at each two that share words, for those
+  still to pair after that), else the
+  one that stands where it did. In a grid it stays in its own grid's row,
+  by the row's key; a row with none is found by the same steps, and is
+  gone where nothing in it is left. Only the view and the rows that hold
+  such folds are compared, each once a change, however much the pin holds
+  besides. After a listing that failed, the next good one is compared with
+  the last good one (`PinsPane::folds_of`). Find's holds go with it, and
+  the hold on a pin that is gone since then ends.
+  These folds are the project's: put away as another is chosen
+  (`FoldsHere`), and there again as the person comes back.
+  *Comments* (`pins/comments.rs`; level `PINS_COMMENTS`, 9): one thread
+  a pin, in a pane 300 wide beside the board, or in the board's place
+  where less than 440 would be left to it (`board_width`; the message
+  bar goes with the board). The threads are asked for once a connection
+  as the pane is first shown, then follow the daemon's pushes; a request
+  that failed is asked again only when the person shows the pane or a
+  card, not when they close it. Several comments of a card can be edited
+  at once (`Comments::editing`), each in its own text view with its own
+  Cancel and Save, and Save is the default button only where the keyboard
+  is. Edit on another comment closes the edits with nothing changed in
+  them. While a save of a comment is on its way, whatever is in its text
+  view counts as changed, since what is shown of the comment is what it
+  was before (`Comments::unsettled`), until the host answers, or its
+  whole list has come on a later connection. Until then its Save is off,
+  after a visit to another project too. Where that list still has the
+  revision the save was made from, the save may be done yet
+  (`Stands::Adrift`): Save is on, and sends even the words the comment
+  has, whose new revision the late one can't replace. Of such saves of a
+  comment from one revision the last alone is kept, however often the
+  person tries again (`Comments::last_unsettled`). That holds until
+  the comment has another revision, through a later save the host refuses
+  and an upgrade of the app: what isn't settled is kept with the window
+  (`Saved::unsettled`), for the first list the next one gets. A save says which revision of the
+  comment its words were made from (`PinComment::rev`, one more with each
+  edit; `PinCommentAsk::Edit`'s `rev`), and the host refuses it once the
+  comment has another (`COMMENT_CHANGED`), so a save held up on a
+  connection since lost never undoes a later one. The person is told, the
+  words stay in the text view, the threads are asked for again, and the
+  next Save puts them over what is there by then. Only the words that were
+  sent are (`Editing::sent`): those of the comment opened again since are
+  made from what it showed then. A save whose call failed, or that the
+  host says its database failed (`NotDone::Unsure`: the words may have
+  been kept before that), is settled by the threads too, asked for again
+  on the same connection. Save is on again once they have come, or
+  couldn't. A push or an answer that has a later revision of the comment
+  settles it as well (`edits_heard`). A host older than the
+  revision gives none and takes every save, as does one asked with none
+  (`oa pin comment-edit`), so it has no wire level. An answer takes from a text view only the
+  words of its own ask, and only where none was sent from
+  it since (`Comments::sent`, `Editing::sent`): written again after another
+  save, or in the comment opened again, the same words are new. An edit ends when it is saved, on Cancel, on Escape with nothing
+  changed, or once the whole list of its project, on this connection, no
+  longer has its comment. Each answer and push of threads carries a number that rises
+  (`PinThreads::said`, `ServerPush::PinCommentsUpdated`), and the pane
+  keeps the later of two that come out of order. An answer also says which
+  connection, host and project it was asked of (`AskedAt`), and changes
+  nothing on another's cards. Open threads are in the board's order, a resolved pin's last, and
+  Resolved holds resolved threads only. A comment on a resolved pin opens
+  its thread again and leaves the pin resolved. New comments are counted
+  in open threads only, everywhere they are counted
+  (`PinThread::new_for`). `unseen_by` is what a reader hasn't read,
+  resolved or not. A comment goes to the pin's owner, the lead and the
+  agents in its thread as a message, and its receipts say where it went.
+  Who those are is read before the comment is kept, and it is refused
+  where they can't be (`comment_goes_to`): only an agent the host knows to
+  be gone is said to have left. One pin and its thread are read by
+  themselves (`db/pin_board.rs`, `rows_of`), so what can't be read of
+  another pin's comments keeps nobody from commenting on this one.
+  A comment and each of its receipts say which pin they are on, and one
+  that can't goes by the other's word: a receipt is read with its comment,
+  a delivery is told of on the comment's pin, and both go when the pin is
+  removed (`forget_pin`). One left behind kept every thread of the project
+  from being read. `Db::remove_pin` says whether a thread went, by the
+  rows that did, and every app is told then. What is written of a comment
+  that can't say its own pin isn't kept (`says_its_pin`).
+  Each receipt is kept in the transaction that puts its message in the
+  inbox, before any of it is given (`EntryOf::comment`). The same
+  transaction checks that the agent is still the one it was looked up as,
+  by its id (`CommentTo::agent_id`): the inbox is kept by name, so a message
+  for one that has left would reach the next of its name. That one is said
+  to have left, whatever refused the comment: the next of its name may be a
+  person's terminal, which takes no words. Only its id is asked for that
+  (`Db::agent_id_there`), whatever else of it can't be read. The receipt
+  keeps the time the message was read, so it says so after the inbox lets
+  the message go. An edited comment is sent again, and its
+  receipts start again with it. A message with the words of before an edit
+  or a deletion isn't kept for an agent (`DbError::CommentChanged`): it
+  would reach the agent after the newer words. The daemon lets a comment's author alone
+  edit or delete it. An open card counts as read when it is left, as far
+  as the last comment it drew (`PinCommentAsk::Read`'s `to`). `oa pin
+  comments` marks read what it prints. Writing a comment marks nothing
+  read. Words written and not sent stay with their card
+  (`Comments::drafts`, by host, project and pin), and the changed words of
+  an edit with their comment (`Comments::edits`, by host, project and
+  comment), through another card, another project and a reload, until
+  they are sent or Cancel is pressed: Escape only takes the keyboard out
+  of a text view that has words of theirs in it. A card opened again
+  shows its edits without taking the keyboard.
   *The blocks of `pins/blocks.rs`*: `section`, `steps`, `callout`,
   `time`, `facts`. A step's mark is the app's `StatusMark` with its
   word to agents (doing the still ¾ arc and primary ink: nothing in the
@@ -57548,11 +59149,34 @@ in it is a fixture, a demo or a painted stand-in):
   the newest `PINS_NEW_MOST` (500), each with two events at most (its
   newest pinning, and its run of changes, whose newest marked seen marks
   the run: `Db::pin_run`), so one mark takes them all and those past them
-  come on the next page. The Pins tab's badge counts those pinned, in
-  slate, while another tab shows; shown in the window in front (`ArmadaApp::pins_looked`; Agent
-  Pins in front, `window_activated`), their events are marked seen on the
-  host and each box is marked by its title (`BBox::marked`, "New since you last looked" or
-  "Changed since you last looked") until the tab is left. Their notes are
+  come on the next page. Each has a dot by its title (`BBox::marked`,
+  "New since you last looked" or "Changed since you last looked"), and
+  the tab's head and the sidebar count them from the same place
+  (`ArmadaApp::pins_changed`). A pin is seen once it has been on screen
+  and unfolded for `SEEN_FOR` (1.5 s, one timer for all that came on
+  screen together) with Agent Pins in front in the window the person
+  uses, or when they open it (`pins_seen`). Then its dot goes and its
+  events are marked seen on the host, for every app of theirs. The changes
+  are marked seen only as far as the person had them: each has a number (`PinInfo::counted_to`, and in Activity
+  each row's own, `ActivityItem::counted_to` and `PinNew::counted_to`, as
+  its page had it), the app sends the one it drew
+  (`Request::ActivityMark`), and a change that came while the mark was on
+  its way stays new. The list may say a change up to a second before the
+  pin that shows it is pushed. Until then the pin is behind it
+  (`pin_behind`): it keeps its dot, opened or not, and is timed once it
+  has come. A mark without numbers, from `oa` or an older app,
+  takes all that are counted. So a change is counted before the pins are
+  pushed (`pin_changed`, then `pins_told`), and whatever gives an app
+  pins reads the numbers before it reads the pins (`counted_pins`): a
+  number may be behind the pin that comes with it, never past it. Data
+  put to a pin that has it already is no change. A folded
+  pin keeps its dot when the tab is left. A pin that Find holds open
+  isn't seen by that. A page asked for before the host heard brings no
+  dot back (`told_seen`). If the host couldn't be told, the dot comes back,
+  and the pin is timed again after the host's next page or when it is next
+  scrolled into view. While a pin asks the person or waits for their
+  answer, the sidebar counts those in amber instead, and its tip gives
+  the changed count too. Their notes are
   Activity's (`arrivals.rs`), each of a pin's taking the person to the
   Pins tab with that pin brought into view (`pin_reveal`: its holder,
   laid out anew, says where it is, `on_bounds_changed`). *Return in a pin field.*
@@ -57671,7 +59295,9 @@ in it is a fixture, a demo or a painted stand-in):
   which Activity doesn't list, from the event itself
   (`pin_asked_elsewhere`). The project's row counts its pins that want
   the person with its agents that do (`TreeSummary::pins_wanting`), told
-  every app again as that number changes (`pins_pushed`). A pin's
+  every app again as that number changes, and as the daemon first counts
+  them after it starts (`wanting_told`, after the
+  pins, and with the projects, once those can be read). A pin's
   drawing for its agent at two widths, one not sent, says why with the
   picture that is, naming the width (`pin_draw`; neither: why each, as the
   answer's error).

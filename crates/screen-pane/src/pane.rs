@@ -338,13 +338,22 @@ fn evdev(key: &str) -> Option<u32> {
         _ => {}
     }
     match keys::evdev(key) {
-        0 => {
-            let mut chars = key.chars();
-            let (Some(ch), None) = (chars.next(), chars.next()) else { return None };
-            screens::key_for(ch).map(|(code, _)| code)
-        }
+        0 => screens::key_for(only_char(key)?).map(|(code, _)| code),
         code => Some(code),
     }
+}
+
+/// The one character `text` is.
+fn only_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// The character `k` types, where no key of the agent's US keyboard does.
+fn only_as_text(k: &Keystroke) -> Option<char> {
+    let ch = only_char(k.key_char.as_deref()?)?;
+    let held = &k.modifiers;
+    (!held.control && !held.alt && !held.platform && !ch.is_control() && screens::key_for(ch).is_none()).then_some(ch)
 }
 
 /// A wheel's notches one way or the other: 1, −1, or none (`signum`
@@ -389,22 +398,11 @@ fn chord_app_side_detailed(c: &olo_protocol::Chord, command: olo_protocol::Comma
 }
 
 /// Resolve `screen.control` shortcuts with physical-command-key provenance
-/// (Astra #25 / Neon #2).
+/// (Astra #25 / Neon #2). None where its keys can't be pressed on the
+/// person's keyboard, or do something else there: the menu has the command.
 pub fn control_shortcuts_detailed(raw: bool) -> Vec<ResolvedControlShortcut> {
     let p = keys::profile();
-    let list: Vec<ResolvedControlShortcut> =
-        olo_protocol::shortcuts::entry("screen.control").map(|e| e.keys(&p)).unwrap_or_default().into_iter().filter_map(|k| chord_app_side_detailed(&k.single()?, p.command_key, raw)).collect();
-    if !list.is_empty() {
-        return list;
-    }
-    let chord = olo_protocol::Chord {
-        key: keys::evdev("k"),
-        ctrl: p.command_key == olo_protocol::CommandKey::Control,
-        cmd: p.command_key == olo_protocol::CommandKey::Command,
-        alt: p.command_key == olo_protocol::CommandKey::Alt,
-        shift: false,
-    };
-    chord_app_side_detailed(&chord, p.command_key, raw).into_iter().collect()
+    olo_protocol::shortcuts::working_keys("screen.control", &p).into_iter().filter_map(|k| chord_app_side_detailed(&k.single()?, p.command_key, raw)).collect()
 }
 
 /// Resolve the `screen.control` shortcut (⌘K by default, respecting keyboard
@@ -1083,23 +1081,35 @@ impl PaneState {
         if !self.controlling {
             return false;
         }
-        // (The screen repeats a key held itself.)
-        if held {
+        // (Where a screen takes no text, the key is pressed by its place.)
+        let text = only_as_text(k).filter(|_| pressed).zip(self.source.clone().filter(|s| s.takes_text()));
+        // The screen repeats a key held itself. The first key of a character
+        // that two make (^ and e) types nothing.
+        if k.composing || (held && text.is_none()) {
             return true;
         }
         let mut out = Vec::new();
-        self.sync_modifiers(&k.modifiers, &mut out);
-        // A character that needs Shift on the agent's keyboard come
-        // without it (typed by an input method, a virtual keyboard):
-        // typed there with Shift, at once.
-        let mut chars = k.key.chars();
-        let shifted = match (chars.next(), chars.next()) {
-            (Some(ch), None) => screens::key_for(ch).is_some_and(|(_, shift)| shift) && !k.modifiers.shift,
-            _ => false,
+        // (A repeat has the modifiers of its press. They may be others now.)
+        if !held {
+            self.sync_modifiers(&k.modifiers, &mut out);
+        }
+        if let Some((ch, source)) = text {
+            self.send_input(out);
+            source.send_text(ch.into());
+            return true;
+        }
+        // Typed there at once: a character that needs Shift on the agent's
+        // keyboard come without it (typed by an input method, a virtual
+        // keyboard), and one that two keys make here (^ and Space).
+        let at_once = match only_char(&k.key) {
+            Some(ch) => screens::key_for(ch).filter(|(_, shift)| *shift && !k.modifiers.shift),
+            None => k.key_char.as_deref().and_then(only_char).filter(|_| evdev(&k.key).is_none()).and_then(screens::key_for),
         };
-        if shifted {
-            if pressed && let Some(code) = evdev(&k.key) {
-                out.extend([(42, true), (code, true), (code, false), (42, false)].map(|(key, pressed)| SyntheticEvent::Key { key, pressed }));
+        if let Some((code, shift)) = at_once {
+            if pressed {
+                let other = shift != k.modifiers.shift;
+                let keys = [(42, shift, other), (code, true, true), (code, false, true), (42, !shift, other)];
+                out.extend(keys.into_iter().filter(|(.., needed)| *needed).map(|(key, pressed, _)| SyntheticEvent::Key { key, pressed }));
             }
         } else if pressed {
             if let Some(code) = evdev(&k.key) {
@@ -1414,6 +1424,13 @@ pub enum PaneMsg {
         capture: CaptureGeneration,
         buffer: ExternalBuffer,
     },
+    /// The window's compositor didn't take the layout of this
+    /// `LiveDmabuf`'s frame.
+    LiveRefused {
+        watch: u64,
+        conn_gen: u64,
+        capture: CaptureGeneration,
+    },
     LiveStatus {
         watch: u64,
         conn_gen: u64,
@@ -1535,10 +1552,14 @@ impl LiveGenTracker {
         }
     }
 
+    fn is_retired(&self, watch: u64, conn_gen: u64) -> bool {
+        self.retired.is_some_and(|(w, rg)| w == watch && conn_gen <= rg)
+    }
+
     /// Accept an incoming frame for `(watch, conn_gen)` iff its generation has
     /// not already been retired.
     fn accept_frame(&mut self, watch: u64, conn_gen: u64) -> bool {
-        if self.retired.is_some_and(|(w, rg)| w == watch && conn_gen <= rg) {
+        if self.is_retired(watch, conn_gen) {
             return false;
         }
         self.shown = Some((watch, conn_gen));
@@ -2275,8 +2296,13 @@ impl ScreenPane {
                 };
                 match ev {
                     LiveEvent::Capture { generation, event } => match event {
-                        CaptureEvent::Dmabuf(buffer) => {
-                            me.send(PaneMsg::LiveDmabuf { watch, conn_gen: conn_gen.load(Ordering::Acquire), capture: generation, buffer });
+                        CaptureEvent::Dmabuf(mut buffer) => {
+                            let conn_gen = conn_gen.load(Ordering::Acquire);
+                            let (tell, capture) = (me.clone(), generation.clone());
+                            buffer.refused = Some(Arc::new(move |_| {
+                                tell.send(PaneMsg::LiveRefused { watch, conn_gen, capture: capture.clone() });
+                            }));
+                            me.send(PaneMsg::LiveDmabuf { watch, conn_gen, capture: generation, buffer });
                         }
                         CaptureEvent::Rgba(shot) => queue_picture(shot, Some(generation)),
                         CaptureEvent::Failed(message) => queue_failure(message, Some(generation)),
@@ -3824,6 +3850,19 @@ impl ScreenPane {
                 }
                 return;
             }
+            PaneMsg::LiveRefused { watch, conn_gen, capture } => {
+                // A newer frame may show by now, and it was taken.
+                if !self.watching.as_ref().is_some_and(|(_, id, _, _)| *id == watch) || !capture.is_current() || self.live_gen.is_retired(watch, conn_gen) {
+                    return;
+                }
+                // The desktop moved to another GPU. Watch again with what
+                // it takes now, or in pictures if that hasn't changed.
+                let now = olo_kit::external_modifiers(XRGB8888);
+                self.modifiers = if now == self.modifiers { Vec::new() } else { now };
+                self.watching = None;
+                self.forget_live(cx);
+                self.sync_watch(cx);
+            }
             PaneMsg::LiveStatus { watch, conn_gen, status } => {
                 if self.watching.as_ref().is_some_and(|(_, id, _, _)| *id == watch) {
                     let newer_shown = match &status {
@@ -4585,9 +4624,13 @@ mod tests {
     struct MockLog {
         controlled_calls: Vec<bool>,
         inputs: Vec<Vec<SyntheticEvent>>,
+        /// Text, and how many of `inputs` came before it.
+        texts: Vec<(usize, String)>,
         clipboard_joins: usize,
         clipboard_drops: usize,
         renames: Vec<Option<String>>,
+        /// The modifiers each live watch was started with.
+        watches: Vec<Vec<u64>>,
     }
 
     struct ClipboardGuard(Arc<Mutex<MockLog>>);
@@ -4598,6 +4641,7 @@ mod tests {
     }
 
     type TestQuery<T> = mpsc::Sender<mpsc::Sender<Result<T, String>>>;
+    type LiveCallback = Box<dyn Fn(LiveEvent) + Send + Sync>;
     type HistoryCallback = Box<dyn Fn(HistoryEvent) + Send + Sync>;
 
     struct MockSource {
@@ -4608,6 +4652,7 @@ mod tests {
         workspace_queries: Option<TestQuery<Vec<(String, u32, String)>>>,
         give_queries: Option<TestQuery<moving::Outcome>>,
         history_callbacks: Option<mpsc::Sender<HistoryCallback>>,
+        live_callbacks: Option<mpsc::Sender<LiveCallback>>,
     }
 
     impl MockSource {
@@ -4628,7 +4673,7 @@ mod tests {
                 owner: None,
                 capabilities: PaneCapabilities::local(name),
             };
-            Arc::new(MockSource { id, info: Mutex::new(info), log: Arc::default(), allow_clipboard: true, workspace_queries: None, give_queries: None, history_callbacks: None })
+            Arc::new(MockSource { id, info: Mutex::new(info), log: Arc::default(), allow_clipboard: true, workspace_queries: None, give_queries: None, history_callbacks: None, live_callbacks: None })
         }
 
         fn remote_running(host_id: &str, host_label: &str, name: &str, can_control: bool, reason: Option<&str>) -> Arc<MockSource> {
@@ -4651,7 +4696,7 @@ mod tests {
                 owner: None,
                 capabilities: caps,
             };
-            Arc::new(MockSource { id, info: Mutex::new(info), log: Arc::default(), allow_clipboard: false, workspace_queries: None, give_queries: None, history_callbacks: None })
+            Arc::new(MockSource { id, info: Mutex::new(info), log: Arc::default(), allow_clipboard: false, workspace_queries: None, give_queries: None, history_callbacks: None, live_callbacks: None })
         }
     }
 
@@ -4662,7 +4707,11 @@ mod tests {
         fn info(&self) -> ScreenInfo {
             self.info.lock().unwrap().clone()
         }
-        fn watch_live(&self, _: Vec<u64>, _: Box<dyn Fn(LiveEvent) + Send + Sync>) -> Box<dyn LiveHandle> {
+        fn watch_live(&self, modifiers: Vec<u64>, on_event: LiveCallback) -> Box<dyn LiveHandle> {
+            self.log.lock().unwrap().watches.push(modifiers);
+            if let Some(callbacks) = &self.live_callbacks {
+                let _ = callbacks.send(on_event);
+            }
             Box::new(NoopHandle)
         }
         fn set_controlled(&self, on: bool) -> Result<(), String> {
@@ -4672,6 +4721,15 @@ mod tests {
         }
         fn send_input(&self, events: Vec<SyntheticEvent>) {
             self.log.lock().unwrap().inputs.push(events);
+        }
+        fn takes_text(&self) -> bool {
+            // (As the clipboard's: a screen of this computer.)
+            self.allow_clipboard
+        }
+        fn send_text(&self, text: String) {
+            let mut log = self.log.lock().unwrap();
+            let before = log.inputs.len();
+            log.texts.push((before, text));
         }
         fn join_clipboard(&self) -> Option<Box<dyn Send>> {
             if self.allow_clipboard {
@@ -4946,7 +5004,16 @@ mod tests {
                 watch,
                 conn_gen: 3,
                 capture: generation,
-                buffer: ExternalBuffer { id: 9, width: 2, height: 2, fourcc: 0, modifier: 0, planes: Vec::new(), released: Arc::new(move |_| released_by_pane.store(true, Ordering::Release)) },
+                buffer: ExternalBuffer {
+                    id: 9,
+                    width: 2,
+                    height: 2,
+                    fourcc: 0,
+                    modifier: 0,
+                    planes: Vec::new(),
+                    released: Arc::new(move |_| released_by_pane.store(true, Ordering::Release)),
+                    refused: None,
+                },
             };
             pane.set_tab(Tab::History, cx);
             pane.set_tab(Tab::Live, cx);
@@ -4974,6 +5041,101 @@ mod tests {
         });
         window.close();
         assert_eq!(result.recv().unwrap(), [true; 6], "the pane mishandled a stale, current or terminal capture event");
+    }
+
+    /// The desktop can move to another GPU while a screen is watched. The
+    /// frames made for the first one can't be shown, and a watch that
+    /// went on with them would leave the picture empty.
+    #[test]
+    fn a_screen_whose_frames_the_desktop_no_longer_takes_is_watched_again() {
+        let _lint = olo_kit::lint::Lint::new();
+        let (callbacks, watched) = mpsc::channel();
+        let mut source = MockSource::local_running("moved");
+        Arc::get_mut(&mut source).unwrap().live_callbacks = Some(callbacks);
+        let log = source.log.clone();
+        let window = olo_kit::open_window(olo_kit::WindowOptions::new("Moved test", 800.0, 600.0), |cx| ScreenPane::new(Tab::Live, cx));
+        change_pane(&window, move |pane, cx| {
+            // What the desktop took as the window opened. It takes none now.
+            pane.modifiers = vec![7];
+            pane.set_source(Some(source), cx);
+        });
+        let first = watched.recv_timeout(olo_kit::lint::HANG_GUARD).unwrap();
+        let (release, released) = mpsc::channel();
+        for id in [1, 2] {
+            let release = release.clone();
+            first(LiveEvent::Capture {
+                generation: CaptureGeneration::default(),
+                event: CaptureEvent::Dmabuf(ExternalBuffer {
+                    id,
+                    width: 2,
+                    height: 2,
+                    fourcc: XRGB8888,
+                    modifier: 7,
+                    planes: Vec::new(),
+                    released: Arc::new(move |id| release.send(id).unwrap()),
+                    refused: None,
+                }),
+            });
+        }
+        let second = watched.recv_timeout(olo_kit::lint::HANG_GUARD).expect("the screen is watched again");
+        assert_eq!([(); 2].map(|()| released.recv_timeout(olo_kit::lint::HANG_GUARD).unwrap()), [1, 2], "its frames went back");
+        second(LiveEvent::Rgba(Arc::new(Shot { size: [3, 1], rgba: vec![4; 12] })));
+        olo_kit::lint::until_drawn(&window, "the screen's picture", |pane, _| pane.state.live_pixel_size == Some((3, 1)));
+        assert_eq!(log.lock().unwrap().watches, [vec![7], vec![]], "once, with what the desktop takes now");
+        window.close();
+    }
+
+    /// Leaving the Live tab and coming back starts a new capture on the
+    /// same watch, and so does a connection that is made again. A refusal
+    /// of a frame from before that is late, and must not take down the
+    /// picture that shows now.
+    #[test]
+    fn a_late_refusal_of_an_earlier_captures_frame_leaves_the_picture_alone() {
+        let _lint = olo_kit::lint::Lint::new();
+        for reconnected in [false, true] {
+            let (callbacks, watched) = mpsc::channel();
+            let mut source = MockSource::local_running("resumed");
+            Arc::get_mut(&mut source).unwrap().live_callbacks = Some(callbacks);
+            let log = source.log.clone();
+            let window = olo_kit::open_window(olo_kit::WindowOptions::new("Late test", 800.0, 600.0), |cx| ScreenPane::new(Tab::Live, cx));
+            change_pane(&window, move |pane, cx| {
+                pane.modifiers = vec![7];
+                pane.set_source(Some(source), cx);
+            });
+            let live = Arc::new(watched.recv_timeout(olo_kit::lint::HANG_GUARD).unwrap());
+            let (release, released) = mpsc::channel();
+            let (earlier, events, pane) = (CaptureGeneration::default(), live.clone(), window.clone());
+            // The window takes what is sent to it in order, and shows the
+            // frame only after this turn. The display thread's refusal so
+            // comes behind what makes it late.
+            change_pane(&window, move |_, _| {
+                events(LiveEvent::Capture {
+                    generation: earlier.clone(),
+                    event: CaptureEvent::Dmabuf(ExternalBuffer {
+                        id: 1,
+                        width: 2,
+                        height: 2,
+                        fourcc: XRGB8888,
+                        modifier: 7,
+                        planes: Vec::new(),
+                        released: Arc::new(move |id| release.send(id).unwrap()),
+                        refused: None,
+                    }),
+                });
+                if reconnected {
+                    events(LiveEvent::Status(LiveStatus::Reconnecting));
+                } else {
+                    pane.with(move |_| earlier.cancel());
+                }
+            });
+            // The refusal is on its way before the frame comes back.
+            assert_eq!(released.recv_timeout(olo_kit::lint::HANG_GUARD), Ok(1));
+            live(LiveEvent::Capture { generation: CaptureGeneration::default(), event: CaptureEvent::Rgba(Arc::new(Shot { size: [3, 1], rgba: vec![4; 12] })) });
+            let watches = log.clone();
+            olo_kit::lint::until_drawn(&window, "the new capture's picture", move |pane, _| pane.state.live_pixel_size == Some((3, 1)) || watches.lock().unwrap().watches.len() > 1);
+            assert_eq!(log.lock().unwrap().watches, [vec![7]], "the watch goes on, reconnected: {reconnected}");
+            window.close();
+        }
     }
 
     #[test]
@@ -5022,7 +5184,7 @@ mod tests {
     }
 
     fn keystroke(key: &str, mods: Modifiers) -> Keystroke {
-        Keystroke { key: key.into(), key_char: None, modifiers: mods }
+        Keystroke { key: key.into(), key_char: None, modifiers: mods, names: None, composing: false }
     }
 
     #[test]
@@ -5079,6 +5241,110 @@ mod tests {
         let last = log.inputs.last().unwrap();
         assert!(last.contains(&SyntheticEvent::Key { key: 30, pressed: false }));
         assert!(last.contains(&SyntheticEvent::Button { button: screens::LEFT, pressed: false }));
+    }
+
+    /// On a German or a Russian keyboard ü and д reach the agent's screen as
+    /// themselves, among the keys as they were typed, and again while held.
+    /// Its US keyboard has no key for them: ü came out as [.
+    #[test]
+    fn a_character_no_us_key_types_reaches_the_screen_as_text() {
+        let typed = |key: &str, types: &str| Keystroke { key_char: Some(types.into()), ..keystroke(key, Modifiers::default()) };
+        let (a, umlaut, russian) = (typed("a", "a"), typed("[", "ü"), typed("l", "д"));
+        let source = MockSource::local_running("agent");
+        let remote = MockSource::remote_running("h1", "build-box", "web", true, None);
+        for source in [&source, &remote] {
+            let mut pane = PaneState::new(Tab::Live);
+            pane.set_source(Some(source.clone()));
+            assert_eq!(pane.take_control(), Ok(ControlAcquire::Acquired));
+            for (key, held) in [(&a, false), (&umlaut, false), (&umlaut, true), (&a, false), (&russian, false)] {
+                pane.handle_key(key, true, held);
+                pane.handle_key(key, false, false);
+            }
+            // With Ctrl it is a shortcut, by its key.
+            pane.handle_key(&Keystroke { modifiers: Modifiers { control: true, ..Default::default() }, ..umlaut.clone() }, true, false);
+        }
+        let pressed = |source: &MockSource| {
+            source.log.lock().unwrap().inputs.iter().flatten().filter_map(|e| if let SyntheticEvent::Key { key, pressed: true } = e { Some(*key) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(pressed(&source), [30, 30, 29, 26]);
+        assert_eq!(source.log.lock().unwrap().texts, [(2, "ü".into()), (2, "ü".into()), (4, "д".into())]);
+        // (Another computer's screen takes no text.)
+        assert_eq!(pressed(&remote), [30, 26, 30, 38, 29, 26]);
+        assert!(remote.log.lock().unwrap().texts.is_empty());
+    }
+
+    /// ^ and E on a German keyboard make ê, and ^ and Space make ^. The
+    /// first key typed ` on the agent's screen, and ^ came out as nothing.
+    #[test]
+    fn a_character_two_keys_make_reaches_the_screen_once() {
+        let shift = |shift| Modifiers { shift, ..Default::default() };
+        let began = Keystroke { composing: true, ..keystroke("`", shift(false)) };
+        let made = |name: &str, types: &str, held| Keystroke { key_char: Some(types.into()), ..keystroke(name, shift(held)) };
+        let source = MockSource::local_running("agent");
+        let mut pane = PaneState::new(Tab::Live);
+        pane.set_source(Some(source.clone()));
+        assert_eq!(pane.take_control(), Ok(ControlAcquire::Acquired));
+        let mut sent = |last: &Keystroke, key: &str| {
+            for (key, held) in [(&began, false), (&began, true), (last, false)] {
+                pane.handle_key(key, true, held);
+            }
+            pane.handle_key(&keystroke(key, last.modifiers), false, false);
+            pane.handle_modifiers(&shift(false));
+            let mut log = source.log.lock().unwrap();
+            let keys: Vec<_> = std::mem::take(&mut log.inputs).into_iter().flatten().filter_map(|e| if let SyntheticEvent::Key { key, pressed } = e { Some((key, pressed)) } else { None }).collect();
+            (keys, std::mem::take(&mut log.texts).into_iter().map(|(_, text)| text).collect::<Vec<_>>())
+        };
+        let (shift_down, shift_up) = ((42, true), (42, false));
+        assert_eq!(sent(&made("ecircumflex", "ê", false), "e"), (vec![], vec!["ê".to_owned()]));
+        assert_eq!(sent(&made("asciicircum", "^", false), "space"), (vec![shift_down, (7, true), (7, false), shift_up], vec![]));
+        // (^ is still held as Shift for ` is.)
+        assert_eq!(sent(&made("grave", "`", true), "space"), (vec![shift_down, shift_up, (41, true), (41, false), shift_down, shift_up], vec![]));
+    }
+
+    /// The kit repeats a held key with the modifiers of its press. Shift let
+    /// go of or pressed since stays so on the agent's screen: Shift was left
+    /// down on another computer's.
+    #[test]
+    fn a_held_keys_repeats_leave_shift_as_it_is_now() {
+        let shift = |shift| Modifiers { shift, ..Default::default() };
+        for source in [MockSource::local_running("agent"), MockSource::remote_running("h1", "build-box", "web", true, None)] {
+            for (key, types) in [("a", "a"), ("[", "ü")] {
+                for at_press in [false, true] {
+                    let mut pane = PaneState::new(Tab::Live);
+                    pane.set_source(Some(source.clone()));
+                    assert_eq!(pane.take_control(), Ok(ControlAcquire::Acquired));
+                    let held = Keystroke { key_char: Some(types.into()), ..keystroke(key, shift(at_press)) };
+                    pane.handle_modifiers(&shift(at_press));
+                    pane.handle_key(&held, true, false);
+                    for now in [!at_press, at_press] {
+                        source.log.lock().unwrap().inputs.clear();
+                        pane.handle_modifiers(&shift(now));
+                        pane.handle_key(&held, true, true);
+                        let sent: Vec<_> =
+                            source.log.lock().unwrap().inputs.iter().flatten().filter_map(|e| if let SyntheticEvent::Key { key, pressed } = e { Some((*key, *pressed)) } else { None }).collect();
+                        assert_eq!(sent, [(42, now)], "{types} pressed with Shift {at_press}, and Shift {now} since");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take Control's keys changed to ⌘[, which no key types on a BÉPO
+    /// keyboard: ⌘K, which it has as it comes, is the agent's screen's then.
+    #[test]
+    fn a_control_shortcut_no_key_types_takes_no_other_key() {
+        use olo_protocol::letters::{Letters, set_current};
+        if crate::private_test_process(concat!(module_path!(), "::a_control_shortcut_no_key_types_takes_no_other_key"), "control-key-") {
+            return;
+        }
+        let takes = |key: &str| is_control_shortcut(&keystroke(key, Modifiers { control: true, shift: true, ..Default::default() }), true);
+        assert!(takes("k"));
+        let mut profile = olo_protocol::KeyboardProfile::default();
+        profile.shortcuts.insert("screen.control".into(), vec!["Cmd+BracketLeft".into()]);
+        olo_kit_base::keys::set(&profile);
+        assert!(takes("[") && !takes("k"));
+        set_current(Letters::of(olo_kit::keyboard_layout("fr", "bepo").expect("this computer has no layout fr bepo")));
+        assert!(!takes("k"), "⌘K was taken from the screen");
     }
 
     #[test]
@@ -5315,6 +5581,7 @@ mod tests {
             workspace_queries: None,
             give_queries: None,
             history_callbacks: None,
+            live_callbacks: None,
         }));
         let mut pane = PaneState::new(Tab::History);
         pane.set_source(Some(refusing));
@@ -5459,6 +5726,7 @@ mod tests {
             workspace_queries: None,
             give_queries: None,
             history_callbacks: None,
+            live_callbacks: None,
         }));
         let mut pane = PaneState::new(Tab::History);
         pane.set_source(Some(remote));
@@ -5566,6 +5834,7 @@ mod tests {
             workspace_queries: None,
             give_queries: None,
             history_callbacks: None,
+            live_callbacks: None,
         }));
         let mut pane = PaneState::new(Tab::Live);
         pane.set_source(Some(remote.clone()));
@@ -5877,7 +6146,7 @@ mod tests {
         assert!(resolved_mac.requires_physical_command);
         assert!(resolved_mac.shortcut.shift && resolved_mac.shortcut.command);
 
-        let k_ctrl_shift = Keystroke { key: "k".into(), key_char: None, modifiers: Modifiers { control: true, shift: true, ..Modifiers::default() } };
+        let k_ctrl_shift = Keystroke { key: "k".into(), key_char: None, names: None, composing: false, modifiers: Modifiers { control: true, shift: true, ..Modifiers::default() } };
         assert!(!match_resolved_control_shortcuts(std::slice::from_ref(&resolved_mac), &k_ctrl_shift, false), "Left Ctrl+Shift+K on Mac/BeOS raw mode must NOT be swallowed");
         assert!(match_resolved_control_shortcuts(std::slice::from_ref(&resolved_mac), &k_ctrl_shift, true), "Physical Command+K on Mac/BeOS raw mode MUST match");
 
@@ -5886,14 +6155,14 @@ mod tests {
         let alt_k = Chord { key: keys::evdev("k"), ctrl: false, cmd: false, alt: true, shift: false };
         let resolved_alt = chord_app_side_detailed(&alt_k, CommandKey::Command, true).expect("resolve custom Alt+K");
         assert!(!resolved_alt.requires_physical_command);
-        let k_alt = Keystroke { key: "k".into(), key_char: None, modifiers: Modifiers { alt: true, ..Modifiers::default() } };
+        let k_alt = Keystroke { key: "k".into(), key_char: None, names: None, composing: false, modifiers: Modifiers { alt: true, ..Modifiers::default() } };
         assert!(match_resolved_control_shortcuts(&[resolved_alt], &k_alt, false), "custom non-command Alt+K binding must match without physical Command");
 
         // 3. Linux/Control-primary profile (`Ctrl+K`): does NOT set `requires_physical_command`.
         let linux_ctrl_k = Chord { key: keys::evdev("k"), ctrl: true, cmd: false, alt: false, shift: false };
         let resolved_linux = chord_app_side_detailed(&linux_ctrl_k, CommandKey::Control, true).expect("resolve Linux Ctrl+K");
         assert!(!resolved_linux.requires_physical_command);
-        let k_ctrl = Keystroke { key: "k".into(), key_char: None, modifiers: Modifiers { control: true, ..Modifiers::default() } };
+        let k_ctrl = Keystroke { key: "k".into(), key_char: None, names: None, composing: false, modifiers: Modifiers { control: true, ..Modifiers::default() } };
         assert!(match_resolved_control_shortcuts(&[resolved_linux], &k_ctrl, false), "Linux Ctrl+K must match");
     }
 

@@ -8,6 +8,7 @@ license.workspace = true
 olo-screen-codec.workspace = true
 olo-rex-link.workspace = true
 olo-sync.workspace = true
+olo-system.workspace = true
 olo-kit.workspace = true
 olo-theme.workspace = true
 olo-protocol.workspace = true
@@ -31,4 +32,5 @@ tempfile = "3"
 [dev-dependencies]
 olo-capture = { workspace = true, features = ["buffer-import-fixture"] }
 olo-kit = { workspace = true, features = ["lint"] }
+olo-kit-base.workspace = true
 olo-preview.workspace = true
