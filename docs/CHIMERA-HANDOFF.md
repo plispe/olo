@@ -1,6 +1,6 @@
 # Olo na Chimera Linuxu
 
-Stav k 24. 12. 2026 po commitu [f049a6efb](https://github.com/plispe/olo/commit/f049a6efb).
+Stav k 24. 12. 2026 po commitu [adfdeecde](https://github.com/plispe/olo/commit/adfdeecde).
 Cílem je volitelné sezení Olo v GDM vedle funkčního GNOME. Zatím běží
 izolovaný desktop se softwarovým vykreslováním. Přihlášení na skutečné
 grafice Intel i915, odhlášení a návrat do GNOME čekají na ověření.
