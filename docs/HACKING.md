@@ -8504,8 +8504,10 @@ bash tools/dev/chimera test
 ```
 
 The first command downloads signed APKs, the pinned Rust nightly, the
-musl Ghostty archive, both DeepFilterNet models and the Dunes wallpapers
-into `target/chimera-local`.
+musl Ghostty archive, both DeepFilterNet models and the wallpapers
+(1.7 GB) into `target/chimera-local`. An install without the pictures
+still lists them in Backgrounds, without previews and with no way to
+choose one.
 The build uses that directory for Cargo and the linker search path.
 It builds the compositor, session, bus, Deskbar, Tracker, DeskCalc, Preferences,
 StyledEdit and Terminal. The test starts a private headless desktop, sends text through

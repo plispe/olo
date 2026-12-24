@@ -71,14 +71,15 @@ prepare() (
     rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
     local vt=vendor/ghostty-vt/lib/x86_64-linux-musl/libghostty-vt.a
     local models=vendor/deep_filter/models
-    git -c lfs.storage="$root/lfs" lfs fetch -I "$vt,$models/DeepFilterNet3*onnx.tar.gz,data/wallpapers/4k/olo-dunes*" \
+    git -c lfs.storage="$root/lfs" lfs fetch -I "$vt,$models/DeepFilterNet3*onnx.tar.gz,data/wallpapers/**" \
         https://github.com/benmyles/olo.git HEAD
-    mkdir -p "$OLO_VOICE_MODELS" "$root/vt" "$OLO_DATA/wallpapers/4k"
+    mkdir -p "$OLO_VOICE_MODELS" "$root/vt" "$OLO_DATA"/wallpapers/{4k,thumbs,tiles,ultrawide}
+    ln -sfn "$PWD/data/wallpapers/pack.txt" "$OLO_DATA/wallpapers/"
     for file in data/*; do
         [[ $file == data/wallpapers ]] || ln -sfn "$PWD/$file" "$OLO_DATA/"
     done
     local hash obj dest
-    for file in "$vt" "$models"/DeepFilterNet3*onnx.tar.gz data/wallpapers/4k/olo-dunes*; do
+    for file in "$vt" "$models"/DeepFilterNet3*onnx.tar.gz data/wallpapers/*/*; do
         hash=$(git show "HEAD:$file" | awk -F: '/^oid sha256:/ {print $2}')
         [[ $hash =~ ^[0-9a-f]{64}$ ]]
         obj=$root/lfs/objects/${hash:0:2}/${hash:2:2}/$hash
