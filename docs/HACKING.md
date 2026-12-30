@@ -9571,6 +9571,20 @@ Its `install` puts them in `~/.local/opt/olo` without line tables, and an
 entry beside GNOME's on the login screen, and `uninstall` removes both.
 Try either with `--dry-run`, or in a staging folder with `--root`.
 
+`tools/chimera-login install` puts Olo's own login screen beside GDM on
+Chimera, `switch` starts it instead from the next start, and `revert` goes
+back. Its dinit service runs `data/dinit/olo-login-or-gdm`, which starts
+`olo-login` on terminal 7 and starts it again if it ends. dinit has no
+`OnFailure=`, so that script becomes GDM once the screen has failed to
+show. It also ends the screen a crash left: elogind doesn't, and two of
+them drew at once. The greeter's PAM service needs `pam_permit` in `auth`,
+as the other modules there pass over the call for credentials and PAM then
+refuses the session. Tried in a virtual machine (Chimera, 2026-12-30):
+login to Olo and to GNOME, logout, a wrong password, a killed daemon, the
+handover to GDM and `revert`'s links. Sessions aren't divided into the
+desktop and background work there, and what a session says goes to its
+terminal, as there is no journal. The boot splash isn't done.
+
 `bash tools/setup.sh --check` checks the current shell for the full
 workspace's build tools, including Zig. It does not inspect the private
 build directory. The headless subset above does not require Zig.

@@ -1,0 +1,31 @@
+#!/bin/sh
+# Run Olo's login screen, or GDM for this boot when Olo's can't show. dinit
+# has no OnFailure=, by which systemd's unit does the same.
+#
+#   olo-login-or-gdm [PROGRAMS [OTHER]]
+#
+# olo-login ends with 75 once its screen has failed to show three times.
+# Any other end is an error, and it is started again, unless it ended
+# three times in a row within a minute of starting.
+programs=${1:-/usr/local/libexec/olo}
+other=${2:-/usr/bin/gdm}
+if [ -r /etc/locale.conf ]; then
+    set -a
+    . /etc/locale.conf
+    set +a
+fi
+quick=0
+while [ "$quick" -lt 3 ]; do
+    began=$(date +%s)
+    # (Terminal 7: agetty has the first ones.)
+    "$programs/olo-login" --daemon --programs "$programs" --vt 7
+    ended=$?
+    # What a crash left of its screen, which elogind doesn't end: it went on
+    # drawing beside the next one.
+    pkill -u olo-greeter '^olo-' || :
+    [ "$ended" -ne 75 ] || break
+    if [ $(($(date +%s) - began)) -lt 60 ]; then quick=$((quick + 1)); else quick=1; fi
+    sleep 1
+done
+echo "olo-login ended ($ended): $other is the login screen for this boot"
+exec "$other"

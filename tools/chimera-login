@@ -1,0 +1,104 @@
+#!/bin/sh
+# Olo's own login screen on Chimera Linux, in GDM's place.
+#
+#   tools/chimera-login install     put it beside GDM, which stays in use
+#   tools/chimera-login switch      ...and start it instead from the next start
+#   tools/chimera-login revert      GDM from the next start again
+#   tools/chimera-login uninstall   take it away (after revert)
+#
+# Build first: bash tools/dev/chimera release. OLO_FROM names another
+# folder of programs, and OLO_ROOT a staging folder in place of /.
+#
+# Install writes only files of Olo's own: /usr/local/libexec/olo,
+# /usr/local/share/olo, /etc/pam.d/olo-login*, pam_olo_keyring.so, the
+# olo-greeter user with its folders, and the dinit service olo-login.
+# Switch takes GDM's link out of /etc/dinit.d/boot.d and puts Olo's there.
+# GDM stays installed: when Olo's login screen can't show, its service
+# runs GDM (data/dinit/olo-login-or-gdm). Nothing here touches what is
+# running now. From a text console, `revert` is the way back.
+set -eu
+cd "$(dirname "$0")/.."
+root=${OLO_ROOT:-}
+from=${OLO_FROM:-target/chimera-local/build/release}
+libexec=$root/usr/local/libexec/olo
+share=$root/usr/local/share/olo
+boot=$root/etc/dinit.d/boot.d
+service=$root/etc/dinit.d/olo-login
+
+die() { echo "$*" >&2; exit 1; }
+as_root() {
+    if [ -n "$root" ] || [ "$(id -u)" = 0 ]; then "$@"; else doas "$@"; fi
+}
+put() { as_root install -d -m 755 "$(dirname "$3")"; as_root install -m "$1" "$2" "$3"; }
+switched() { [ -L "$boot/olo-login" ]; }
+
+. /etc/os-release
+[ "$ID" = chimera ] || die "This is for Chimera Linux. On Fedora and Arch use tools/install-login.sh."
+
+case ${1:-} in
+install)
+    programs="olo-session olo-login olo-greeter olo-app-server olo-wlproxy"
+    for name in $programs libpam_olo_keyring.so; do
+        [ -f "$from/$name" ] || die "No $from/$name. Build it with: bash tools/dev/chimera release"
+    done
+    # Our own copies, stripped as tools/chimera-session's are.
+    work=$(mktemp -d "${TMPDIR:-/tmp}/olo-login.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    for name in $programs libpam_olo_keyring.so; do
+        strip --strip-debug -o "$work/$name" "$from/$name"
+    done
+    as_root install -d -m 755 "$libexec" "$share/icons" "$share/themes" "$share/wallpapers"
+    # (olo-session before olo-login, which hands it a pipe. Each under a
+    # temporary name, then renamed: a running one keeps its file.)
+    for name in $programs; do
+        as_root install -m 755 "$work/$name" "$libexec/.$name.new"
+        as_root mv -f "$libexec/.$name.new" "$libexec/$name"
+    done
+    put 755 data/dinit/olo-login-or-gdm "$libexec/olo-login-or-gdm"
+    as_root cp -R data/brand data/fonts "$share/"
+    as_root cp -R data/icons/svg "$share/icons/"
+    for theme in data/themes/*/; do
+        theme=${theme%/}
+        as_root install -d -m 755 "$share/themes/${theme##*/}"
+        as_root cp -R "$theme/icons" "$share/themes/${theme##*/}/"
+    done
+    # The wallpaper a new person has. The other pictures are Git LFS
+    # pointers here, or 1.6 GB.
+    for file in target/chimera-local/data/wallpapers/*/olo-dunes*; do
+        [ -f "$file" ] || continue
+        folder=${file%/*}
+        put 644 "$file" "$share/wallpapers/${folder##*/}/${file##*/}"
+    done
+    grep '^olo-dunes|' data/wallpapers/pack.txt > "$work/pack.txt"
+    put 644 "$work/pack.txt" "$share/wallpapers/pack.txt"
+    put 755 "$work/libpam_olo_keyring.so" "$root/usr/lib/security/pam_olo_keyring.so"
+    for name in olo-login olo-login-greeter; do
+        put 644 "data/pam/chimera/$name" "$root/etc/pam.d/$name"
+    done
+    put 644 data/sysusers/olo-greeter.conf "$root/etc/sysusers.d/olo-greeter.conf"
+    put 644 data/tmpfiles/olo-greeter.conf "$root/etc/tmpfiles.d/olo-greeter.conf"
+    if [ -z "$root" ]; then
+        as_root systemd-sysusers /etc/sysusers.d/olo-greeter.conf
+        as_root systemd-tmpfiles --create /etc/tmpfiles.d/olo-greeter.conf
+    fi
+    put 644 data/dinit/olo-login "$service"
+    switched || echo "Installed. GDM is still the login screen; tools/chimera-login switch changes that." ;;
+switch)
+    [ -f "$service" ] && [ -x "$libexec/olo-login-or-gdm" ] || die "Run tools/chimera-login install first."
+    [ -x "$root/usr/bin/gdm" ] || die "GDM isn't installed, and Olo's login screen falls back to it. Nothing was changed."
+    as_root ln -sfn ../olo-login "$boot/olo-login"
+    as_root rm -f "$boot/gdm"
+    echo "Olo's login screen starts from the next start. tools/chimera-login revert goes back to GDM." ;;
+revert)
+    # (GDM's link first: there is always a login screen.)
+    as_root ln -sfn /lib/dinit.d/gdm "$boot/gdm"
+    as_root rm -f "$boot/olo-login"
+    echo "GDM is the login screen from the next start." ;;
+uninstall)
+    if switched; then die "Olo's login screen is in use. Run tools/chimera-login revert first."; fi
+    as_root rm -f "$service" "$root/etc/pam.d/olo-login" "$root/etc/pam.d/olo-login-greeter" \
+        "$root/usr/lib/security/pam_olo_keyring.so" "$root/etc/sysusers.d/olo-greeter.conf" "$root/etc/tmpfiles.d/olo-greeter.conf"
+    as_root rm -rf "$libexec" "$share"
+    echo "Removed. The olo-greeter user and /var/lib/olo-greeter stay." ;;
+*) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+esac

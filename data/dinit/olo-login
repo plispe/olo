@@ -1,0 +1,10 @@
+# Olo's login screen on Chimera Linux (tools/chimera-login), in GDM's
+# place. As GDM's own service, with the languages PAM and the greeter speak.
+type = process
+command = /usr/local/libexec/olo/olo-login-or-gdm
+logfile = /var/log/olo-login.log
+smooth-recovery = true
+depends-on: login.target
+depends-on: dbus
+depends-ms: elogind
+depends-ms: openrc-settingsd
