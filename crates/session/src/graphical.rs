@@ -892,7 +892,7 @@ mod tests {
             name_first(bin, &run);
             stop();
             // The worker returns from starting the target after logout.
-            take_dconf(bin, &run);
+            take_dconf(bin, &run, true);
             name_file_manager(bin, &run);
             for service in [DCONF, FILE_MANAGER] {
                 let text = std::fs::read_to_string(service.path(&run)).unwrap_or_default();
