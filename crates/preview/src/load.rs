@@ -393,7 +393,7 @@ fn image_failure(path: &Path, error: &str) -> String {
 /// entry at open. For a link, check it again after opening its target.
 fn open_picture(path: &Path) -> Result<(File, Leaf), String> {
     let failure = |e: io::Error| io_failure(path, &e);
-    let entry = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).map_err(failure)?;
+    let entry = olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW).map_err(failure)?;
     let meta = entry.metadata().map_err(failure)?;
     let id = fs::Identity::of(&meta);
     if meta.is_symlink() {

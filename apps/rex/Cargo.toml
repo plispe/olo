@@ -36,6 +36,7 @@ olo-token-pool.workspace = true
 olo-diskbackup.workspace = true
 olo-diskbackup-host-builds.workspace = true
 olo-diskbackup-ui.workspace = true
+olo-files.workspace = true
 olo-google.workspace = true
 olo-rex-client.workspace = true
 olo-rex-sync.workspace = true

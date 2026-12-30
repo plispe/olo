@@ -782,11 +782,10 @@ pub struct Place {
 
 impl Place {
     pub fn new(path: &Path, replace: bool) -> Result<Place, String> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let (folder, name) = split(path)?;
         let folder = folder.to_owned();
         // (Held, not read: it may be one that can't be listed.)
-        let held = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).open(or_here(&folder));
+        let held = olo_files::file::open_path(or_here(&folder), libc::O_PATH | libc::O_DIRECTORY);
         let dir = Arc::new(held.map_err(|e| format!("{}: {e}", path.display()))?);
         let mut place = Place { folder, dir, name: name.to_owned(), replace, mode: None };
         place.mode = place.mode_now()?;

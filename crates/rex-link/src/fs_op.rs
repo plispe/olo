@@ -377,7 +377,7 @@ fn copy_recursive(src: &Path, dst: &Path, root: &mut Option<fs::File>) -> io::Re
         let target = fs::read_link(src)?;
         symlink(&target, dst)?;
         if root.is_none() {
-            *root = Some(fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(dst)?);
+            *root = Some(olo_files::file::open_path(dst, libc::O_PATH | libc::O_NOFOLLOW)?);
         }
         return Ok(());
     }
@@ -466,7 +466,7 @@ fn in_stage<T>(parent: &Path, place: impl FnOnce(&Path, &mut Option<fs::File>) -
         if let Some(change) = tests::STAGE_CREATED.take() {
             change(&dir);
         }
-        let held = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&dir)?;
+        let held = olo_files::file::open_path(&dir, libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)?;
         let meta = held.metadata()?;
         let stage = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
         // SAFETY: geteuid takes no arguments.

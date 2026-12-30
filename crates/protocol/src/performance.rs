@@ -618,8 +618,7 @@ impl InFolder {
     /// Opens what is at `path` as a place alone (`O_PATH`), so that a folder
     /// that can't be listed will do too.
     fn open(path: &std::path::Path, flags: i32) -> std::io::Result<std::fs::File> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | flags).open(path)
+        olo_files::file::open_path(path, libc::O_PATH | flags)
     }
 
     fn path(&self) -> std::path::PathBuf {

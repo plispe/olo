@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -245,7 +245,7 @@ fn socket_dir() -> Option<(PathBuf, std::fs::File)> {
     // SAFETY: getuid can't fail.
     let uid = unsafe { libc::getuid() };
     let private = |path: &Path| {
-        let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
+        let dir = olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).ok()?;
         let m = dir.metadata().ok()?;
         (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0).then_some(dir)
     };

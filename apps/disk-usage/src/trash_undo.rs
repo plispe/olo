@@ -1,9 +1,7 @@
 //! DiskUsage remembers the entry and its record so Undo can refuse a reused name.
 
 use std::{
-    fs::{self, File},
-    io,
-    os::unix::fs::OpenOptionsExt,
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -30,7 +28,7 @@ impl Entry {
             path,
             || check(stop),
             |from, to| {
-                let held = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(from)?;
+                let held = olo_files::file::open_path(from, libc::O_PATH | libc::O_NOFOLLOW)?;
                 if Identity::of(&held.metadata()?) != identity {
                     return Err(io::Error::from_raw_os_error(libc::ESTALE).into());
                 }
@@ -118,7 +116,7 @@ mod tests {
             |from, to| {
                 assert_eq!(from, origin);
                 assert!(!from.exists() && to.starts_with(dir.join("files")));
-                let file = File::options().create_new(true).write(true).open(to)?;
+                let file = std::fs::File::options().create_new(true).write(true).open(to)?;
                 if let Some(other) = sibling {
                     assert!(other.starts_with(root));
                     fs::hard_link(to, other)?;

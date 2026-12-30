@@ -1411,7 +1411,7 @@ fn publish_legacy(home: &Path, tmp: &Path, file: &std::fs::File, target: &Path, 
         Ok(_) => {}
     }
     let previous = parent.join(format!(".armada-previous.{}", new_id()));
-    let saved = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(target) {
+    let saved = match olo_files::file::open_path(target, libc::O_PATH | libc::O_NOFOLLOW) {
         Ok(old) if old.metadata().is_ok_and(|m| m.is_file()) => {
             std::fs::hard_link(target, &previous).map_err(|_| cannot_save())?;
             if !same_file(&previous, &old) {

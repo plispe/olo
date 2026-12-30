@@ -16,6 +16,7 @@ olo-camera.workspace = true
 olo-system.workspace = true
 libc = "0.2"
 olo-crash.workspace = true
+olo-files.workspace = true
 olo-sync.workspace = true
 olo-kit.workspace = true
 olo-xdg.workspace = true

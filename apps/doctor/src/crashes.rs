@@ -4,7 +4,7 @@
 //! for a terminal or an agent (`olo-doctor --crashes [--json]`).
 
 use std::{
-    os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
+    os::fd::AsRawFd as _,
     path::{Path, PathBuf},
 };
 
@@ -45,7 +45,7 @@ fn read(path: &Path, entry: &Path) -> Option<Crash> {
     }
     // Pin the entry before testing its kind. Opening a pipe for data
     // here could leave Doctor waiting for a writer.
-    let pinned = std::fs::File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(entry).ok()?;
+    let pinned = olo_files::file::open_path(entry, libc::O_PATH | libc::O_NOFOLLOW).ok()?;
     if !pinned.metadata().ok()?.is_file() {
         return None;
     }

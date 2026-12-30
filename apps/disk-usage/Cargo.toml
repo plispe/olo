@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 olo-crash.workspace = true
+olo-files.workspace = true
 olo-sync.workspace = true
 olo-kit.workspace = true
 olo-kit-base.workspace = true

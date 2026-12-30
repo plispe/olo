@@ -436,7 +436,7 @@ fn read_path<T>(path: &Path, read: impl FnOnce(&Path) -> std::io::Result<T>) -> 
         let bytes = name.as_bytes();
         let too_long = || std::io::Error::from_raw_os_error(libc::ENAMETOOLONG);
         let end = bytes[..LIMIT].iter().rposition(|b| *b == b'/').filter(|at| *at > 0).ok_or_else(too_long)?;
-        held = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(OsStr::from_bytes(&bytes[..end]))?.into();
+        held = olo_files::file::open_path(OsStr::from_bytes(&bytes[..end]), libc::O_PATH | libc::O_DIRECTORY)?.into();
         let mut next = crate::folder_brings::by_fd(&held).into_os_string();
         next.push(OsStr::from_bytes(&bytes[end..]));
         if next.len() >= name.len() {
@@ -1077,7 +1077,7 @@ fn path_of(fd: &Path) -> std::io::Result<Option<PathBuf>> {
 /// one go on that then finds no reader.)
 fn held_file(fd: &Path) -> std::io::Result<Option<(PathBuf, fs::File)>> {
     use std::os::fd::AsRawFd;
-    let taken = fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(fd)?;
+    let taken = olo_files::file::open_path(fd, libc::O_PATH)?;
     if !taken.metadata()?.is_file() {
         return Ok(None);
     }

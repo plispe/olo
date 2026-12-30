@@ -778,13 +778,12 @@ mod tests {
 
     #[test]
     fn a_lock_error_does_not_report_another_running_service() {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let dir = crate::test_dir::new("mail-bad-lock-");
         let store = Store::at(dir.path());
         let path = store.root().join("service.lock");
         File::create(&path).unwrap();
         // The descriptor still points to the right file but cannot lock it.
-        let handed = File::options().read(true).custom_flags(libc::O_PATH).open(&path).unwrap();
+        let handed = olo_files::file::open_path(&path, libc::O_PATH).unwrap();
         let code = run_at_with(store, Some(handed), || {}, |_, _| None, |_, _| None);
         assert_eq!(code, std::process::ExitCode::FAILURE);
     }

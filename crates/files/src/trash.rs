@@ -259,7 +259,7 @@ fn mark_reservation(record: &File, info: &Path, from: &Path, text: &str) -> bool
 /// already held. Lock the record too, then check both names again.
 /// Reuse that descriptor so a replacement is never unlinked or rewritten.
 fn interrupted_reservation(info: &Path, target: &Path, from: &Path, text: &str) -> Option<File> {
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(info).ok()?;
+    let pinned = crate::file::open_path(info, libc::O_PATH | libc::O_NOFOLLOW).ok()?;
     if !pinned.metadata().ok()?.is_file() {
         return None;
     }
@@ -750,7 +750,7 @@ thread_local! {
 pub(crate) fn save_new(dir: &Path, name: &OsStr, collision: Collision, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
     let name = check_name(name)?;
     let parent = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let destination = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(parent)?;
+    let destination = crate::file::open_path(parent, libc::O_PATH | libc::O_DIRECTORY)?;
     let base = held_path(&destination);
     if matches!(collision, Collision::Refuse) && fs::symlink_metadata(base.join(name)).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
@@ -821,7 +821,7 @@ fn in_private_folder(base: &Path, finish: impl FnOnce(&mut File, &Path) -> io::R
     let tmp = format!(".olo-save-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let (path, ()) = made_free(base, OsStr::new(&tmp), |p| fs::DirBuilder::new().mode(0o700).create(p))?;
     let made = fs::symlink_metadata(&path)?;
-    let stage = match File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path) {
+    let stage = match crate::file::open_path(&path, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
         Ok(stage) if same_file(&stage, &made) => stage,
         Ok(_) => return Err(io::Error::other("the temporary folder was replaced")),
         Err(error) => {

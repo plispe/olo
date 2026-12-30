@@ -39,6 +39,7 @@ olo-sync.workspace = true
 olo-pty.workspace = true
 # Its shells' ids and recent text for olo-complete's suggestions.
 olo-complete.workspace = true
+olo-files.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 toml_edit = "0.25"

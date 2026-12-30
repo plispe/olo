@@ -1268,7 +1268,7 @@ fn collect_noting(roots: &[(&'static str, PathBuf)], protected: &Protected<'_>, 
     let mut held = Vec::with_capacity(roots.len());
     for (_, dir) in roots {
         let original = protected.paths.iter().find_map(|(id, path)| (path == dir).then_some(*id));
-        let folder = match File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(dir) {
+        let folder = match olo_files::file::open_path(dir, libc::O_PATH | libc::O_DIRECTORY) {
             Ok(folder) => folder,
             Err(e) if original.is_none() && e.kind() == io::ErrorKind::NotFound => {
                 held.push(None);

@@ -30,13 +30,10 @@ pub fn homes(root: &Path) -> Vec<PathBuf> {
 /// home and read the contents and time from the same regular file.
 pub(super) fn user_file(home: &Path, name: &std::ffi::CStr) -> Option<(String, std::time::SystemTime)> {
     use std::io::Read;
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
-    };
+    use std::os::fd::{AsRawFd, FromRawFd};
 
     const LIMIT: u64 = 4 << 20;
-    let dir = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(home).ok()?;
+    let dir = olo_files::file::open_path(home, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).ok()?;
     // SAFETY: open_how contains only integer fields. Unused fields must be zero.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY) as _;

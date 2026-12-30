@@ -709,7 +709,7 @@ impl State {
     /// share this watch, so narrow it only on the same, pinned directory
     /// and only if every remaining listener is waiting for a name.
     fn wait_for_names(&self, wd: i32) {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::MetadataExt as _;
         let Some(names) = self.by_wd.get(&wd) else { return };
         if names.iter().any(|name| self.dirs[name].writes != 0) {
             return;

@@ -3,7 +3,7 @@
 use super::*;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use tokio::io::AsyncWriteExt;
 
 const GONE: &str = "This drag has expired. Drag the files again.";
@@ -142,7 +142,7 @@ impl Pane {
 // Keep both folders open. A replacement at either name must never direct
 // an unfinished copy or cleanup into a different folder.
 fn pin(path: &Path) -> Result<Arc<File>, String> {
-    File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path).map(Arc::new).map_err(message)
+    olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).map(Arc::new).map_err(message)
 }
 
 fn pinned(folder: &File) -> PathBuf {

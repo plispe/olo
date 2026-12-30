@@ -16,7 +16,7 @@ use std::{
     io::{self, BufReader, BufWriter, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -72,7 +72,7 @@ struct Output {
 
 impl Output {
     fn new(name: PathBuf, inputs: &HashSet<(u64, u64)>) -> io::Result<Self> {
-        let dir = fs::File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH).open(name.parent().unwrap())?;
+        let dir = olo_files::file::open_path(name.parent().unwrap(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)?;
         let mut out = Self { name, dir, before: None };
         out.before = existing(&out.path())?;
         if out.before.as_ref().is_some_and(|m| inputs.contains(&id(m))) {

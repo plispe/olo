@@ -868,7 +868,7 @@ impl MoveFolder {
         for component in rel.components() {
             let std::path::Component::Normal(name) = component else { return Err(io::Error::other("invalid move folder")) };
             let path = here.path().join(name);
-            let open = || std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH).open(&path);
+            let open = || olo_files::file::open_path(&path, libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH);
             here = Self(match open() {
                 Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                     std::fs::DirBuilder::new().mode(0o700).create(&path)?;

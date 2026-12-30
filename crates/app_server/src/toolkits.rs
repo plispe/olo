@@ -155,7 +155,6 @@ impl Folder {
     /// needs no leave to list it: a folder the person may write in but
     /// not list is written in too.)
     fn open(path: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         Self::held(olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY)?)
     }
 

@@ -505,7 +505,7 @@ struct Dest {
 impl Dest {
     fn open(path: &Path) -> io::Result<Dest> {
         kept::watch_starts();
-        let fd = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(path)?;
+        let fd = olo_files::file::open_path(path, libc::O_PATH | libc::O_DIRECTORY)?;
         Ok(Dest { fd, path: path.to_owned() })
     }
 

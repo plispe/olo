@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 olo-ai.workspace = true
 olo-crash.workspace = true
+olo-files.workspace = true
 olo-kit.workspace = true
 olo-mail.workspace = true
 olo-protocol.workspace = true

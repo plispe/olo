@@ -28,6 +28,7 @@ olo-boot-gpu.workspace = true
 # Where a kernel keeps its own modules (a kernel that comes with BBRv3).
 olo-kmod.workspace = true
 olo-fido.workspace = true
+olo-files.workspace = true
 olo-theme.workspace = true
 serde.workspace = true
 serde_json.workspace = true

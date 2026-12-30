@@ -1397,7 +1397,7 @@ pub(crate) fn replace_file<T, E: From<std::io::Error>>(path: &std::path::Path, m
         unix::fs::{OpenOptionsExt, PermissionsExt},
     };
     std::fs::create_dir_all(folder_of(path))?;
-    let into = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(folder_of(path))?;
+    let into = olo_files::file::open_path(folder_of(path), libc::O_PATH | libc::O_DIRECTORY)?;
     let dir = PathBuf::from(format!("/proc/self/fd/{}", into.as_raw_fd()));
     // The destination may already use all the bytes allowed for a name.
     let name = path.file_name().unwrap_or_default();

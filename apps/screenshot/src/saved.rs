@@ -257,7 +257,7 @@ fn changed(path: &Path) -> io::Error {
 fn with_staged(path: &Path, id: FileId, publish: impl FnOnce(&Path, File) -> Result<File, Moved>) -> Result<File, Moved> {
     let dir = path.parent().ok_or_else(|| changed(path))?;
     let name = path.file_name().ok_or_else(|| changed(path))?;
-    let held = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+    let held = olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW)?;
     let md = held.metadata()?;
     if !md.is_file() || FileId::of_meta(&md) != id {
         return Err(changed(path).into());

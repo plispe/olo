@@ -8,7 +8,7 @@ use std::{
     io,
     os::unix::{
         ffi::{OsStrExt as _, OsStringExt as _},
-        fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _},
+        fs::{FileTypeExt as _, MetadataExt as _},
         net::{SocketAddr, UnixDatagram, UnixListener},
     },
     path::{Path, PathBuf},
@@ -235,7 +235,7 @@ struct SocketFile {
 
 impl SocketFile {
     fn open(path: &Path) -> io::Result<Self> {
-        let pin = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)?;
+        let pin = olo_files::file::open_path(path, libc::O_PATH | libc::O_NOFOLLOW)?;
         let meta = pin.metadata()?;
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(io::ErrorKind::AddrInUse.into());

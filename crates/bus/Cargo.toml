@@ -26,3 +26,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["async-io", "bus-impl", "blocking-api"] }
 olo-crash.workspace = true
+olo-files.workspace = true

@@ -610,7 +610,7 @@ fn walk_one(path: &Path, through: &Path, name: String, out: &mut Vec<Walked>, ca
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
-    let pinned = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(through)?;
+    let pinned = olo_files::file::open_path(through, libc::O_PATH | libc::O_NOFOLLOW)?;
     let m = pinned.metadata()?;
     let base = |kind, size| Walked { path: path.to_owned(), name: name.clone(), kind, size, metadata: m.clone() };
     let ft = m.file_type();

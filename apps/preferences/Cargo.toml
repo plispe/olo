@@ -48,6 +48,7 @@ olo-fido.workspace = true
 olo-greet = { path = "../../crates/greet" }
 olo-sync.workspace = true
 olo-complete.workspace = true
+olo-files.workspace = true
 serde.workspace = true
 # (`raw_value`: Backup keeps the numbers in a command shortcut as they are written.)
 serde_json = { workspace = true, features = ["raw_value"] }
