@@ -15,24 +15,33 @@ struct FileManager {
     reveal: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>,
 }
 
-/// The local paths among `uris` (`file://` URIs; others are left out).
+/// Each argument names one local file. Skip other schemes and malformed URIs.
 pub fn paths(uris: &[String]) -> Vec<PathBuf> {
-    uris.iter().flat_map(|u| olo_kit_base::files::uri_list_paths(u)).collect()
+    uris.iter().filter_map(|u| olo_xdg::open::file_uri_path(u)).collect()
+}
+
+impl FileManager {
+    fn show(&self, uris: &[String]) {
+        let local = paths(uris);
+        if !local.is_empty() {
+            (self.reveal)(local);
+        }
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
 impl FileManager {
     fn show_folders(&self, uris: Vec<String>, _startup_id: String) {
-        (self.reveal)(paths(&uris));
+        self.show(&uris);
     }
 
     fn show_items(&self, uris: Vec<String>, _startup_id: String) {
-        (self.reveal)(paths(&uris));
+        self.show(&uris);
     }
 
     /// (Tracker's Get Info is its folder window, the item selected.)
     fn show_item_properties(&self, uris: Vec<String>, _startup_id: String) {
-        (self.reveal)(paths(&uris));
+        self.show(&uris);
     }
 }
 
@@ -64,8 +73,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_files_only() {
-        let uris = vec!["file:///home/ben/Downloads/a%20b.pdf".to_owned(), "https://example.com/x".to_owned(), "file:///tmp".to_owned()];
-        assert_eq!(paths(&uris), vec![PathBuf::from("/home/ben/Downloads/a b.pdf"), PathBuf::from("/tmp")]);
+    fn file_manager_ignores_empty_requests_and_keeps_distinct_unix_names() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let (sent, received) = std::sync::mpsc::channel();
+        let manager = FileManager { reveal: Box::new(move |paths| sent.send(paths).unwrap()) };
+        manager.show_items(vec!["file://remote.invalid/file".into()], String::new());
+        manager.show_folders(Vec::new(), String::new());
+        manager.show_item_properties(vec!["file:///a%00b".into()], String::new());
+        manager.show_items(vec!["file:///notes%FF".into(), "file:///notes%EF%BF%BD".into()], String::new());
+        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"/notes\xff"));
+        assert_eq!(received.try_iter().collect::<Vec<_>>(), [vec![raw, PathBuf::from("/notes�")]]);
+    }
+
+    #[test]
+    fn reveal_skips_malformed_file_uris() {
+        let uris = ["file:///a%20b.pdf", "https://example.invalid/x", "file:///a%2", "file:///a%00b", "file:///a?b", "file:///a#b", "file://localhost/a%3fb%23c"].map(str::to_owned);
+        assert_eq!(paths(&uris), [PathBuf::from("/a b.pdf"), PathBuf::from("/a?b#c")]);
+    }
+
+    #[test]
+    fn reveal_accepts_one_local_uri_per_argument() {
+        let uris = [
+            "FILE:///a",
+            "file:/b ",
+            "file://other.invalid/c",
+            "rex://local/d",
+            "rex://host/e",
+            "armada://host/~/f",
+            "file:///g\nfile:///h",
+            "file:///i\rj",
+            "file:///k\r\n",
+            "file:///line%0Abreak",
+            "/plain",
+        ]
+        .map(str::to_owned);
+        assert_eq!(paths(&uris), ["/a", "/b ", "/line\nbreak"].map(PathBuf::from));
     }
 }

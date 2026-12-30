@@ -52,7 +52,7 @@ const DISPLAY_KEY_GAP_US: std::ops::RangeInclusive<u64> = 500..=1_500;
 pub enum Route {
     /// Not the row's: as any key.
     Pass,
-    /// First press or last release of an Alt or Super key, already mapped.
+    /// First press or last release of a modifier or Hyper key, already mapped.
     Modifier(u32),
     /// Taken (a release of a key acted on).
     Swallow,
@@ -109,6 +109,17 @@ impl Keyboards {
         !self.held.is_empty()
     }
 
+    /// Remote Desktop takes over the seat and may receive F7's releases.
+    /// A late P release still belongs to F7 until this keyboard presses
+    /// P again, even when another keyboard is holding P by then.
+    pub(crate) fn forget_modifiers(&mut self) {
+        self.modifiers.clear();
+        for held in self.held.values_mut() {
+            held.super_down = None;
+            held.taken_super = false;
+        }
+    }
+
     /// Release the seat keys that have no owner left after unplug.
     pub fn remove(&mut self, device: impl FnOnce() -> String) -> Vec<u32> {
         let device = device();
@@ -137,10 +148,11 @@ impl Keyboards {
         (!self.owns(sent)).then_some(sent)
     }
 
-    /// Remember Alt and Super as sent on press, even before the first
-    /// ASUS keyboard arrives. The swap setting can change before release.
+    /// Count the keyboards holding each modifier, including the keys
+    /// that can act as Hyper. Keep Alt and Super as sent on press, even
+    /// if the swap setting changes before release.
     pub fn route(&mut self, device: impl FnOnce() -> String, key: u32, pressed: bool, micros: u64, display_key: bool, as_sent: impl FnOnce(u32) -> u32) -> Route {
-        if matches!(key, 56 | 100 | 125 | 126) {
+        if olo_protocol::shortcuts::MODIFIER_KEYS.contains(&key) || olo_protocol::shortcuts::HyperKey::Menu.code() == Some(key) {
             let device = device();
             if key == KEY_LEFTMETA
                 && let Some(held) = self.held.get_mut(&device)
@@ -165,7 +177,7 @@ impl Keyboards {
             return if held { Route::Swallow } else { Route::Modifier(sent) };
         }
 
-        if self.held.is_empty() || !matches!(key, KEY_P | KEY_PROG1) {
+        if self.held.is_empty() || !matches!(key, KEY_P | KEY_PROG1 | KEY_CAMERA) {
             return Route::Pass;
         }
         let device = device();
@@ -176,6 +188,10 @@ impl Keyboards {
                 held.taken_p = true;
                 held.taken_super = true;
                 Route::Display { release: self.release(&device, KEY_LEFTMETA) }
+            }
+            (KEY_P, true) => {
+                held.taken_p = false;
+                Route::Pass
             }
             (KEY_P, false) if std::mem::take(&mut held.taken_p) => Route::Swallow,
             (KEY_PROG1, true) => {
@@ -254,6 +270,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_desktop_can_take_over_while_f7_is_down() {
+        let f7 = [("event5", KEY_LEFTMETA, true, 0), ("event5", KEY_P, true, 1000)];
+        let p = [("event5", KEY_P, true, 5000), ("event5", KEY_P, false, 8000)];
+        // The firmware can release P during the remote session or after it ends.
+        for released_remotely in [true, false] {
+            let mut k = px13();
+            assert_eq!(typed(&mut k, &f7, |key| key).1, ["display"]);
+            k.forget_modifiers();
+            let external = |pressed| [("event26", KEY_P, pressed, 3000)];
+            assert_eq!(typed(&mut k, &external(true), |key| key).0, [(KEY_P, true)]);
+            if !released_remotely {
+                assert!(typed(&mut k, &[("event5", KEY_P, false, 3100)], |key| key).0.is_empty(), "the firmware released another keyboard's P");
+            }
+            assert_eq!(typed(&mut k, &external(false), |key| key).0, [(KEY_P, false)]);
+            assert_eq!(typed(&mut k, &p, |key| key).0, [(KEY_P, true), (KEY_P, false)]);
+        }
+    }
+
+    #[test]
+    fn a_fresh_p_keeps_its_release_if_the_firmware_lost_one() {
+        let mut k = px13();
+        let f7 = [("event5", KEY_LEFTMETA, true, 0), ("event5", KEY_P, true, 1000), ("event5", KEY_LEFTMETA, false, 2000)];
+        assert_eq!(typed(&mut k, &f7, |key| key).1, ["display"]);
+        let p = [("event5", KEY_P, true, 5000), ("event5", KEY_P, false, 8000)];
+        assert_eq!(typed(&mut k, &p, |key| key).0, [(KEY_P, true), (KEY_P, false)]);
+    }
+
+    #[test]
+    fn only_the_asus_camera_key_is_taken() {
+        let mut k = px13();
+        let tap = |device| [(device, KEY_CAMERA, true, 0), (device, KEY_CAMERA, false, 1000)];
+        assert_eq!(typed_with(&mut k, &tap("event5"), false, |key| key), (vec![], vec!["camera"]));
+        assert_eq!(typed_with(&mut k, &tap("event26"), false, |key| key), (vec![(KEY_CAMERA, true), (KEY_CAMERA, false)], vec![]));
+    }
+
+    #[test]
     fn unplug_after_a_swap_releases_a_shared_modifier_once() {
         let mut k = px13();
         typed(&mut k, &[("event26", KEY_LEFTALT, true, 0)], |key| key);
@@ -303,7 +355,8 @@ mod tests {
     /// while it is off.
     #[test]
     fn the_display_key_is_the_persons_to_turn_on_and_only_for_its_own_gap() {
-        let chord = |gap_us: u64| [("event5", KEY_LEFTMETA, true, 5_000_000), ("event5", KEY_P, true, 5_000_000 + gap_us), ("event5", KEY_P, false, 5_150_000), ("event5", KEY_LEFTMETA, false, 5_200_000)];
+        let chord =
+            |gap_us: u64| [("event5", KEY_LEFTMETA, true, 5_000_000), ("event5", KEY_P, true, 5_000_000 + gap_us), ("event5", KEY_P, false, 5_150_000), ("event5", KEY_LEFTMETA, false, 5_200_000)];
         let typed_as_is = (vec![(KEY_LEFTMETA, true), (KEY_P, true), (KEY_P, false), (KEY_LEFTMETA, false)], vec![]);
         for gap in [500, 800, 1_000, 1_500] {
             assert_eq!(typed_with(&mut px13(), &chord(gap), false, |k| k), typed_as_is, "off: F7 ({gap} µs) is Super+P");
@@ -388,7 +441,11 @@ mod tests {
                 };
                 for out in self.keymap.feed(key, pressed, self.now, opts, Focus::Olo) {
                     if let Out::Key(k, down) = out {
-                        if down { self.down.insert(k) } else { self.down.remove(&k) };
+                        if down {
+                            self.down.insert(k)
+                        } else {
+                            self.down.remove(&k)
+                        };
                     }
                 }
             }

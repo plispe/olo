@@ -65,7 +65,7 @@ pub struct Fields {
 
 /// How far what follows a setting (a check box or a radio button and its
 /// note) is under the note (`add`).
-const SETTING_GAP: f32 = 14.0;
+pub const SETTING_GAP: f32 = 14.0;
 
 /// How far apart two columns of boxes are: 20 points, wider than the
 /// boxes' 16 from the window's edge or a tab view's frame, so the gutter
@@ -74,6 +74,20 @@ const SETTING_GAP: f32 = 14.0;
 /// looks at Touchpad & Mouse, 2026-11-26; CLAUDE.md's design lessons: "Use
 /// ≥20 pt gutters in two-column tiling layouts").
 pub const COLUMN_GAP: f32 = 20.0;
+
+/// Error text on a Preferences panel.
+pub(super) fn problem_ink() -> olo_kit::Hsla {
+    let p = olo_kit::theme::palette();
+    olo_kit::style::failure_ink(&p, p.panel_background)
+}
+
+/// A section's Reset where it isn't its probes' to say
+/// ([`Ui::settings_section_with_reset`]).
+#[derive(Clone, Copy)]
+struct OwnReset {
+    shows: bool,
+    back: fn(&mut Settings),
+}
 
 pub struct Ui<'a, 'b, 'c> {
     pub cx: &'a mut Cx<'b, 'c, PanelView>,
@@ -194,7 +208,7 @@ impl<'a, 'b, 'c> Ui<'a, 'b, 'c> {
     /// control's label, else its box's title), and (with `run`, for a
     /// slider or a field) the run it's part of.
     fn step(&self, label: Option<&str>, run: bool) -> (String, String) {
-        let label = label.map(|l| l.trim().trim_end_matches(':').trim().to_owned()).filter(|l| !l.is_empty());
+        let label = label.map(|l| olo_kit::words::label_name(l.trim_start())).filter(|l| !l.is_empty());
         let name = match (&label, self.titles.iter().rev().find(|t| !t.is_empty())) {
             (Some(l), _) => format!("“{l}”"),
             (None, Some(t)) => format!("“{t}”"),
@@ -290,14 +304,34 @@ impl<'a, 'b, 'c> Ui<'a, 'b, 'c> {
 
     /// A ruled heading with the same Undo and Reset behavior as a box.
     pub fn settings_section(&mut self, title: &'static str, build: impl FnOnce(&mut Self)) {
+        self.section(title, None, build);
+    }
+
+    /// [`Ui::settings_section`] with a Reset of its own, there while
+    /// `resets`: for settings whose defaults aren't Olo's, or that change
+    /// others as they are set, which a box's probes would take for its own.
+    pub fn settings_section_with_reset(&mut self, title: &'static str, resets: bool, back: fn(&mut Settings), build: impl FnOnce(&mut Self)) {
+        self.section(title, Some(OwnReset { shows: resets, back }), build);
+    }
+
+    fn section(&mut self, title: &'static str, own: Option<OwnReset>, build: impl FnOnce(&mut Self)) {
         use olo_kit::widgets::{TextButton, heading, separator};
 
         let (items, probes) = self.group_items(title, build);
+        let resets = own.map_or_else(|| changed(&probes), |own| own.shows);
         let title_text = olo_kit::words::of(title);
-        let mut row = div().flex().flex_row().items_center().gap(px(m::STACK)).child(heading(title_text.clone())).child(div().flex_1().min_w_0().child(separator()));
-        if self.enabled && (changed(&probes) || every_reset() && !probes.is_empty()) {
+        // (As tall as its Reset link, shown or not: the link came with the
+        // first change in the box and pushed all below it 4 points down,
+        // under the pointer that made the change.)
+        let mut row = div().flex().flex_row().items_center().min_h(px(m::SMALL_BUTTON_HEIGHT)).gap(px(m::STACK)).child(heading(title_text.clone())).child(div().flex_1().min_w_0().child(separator()));
+        if self.enabled && (resets || every_reset()) && !probes.is_empty() {
             let name = olo_kit::tr!("Reset of “{}”", title_text);
-            row = row.child(TextButton::new("Reset").id(format!("reset-{title}")).on_click(move |_, _| prefs().edit_as("", &name, |s| reset(s, &probes))));
+            row = row.child(TextButton::new("Reset").id(format!("reset-{title}")).on_click(move |_, _| {
+                prefs().edit_as("", &name, |s| match own {
+                    Some(own) => (own.back)(s),
+                    None => reset(s, &probes),
+                })
+            }));
         }
         self.add(div().relative().flex().flex_col().gap(px(m::STACK)).child(crate::security::section_group(title)).child(row).children(items));
     }
@@ -379,8 +413,11 @@ impl<'a, 'b, 'c> Ui<'a, 'b, 'c> {
     }
 
     pub fn label(&mut self, text: impl Into<SharedString>) {
-        let enabled = self.enabled;
-        self.add(StringView::new(text).dim(!enabled));
+        let mut words = StringView::new(text);
+        if !self.enabled {
+            words = words.color(olo_kit::style::disabled_text(&olo_kit::theme::palette()));
+        }
+        self.add(words);
     }
 
     /// What `build` adds, set in under a check box by as much as its
@@ -428,7 +465,7 @@ impl<'a, 'b, 'c> Ui<'a, 'b, 'c> {
         let set_in = if under_mark { m::MARK_SIZE + m::MARK_GAP } else { 0.0 };
         let mut words = match (self.enabled, problem) {
             (false, _) => StringView::new(text).color(olo_kit::style::disabled_text(&olo_kit::theme::palette())),
-            (true, true) => StringView::new(text).color(olo_kit::style::c(olo_kit::theme::palette().failure)),
+            (true, true) => StringView::new(text).color(problem_ink()),
             (true, false) => StringView::new(text).dim(true),
         };
         if self.small_notes {
@@ -484,9 +521,8 @@ impl<'a, 'b, 'c> Ui<'a, 'b, 'c> {
         self.slider_with_probe(id, value, range, with, move |s| probe(s, value), move |s, v| set(s, v));
     }
 
-    /// The saved value may differ from the slider's position (a stepped
-    /// slider shows a lock time below the saver's start as the start).
-    /// Reset probes the saved value.
+    /// The saved value isn't the slider's position where the slider goes by
+    /// steps of its own. Reset probes the saved value.
     pub fn slider_with_probe(
         &mut self,
         id: &str,

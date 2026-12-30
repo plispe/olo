@@ -148,9 +148,34 @@ impl Update {
     }
 }
 
+/// A child forked during installation can still hold a copy of this
+/// directory until exec. Release our flock when the writer finishes.
+pub(super) struct InstallLock(File);
+
+impl InstallLock {
+    pub(super) fn take(dir: File) -> Result<Self, TryLockError> {
+        dir.try_lock()?;
+        Ok(Self(dir))
+    }
+}
+
+impl std::ops::Deref for InstallLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Keep the lock older installers use even when cleanup cannot proceed.
 pub(super) struct Pending {
-    releases: File,
+    releases: InstallLock,
     update: io::Result<Option<Update>>,
 }
 
@@ -172,8 +197,8 @@ pub(super) fn begin(olo: &Path, share: &File, version: &str) -> Result<Option<Pe
     let browser = create_owned_dir(share, "Browser").map_err(err)?;
     let engine = create_owned_dir(&browser, "Engine").map_err(err)?;
     let releases = create_owned_dir(&engine, "Releases").map_err(err)?;
-    match releases.try_lock() {
-        Ok(()) => {
+    match InstallLock::take(releases) {
+        Ok(releases) => {
             let update = Update::prepare(olo, share, version, &releases);
             Ok(Some(Pending { releases, update }))
         }
@@ -220,14 +245,13 @@ impl Group {
 
 impl Update {
     fn clean(&self, share: &File, releases: &File, record: &Value, report: &mut Report) -> io::Result<()> {
-        let engine = directory(share, "Browser/Engine")?;
         // Standalone activation holds this lock while replacing Current.
-        engine.try_lock()?;
+        let engine = InstallLock::take(directory(share, "Browser/Engine")?)?;
         let versions = directory(&engine, "Versions")?;
         still_here(&engine, "Releases", releases)?;
         require(contents(share, "release.json", 65536)? == record.to_string().as_bytes())?;
         require(contents(share, "version", 256)? == format!("{}\n", self.installed.version).as_bytes())?;
-        let current = match fs::readlinkat(&engine, "Current", Vec::new()) {
+        let current = match fs::readlinkat(&engine.0, "Current", Vec::new()) {
             Ok(link) => Some(link.to_str().ok().and_then(|s| s.strip_prefix("Versions/")).filter(|s| digest_name(s)).ok_or(ErrorKind::InvalidData)?.to_owned()),
             Err(Errno::NOENT) => None,
             Err(e) => return Err(e.into()),
@@ -303,9 +327,8 @@ impl Update {
 }
 
 fn retire(engine: &File, releases: &File, versions: &File, digest: &str, receipts: &Group, bytes: &mut u64) -> io::Result<()> {
-    let set = directory(versions, digest)?;
-    set.try_lock()?;
-    let plan = Directory::check(set, digest)?;
+    let set = InstallLock::take(directory(versions, digest)?)?;
+    let plan = Directory::check(set.try_clone()?, digest)?;
     still_here(engine, "Versions", versions)?;
     still_here(engine, "Releases", releases)?;
     receipts.check(releases)?;
@@ -317,7 +340,16 @@ fn retire(engine: &File, releases: &File, versions: &File, digest: &str, receipt
 #[derive(Deserialize)]
 struct Manifest {
     format: u32,
+    #[serde(default)]
+    backends: Vec<Backend>,
     files: BTreeMap<String, Artifact>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "id", rename_all = "lowercase")]
+enum Backend {
+    Ladybird,
+    Chromium,
 }
 
 #[derive(Deserialize)]
@@ -332,8 +364,22 @@ fn sha256(body: &[u8]) -> String {
 fn manifest(root: &File, digest: &str) -> io::Result<BTreeMap<String, Artifact>> {
     let body = contents(root, "Browser.json", 4 * 1024 * 1024)?;
     require(sha256(&body) == digest)?;
-    let Manifest { format, mut files } = serde_json::from_slice(&body)?;
-    require(format == 1 && files.len() <= 16384 && ["bin/olo-browser", "bin/olo-browser-engine", "libexec/ladybird-hub"].iter().all(|name| files.contains_key(*name)))?;
+    let Manifest { format, backends, mut files } = serde_json::from_slice(&body)?;
+    require(files.len() <= 16384 && files.contains_key("bin/olo-browser"))?;
+    // Match the workers in the inventory even if an interrupted cleanup
+    // already removed them from disk. Leave unfamiliar sets alone.
+    let (ladybird, chromium) = match (format, backends.as_slice()) {
+        (1, []) => (true, false),
+        (2, [Backend::Chromium]) => (false, true),
+        (2, [Backend::Ladybird, Backend::Chromium]) => (true, true),
+        _ => return Err(ErrorKind::InvalidData.into()),
+    };
+    for name in ["bin/olo-browser-engine", "libexec/ladybird-hub"] {
+        require(files.contains_key(name) == ladybird)?;
+    }
+    for name in ["lib/chromium/olo-browser-engine", "lib/chromium/olo-cef", "lib/chromium/libolo-chromium.so", "lib/chromium/libcef.so"] {
+        require(files.contains_key(name) == chromium)?;
+    }
     require(files.insert("Browser.json".into(), Artifact { size: body.len() as u64 }).is_none())?;
     require(files.insert("Browser.sig".into(), Artifact { size: 64 }).is_none())?;
     Ok(files)
@@ -419,16 +465,32 @@ mod tests {
     use crate::{place, place_files, place_prefix};
     use std::{fs, os::unix::fs::symlink, path::PathBuf};
 
-    // Two Olo versions can ship the same set. Only the engine label
-    // changes the inventory and thus its directory name.
+    // Two Olo versions can ship the same set. The receipt names the
+    // digest of the inventory, which is independent of the Olo version.
     fn release(home: &Path, version: &str, label: &str) -> (PathBuf, PathBuf) {
+        release_with_backends(home, version, label, &[])
+    }
+
+    fn release_with_backends(home: &Path, version: &str, label: &str, backends: &[&str]) -> (PathBuf, PathBuf) {
         let source = home.join(version);
         let engine = source.join(ENGINE);
+        let mut names = vec!["bin/olo-browser"];
+        if backends.is_empty() || backends.contains(&"ladybird") {
+            names.extend(["bin/olo-browser-engine", "libexec/ladybird-hub"]);
+        }
+        if backends.contains(&"chromium") {
+            names.extend(["lib/chromium/olo-browser-engine", "lib/chromium/olo-cef", "lib/chromium/libolo-chromium.so", "lib/chromium/libcef.so"]);
+        }
         let mut files = BTreeMap::new();
-        for name in ["bin/olo-browser", "bin/olo-browser-engine", "libexec/ladybird-hub"] {
+        for name in names {
             files.insert(name, serde_json::json!({"size": label.len(), "sha256": sha256(label.as_bytes()), "executable": true}));
         }
-        let body = serde_json::to_vec(&serde_json::json!({"format": 1, "files": files})).unwrap();
+        let mut manifest = serde_json::json!({"format": 1, "files": files});
+        if !backends.is_empty() {
+            manifest["format"] = 2.into();
+            manifest["backends"] = backends.iter().map(|id| serde_json::json!({"id": id, "version": label, "revision": label, "protocol": label})).collect();
+        }
+        let body = serde_json::to_vec(&manifest).unwrap();
         let digest = sha256(&body);
         let dir = engine.join("Versions").join(&digest);
         for name in files.keys() {
@@ -469,8 +531,11 @@ mod tests {
         assert_eq!(other, Err(PlacementError::Busy.into()));
         assert!(!copied);
         assert!(first_set.exists() && !second_set.exists());
+        // A sibling can fork while Setup still holds the legacy writer lock.
+        let _inherited = pending.browser.as_ref().unwrap().releases.try_clone().unwrap();
         pending.record_install(None).unwrap();
         legacy.try_lock().unwrap();
+        legacy.unlock().unwrap();
         drop(legacy);
         assert_eq!(fs::read_to_string(prefix.join("share/olo/version")).unwrap(), "1\n");
         let record: Value = serde_json::from_slice(&fs::read(prefix.join("share/olo/release.json")).unwrap()).unwrap();
@@ -512,6 +577,7 @@ mod tests {
 
         drop(pending);
         releases.try_lock().unwrap();
+        releases.unlock().unwrap();
         drop(releases);
         place_prefix(&second, &prefix, &[], None, &mut |_, _| {}).unwrap();
         assert_eq!(crate::installed_in(&prefix).version.as_deref(), Some("2"));
@@ -559,8 +625,8 @@ mod tests {
         let home = scratch.path();
         let prefix = home.join(".local");
         let (first, a) = release(home, "1", "early");
-        let (second, b) = release(home, "2", "middle");
-        let (third, c) = release(home, "3", "latest");
+        let (second, b) = release_with_backends(home, "2", "middle", &["ladybird", "chromium"]);
+        let (third, c) = release_with_backends(home, "3", "latest", &["chromium"]);
         let receipts = prefix.join(ENGINE).join("Releases");
         place(&first, home, &mut |_, _| {}).unwrap();
         fs::remove_file(prefix.join("share/olo/release.json")).unwrap();
@@ -571,6 +637,8 @@ mod tests {
         assert!(a.exists() && b.exists());
         let pending = place_files(&third, home, &mut |_, _| {}).unwrap();
         assert!(matches!(place_files(&first, home, &mut |_, _| {}), Err(PlacementError::Busy)));
+        // Model a child that has inherited the installation directory but has yet to exec.
+        let _inherited = pending.share_lock.try_clone().unwrap();
         drop(pending);
         assert_eq!(crate::installed_in(&prefix).version.as_deref(), Some("2"));
         assert!(a.exists() && receipts.join("1").exists());
@@ -579,11 +647,13 @@ mod tests {
         window.try_lock_shared().unwrap();
         upgrade(&third);
         assert!(a.join("bin/olo-browser-engine").exists() && receipts.join("1").exists());
+        window.unlock().unwrap();
         drop(window);
         let activation = File::open(prefix.join(ENGINE)).unwrap();
         activation.try_lock().unwrap();
         upgrade(&third);
         assert!(a.exists());
+        activation.unlock().unwrap();
         drop(activation);
         place(&third, home, &mut |_, _| {}).unwrap();
         assert!(!a.exists() && !receipts.join("1").exists());
@@ -595,6 +665,24 @@ mod tests {
         upgrade(&first);
         assert!(a.exists() && b.exists() && !c.exists());
         assert!(receipts.join("1").exists() && receipts.join("2").exists() && !receipts.join("3").exists());
+        upgrade(&third);
+        assert!(a.exists() && !b.exists() && c.join("lib/chromium/olo-browser-engine").exists());
+    }
+
+    #[test]
+    fn cleanup_preserves_a_set_with_an_unrecognized_backend() {
+        let scratch = crate::test_dir::new("upgrade-");
+        let home = scratch.path();
+        let (first, a) = release_with_backends(home, "1", "early", &["ladybird", "chromium", "other"]);
+        let (second, b) = release(home, "2", "middle");
+        let (third, _) = release_with_backends(home, "8", "latest", &["ladybird", "chromium"]);
+        let (fourth, _) = release(home, "9", "last");
+        for source in [&first, &second, &third, &fourth] {
+            place(source, home, &mut |_, _| {}).unwrap();
+        }
+        assert!(!b.exists());
+        assert!(home.join(".local").join(ENGINE).join("Releases/1").exists());
+        assert!(a.join("Browser.sig").exists() && a.join("lib/chromium/olo-cef").exists() && a.join("libexec/ladybird-hub").exists());
     }
 
     #[test]
@@ -612,6 +700,7 @@ mod tests {
         for source in [&second, &third, &fourth] {
             place(source, home, &mut |_, _| {}).unwrap();
         }
+        activation.unlock().unwrap();
         drop(activation);
 
         // One removal stopped inside libexec, another before rmdir.

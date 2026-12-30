@@ -27,6 +27,7 @@ use crate::{
     Bounds, Elastic, FrameRegion, FrameStats, ImeInput, Pixels, PlatformAtlas, PlatformInput, PlatformWindow, Point, RequestFrameOptions, ScaledPixels, Scene, ScrollWheelEvent, Size, TextRendering,
     TouchPhase, WindowId, point, px, size,
 };
+use crate::{bounds_tree::Extent, platform::WheelPass};
 
 /// What a view drew, kept: its display list. Made on the window's
 /// looper, read by the display thread; never changed once made (a view
@@ -34,7 +35,19 @@ use crate::{
 pub(crate) struct Recording {
     pub(crate) scene: Scene,
     /// What it painted reaches, where it was painted.
-    pub(crate) bounds: Bounds<ScaledPixels>,
+    pub(crate) bounds: Extent<ScaledPixels>,
+}
+
+impl Recording {
+    pub(crate) fn at(&self, by: Point<ScaledPixels>) -> Extent<ScaledPixels> {
+        if by == Point::default() { self.bounds } else { self.scene.extent_at(by) }
+    }
+
+    /// A thin mark can have coincident edges until its layer moves.
+    /// In that case the stage checks the clip after applying the scroll.
+    pub(crate) fn shows(&self, by: Point<ScaledPixels>, clip: Option<Bounds<ScaledPixels>>) -> bool {
+        clip.is_none_or(|bounds| !bounds.is_empty() && (self.scene.needs_placement() || !self.at(by).clipped(&bounds).is_empty()))
+    }
 }
 
 /// A recording's place in a frame.
@@ -44,8 +57,9 @@ pub(crate) struct Item {
     /// How far it is from where it was painted (whole device pixels),
     /// before its layer's scrolling.
     pub(crate) by: Point<ScaledPixels>,
-    /// What holds it clips it to this, in its layer's own coordinates.
-    pub(crate) clip: Bounds<ScaledPixels>,
+    /// A clip in the layer's own coordinates. Without one, only the
+    /// viewport clips the drawing, wherever the layer has scrolled.
+    pub(crate) clip: Option<Bounds<ScaledPixels>>,
     /// Which layer it scrolls with (an index into the commit's layers).
     pub(crate) layer: u32,
 }
@@ -55,9 +69,18 @@ impl Item {
         Arc::ptr_eq(&self.list, &other.list) && self.by == other.by && self.clip == other.clip && self.layer == other.layer
     }
 
+    // Combine the two whole-pixel moves before translating a fractional
+    // drawing. A distant row's offset can cancel its layer's scroll.
+    fn placement(&self, places: &[(Point<ScaledPixels>, Bounds<ScaledPixels>)]) -> (Point<ScaledPixels>, Bounds<ScaledPixels>) {
+        let (shift, layer_clip) = places.get(self.layer as usize).copied().unwrap_or(places[0]);
+        let clip = self.clip.map_or(layer_clip, |b| Bounds { origin: b.origin + shift, size: b.size }.intersect(&layer_clip));
+        (self.by + shift, clip)
+    }
+
     /// What shows of it, in its layer's coordinates.
     fn shown(&self) -> Bounds<ScaledPixels> {
-        Bounds { origin: self.list.bounds.origin + self.by, size: self.list.bounds.size }.intersect(&self.clip)
+        let reach = self.list.at(self.by);
+        self.clip.map_or(reach, |b| reach.clipped(&b)).bounds()
     }
 }
 
@@ -67,6 +90,7 @@ impl Item {
 /// got to).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Layer {
+    pub(crate) rows: Option<Arc<crate::scroll::Rows>>,
     /// The same from commit to commit for the same scroller (0: the
     /// window itself, which doesn't scroll).
     pub(crate) id: u64,
@@ -89,6 +113,12 @@ pub(crate) struct Layer {
     /// The looper moved it (a view scrolled to, a scroll bar dragged)
     /// since it last said: otherwise the display thread's own stands.
     pub(crate) set: bool,
+    /// Something raised in what scrolls (`InteractiveElement::raised`): it
+    /// moves with its parent and scrolls nothing itself (its id is 0), and
+    /// `viewport`, the window, is where that is, whatever its parent shows.
+    pub(crate) raised: bool,
+    /// A raised descendant that moves with this layer. Zero if none.
+    pub(crate) raised_child: u32,
 }
 
 /// Where the wheel means something, in painting order (the last one
@@ -182,7 +212,7 @@ pub(crate) struct Commit {
     /// frame starts.
     pub(crate) animating: bool,
     /// Where other programs' pictures show (`Painter::place_external`).
-    pub(crate) externals: Vec<(u64, Bounds<Pixels>)>,
+    pub(crate) externals: Vec<crate::ExternalPlacement>,
     /// Where what scrolls itself was as it drew
     /// (`Painter::note_scroll`), for the frames' marks.
     pub(crate) noted: Vec<[f32; 4]>,
@@ -207,8 +237,8 @@ pub(crate) enum WindowEvent {
     /// right Ctrl (app_server's ⌘) was held as it was made, which by the
     /// time the looper takes it may no longer be so
     /// (`right_control_held`).
-    /// The last field identifies the physical key on a Wayland keyboard.
-    Input(PlatformInput, u64, bool, Option<u32>),
+    /// A Wayland key also carries its position and Alt composition choice.
+    Input(PlatformInput, u64, bool, Option<crate::platform::PhysicalKey>),
     Ime(ImeInput),
     /// An offscreen window drew a frame, read back, or couldn't
     /// (`crate::WindowKind::Offscreen`).
@@ -260,6 +290,10 @@ pub struct WindowState {
     /// or a scratchpad window put away (xdg_toplevel's `suspended`). Not
     /// a way of holding its size.
     pub hidden: bool,
+    /// Its keys are its own, Olo's shortcuts among them
+    /// ([`crate::WindowCx::set_keyboard_capture`]). Not a way of holding
+    /// its size either.
+    pub captures_keyboard: bool,
 }
 
 impl WindowState {
@@ -340,6 +374,10 @@ pub(crate) struct FramePace {
     /// Number of the last input that needs the targets in the current
     /// layout. The stage sets it before posting to the window's looper.
     pub(crate) targeted: AtomicU64,
+    /// A press, release or drop still belongs to the displayed targets
+    /// when it arrives during a deferred draw. Wheel and pinch input
+    /// must leave that draw a chance to run.
+    pub(crate) last_action: AtomicU64,
 }
 
 /// How long a new size waits for the looper to lay out for it before
@@ -375,6 +413,8 @@ enum Wheel {
 
 #[derive(Default)]
 struct Showing {
+    row_wheel: bool,
+    carry: Option<(u64, f32)>,
     commit: Option<Commit>,
     scrollers: FxHashMap<u64, Scroller>,
     /// Damage since the last attempt to draw.
@@ -472,7 +512,7 @@ pub(crate) struct Stage {
     /// allocation a move).
     places: RefCell<Vec<(Point<ScaledPixels>, Bounds<ScaledPixels>)>>,
     /// Where the scrollers are, not yet taken by the looper.
-    scrolled: Latest<Vec<ScrollReport>>,
+    scrolled: RefCell<Option<Latest<Vec<ScrollReport>>>>,
     /// How app_server held the window, as the looper was last told.
     state: Cell<WindowState>,
     closed: Cell<bool>,
@@ -542,7 +582,7 @@ impl Stage {
             inside: RefCell::new(None),
             pointer,
             places: RefCell::default(),
-            scrolled: Latest::new(),
+            scrolled: RefCell::new(None),
             state: Cell::new(WindowState::default()),
             closed: Cell::new(false),
             pace,
@@ -779,11 +819,15 @@ impl Stage {
         matters
     }
 
-    fn input(&self, input: PlatformInput, keycode: Option<u32>) {
+    fn input(&self, input: PlatformInput, keycode: Option<crate::platform::PhysicalKey>) {
         let id = self.id;
         // (This thread heard the keys: as they are now is as they were
         // when this was made.)
-        let command = crate::platform::right_control_now();
+        // Command may already have been held when the window received
+        // keyboard focus. Use the compositor's matching press in that
+        // case. A repeat still follows the current modifier state.
+        let command = crate::platform::right_control_now()
+            || (keycode.is_some_and(|key| key.terminal_command.is_some()) && matches!(&input, PlatformInput::KeyDown(event) if !event.is_held && event.keystroke.modifiers.control));
         match input {
             PlatformInput::MouseMove(ref event) => {
                 // A move with no button held where none matters: kept
@@ -806,7 +850,7 @@ impl Stage {
             // scrolls is the looper's (something takes the wheel
             // itself).
             PlatformInput::ScrollWheel(event) => {
-                let whose = self.scroll(&event);
+                let whose = self.scroll(&event, WheelPass::Input);
                 // (Nothing under the pointer scrolls or takes the wheel:
                 // nobody is told. Its end is, though: what took the steps
                 // before the pointer left it waits for that.)
@@ -834,35 +878,40 @@ impl Stage {
         }
     }
 
-    fn send_input(&self, input: PlatformInput, command: bool, keycode: Option<u32>) {
+    fn send_input(&self, input: PlatformInput, command: bool, keycode: Option<crate::platform::PhysicalKey>) {
         use crate::FileDropEvent;
         self.break_motion();
         let number = self.input_sent();
         // Hover and drag previews follow whatever moves under the pointer.
         // An action belongs to what was there when it arrived.
-        if matches!(
+        let action = matches!(
             input,
-            PlatformInput::MouseDown(_)
-                | PlatformInput::MouseUp(_)
-                | PlatformInput::ScrollWheel(_)
-                | PlatformInput::Pinch(_)
-                | PlatformInput::FileDrop(FileDropEvent::Submit { .. } | FileDropEvent::Contents { .. } | FileDropEvent::Dropped(_))
-        ) {
+            PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_) | PlatformInput::FileDrop(FileDropEvent::Submit { .. } | FileDropEvent::Contents { .. } | FileDropEvent::Dropped(_))
+        );
+        if action {
+            // A queued press, release or drop must see the scroll position
+            // it arrived at. Later turns go in a new slot behind it.
+            self.scrolled.borrow_mut().take();
+            self.pace.last_action.store(number, Ordering::Release);
+        }
+        if action || matches!(input, PlatformInput::ScrollWheel(_) | PlatformInput::Pinch(_)) {
             self.pace.targeted.store(number, Ordering::Release);
         }
         self.link.send(WindowEvent::Input(input, number, command, keycode));
     }
 
-    /// Scrolls what's under the pointer, if something there scrolls;
-    /// else says whose the wheel is.
-    fn scroll(&self, event: &ScrollWheelEvent) -> Wheel {
+    /// Offer a full turn to the row scroller under the pointer. Other
+    /// targets wait for the platform's ordinary input and eased steps.
+    fn scroll(&self, event: &ScrollWheelEvent, pass: WheelPass) -> Wheel {
         let mut showing = self.showing.borrow_mut();
         let showing = &mut *showing;
         let Some(commit) = &showing.commit else { return Wheel::Nobody };
         let scale = commit.scale;
-        let places = layer_places(&commit.layers, &showing.scrollers, scale);
+        let mut places = self.places.borrow_mut();
+        layer_places_into(&commit.layers, &showing.scrollers, scale, &mut places);
         let mut moved: Option<Bounds<ScaledPixels>> = None;
         let mut whose = Wheel::Nobody;
+        let carry = if matches!(pass, WheelPass::Turn | WheelPass::Points | WheelPass::Detents) || event.kind != crate::ScrollKind::Wheel { showing.carry.take() } else { None };
         if matches!(event.touch_phase, TouchPhase::Ended) {
             // The fingers lifted, or the glide stopped: every end they
             // held lets go. (The looper hears too: what takes the wheel
@@ -870,7 +919,8 @@ impl Stage {
             for (i, layer) in commit.layers.iter().enumerate().skip(1) {
                 let Some(scroller) = showing.scrollers.get_mut(&layer.id) else { continue };
                 if scroller.elastic.scroll(&mut scroller.offset, Point::default(), event.kind, event.touch_phase) {
-                    moved = Some(moved.map_or(places[i].1, |m| m.union(&places[i].1)));
+                    let here = moves_in(&commit.layers, &places, i);
+                    moved = Some(moved.map_or(here, |m| m.union(&here)));
                 }
             }
         } else {
@@ -912,9 +962,34 @@ impl Stage {
                 if !room && !scroller.elastic.stretched() {
                     continue;
                 }
+                if pass != WheelPass::Input {
+                    if delta.y == px(0.) || d.y == px(0.) {
+                        return Wheel::Nobody;
+                    }
+                    let px_count = |v: Pixels| (v.0 * scale).round() as i32;
+                    let (view, end) = (px_count(layer.view.height), px_count(layer.max.height));
+                    let Some(rows) = layer.rows.as_ref().filter(|r| r.valid(view, end)) else { return Wheel::Nobody };
+                    if pass == WheelPass::Probe {
+                        return Wheel::Here;
+                    }
+                    let mut partial = carry.filter(|(id, _)| *id == layer.id).map_or(0., |(_, v)| v);
+                    let at = px_count(-scroller.offset.y);
+                    let stop = match pass {
+                        WheelPass::Points => rows.points(&mut partial, at, -d.y.0, view, end, scale),
+                        WheelPass::Detents => {
+                            partial = 0.;
+                            rows.detents(at, -d.y.0, view, end, scale)
+                        }
+                        _ => rows.turn(&mut partial, at, -d.y.0, view, end, scale),
+                    };
+                    if partial != 0. {
+                        showing.carry = Some((layer.id, partial));
+                    }
+                    d.y = if stop == at { px(0.) } else { px(-(stop as f32) / scale) - scroller.offset.y };
+                }
                 whose = Wheel::Here;
                 if scroller.elastic.scroll(&mut scroller.offset, d, event.kind, event.touch_phase) {
-                    moved = Some(places[index as usize].1);
+                    moved = Some(moves_in(&commit.layers, &places, index as usize));
                 }
                 break;
             }
@@ -931,7 +1006,7 @@ impl Stage {
     fn report(&self, scrollers: &FxHashMap<u64, Scroller>) {
         let report: Vec<ScrollReport> = scrollers.iter().map(|(id, s)| (*id, s.offset, s.shown_now(), s.epoch)).collect();
         let id = self.id;
-        self.scrolled.put(&self.link.looper, report, move |looper, report| crate::window::deliver(looper, id, WindowEvent::Scrolled(report)));
+        self.scrolled.borrow_mut().get_or_insert_with(Latest::new).put(&self.link.looper, report, move |looper, report| crate::window::deliver(looper, id, WindowEvent::Scrolled(report)));
     }
 
     /// Tells the looper how app_server holds the window, if that
@@ -941,7 +1016,8 @@ impl Stage {
         // next.)
         let Ok(window) = self.window.try_borrow() else { return };
         let Some(window) = window.as_ref() else { return };
-        let state = WindowState { maximized: window.is_maximized(), fullscreen: window.is_fullscreen(), tiling: window.tiling(), hidden: window.is_suspended() };
+        let state =
+            WindowState { maximized: window.is_maximized(), fullscreen: window.is_fullscreen(), tiling: window.tiling(), hidden: window.is_suspended(), captures_keyboard: window.captures_keyboard() };
         if self.state.replace(state) != state {
             self.link.send(WindowEvent::State(state));
         }
@@ -963,7 +1039,7 @@ impl Stage {
     }
 
     /// The looper's new commit: what it shows from now on.
-    pub(crate) fn commit(&self, commit: Commit) {
+    pub(crate) fn commit(self: &Rc<Self>, mut commit: Commit) {
         if self.closed.get() {
             return;
         }
@@ -976,7 +1052,39 @@ impl Stage {
             // commit (where it is is the display thread's), told its
             // ends, and put where the looper moved it if it did.
             let mut told = false;
-            for layer in commit.layers.iter().skip(1) {
+            let mut row_wheel = false;
+            let carry = showing.carry.take();
+            let mut scrolling = 0;
+            for index in 1..commit.layers.len() {
+                // Parents precede their children. Record the window clip
+                // once here so each wheel tick can find it directly.
+                commit.layers[index].raised_child = 0;
+                let layer = &commit.layers[index];
+                if layer.raised {
+                    let mut parent = layer.parent;
+                    while parent != 0 {
+                        let ancestor = &mut commit.layers[parent as usize];
+                        if ancestor.raised_child != 0 {
+                            break;
+                        }
+                        ancestor.raised_child = index as u32;
+                        parent = ancestor.parent;
+                    }
+                    continue;
+                }
+                scrolling += 1;
+                row_wheel |= layer.rows.is_some();
+                if carry.is_some_and(|(id, _)| id == layer.id)
+                    && !layer.set
+                    && let Some(previous) = showing.commit.as_ref().filter(|old| old.scale == commit.scale)
+                    // Adding a scroller in a sibling pane can change the index.
+                    && let Some(old) = previous.layers.get(index).filter(|old| old.id == layer.id).or_else(|| previous.layers.iter().find(|old| old.id == layer.id))
+                    && old.rows == layer.rows
+                    && old.view == layer.view
+                    && old.max == layer.max
+                {
+                    showing.carry = carry;
+                }
                 // (One it hasn't, or let go while it wasn't shown, starts
                 // where the looper has it, and as the same move: else it
                 // was at its top here while the looper had it scrolled,
@@ -1000,7 +1108,15 @@ impl Stage {
                 scroller.offset = point(scroller.offset.x.clamp(-layer.max.width, px(0.)), scroller.offset.y.clamp(-layer.max.height, px(0.)));
                 told |= scroller.offset != before;
             }
-            if showing.scrollers.len() + 1 > commit.layers.len() {
+            if showing.row_wheel != row_wheel {
+                showing.row_wheel = row_wheel;
+                showing.carry = None;
+                self.with_window(|window| {
+                    let weak = Rc::downgrade(self);
+                    window.on_wheel_turn(if row_wheel { Some(Box::new(move |event, pass| weak.upgrade().is_some_and(|s| s.scroll(event, pass) == Wheel::Here))) } else { None });
+                });
+            }
+            if showing.scrollers.len() > scrolling {
                 showing.scrollers.retain(|id, _| commit.layers.iter().any(|l| l.id == *id));
             }
             if told {
@@ -1168,7 +1284,7 @@ impl Stage {
                 // device pixel: the frames it's paced by are the ones
                 // drawn, and it's a handful at the end.)
                 if moving || device(shown, commit.scale) != device(scroller.shown, commit.scale) {
-                    moved.push(places[i].1);
+                    moved.push(moves_in(&commit.layers, &places, i));
                 }
                 told |= shown != scroller.shown;
                 scroller.shown = shown;
@@ -1388,6 +1504,10 @@ fn layer_places_into(layers: &[Layer], scrollers: &FxHashMap<u64, Scroller>, sca
         }
         // (A layer comes after the one it's in.)
         let (parent_shift, parent_clip) = places.get(layer.parent as usize).copied().unwrap_or((nowhere, EVERYTHING));
+        if layer.raised {
+            places.push((parent_shift, layer.viewport));
+            continue;
+        }
         let viewport = Bounds { origin: layer.viewport.origin + parent_shift, size: layer.viewport.size };
         let offset = scrollers.get(&layer.id).map(|s| device(s.shown, scale)).unwrap_or_default();
         places.push((parent_shift + offset, viewport.intersect(&parent_clip)));
@@ -1397,6 +1517,13 @@ fn layer_places_into(layers: &[Layer], scrollers: &FxHashMap<u64, Scroller>, sca
     }
 }
 
+/// A raised list can move beyond the scroller. Its window clip covers
+/// both the old and new position, even while the wheel is coasting.
+fn moves_in(layers: &[Layer], places: &[(Point<ScaledPixels>, Bounds<ScaledPixels>)], i: usize) -> Bounds<ScaledPixels> {
+    let over = layers[i].raised_child;
+    places[if over == 0 { i } else { over as usize }].1
+}
+
 /// Puts a frame together from what's committed: all of it, or only
 /// what shows in `parts` (each drawn under a scissor of its own): a
 /// drawing in none is left out, and one in some is cut to those (a text
@@ -1404,22 +1531,16 @@ fn layer_places_into(layers: &[Layer], scrollers: &FxHashMap<u64, Scroller>, sca
 fn assemble(commit: &Commit, scrollers: &FxHashMap<u64, Scroller>, scene: &mut Scene, parts: Option<&[Bounds<ScaledPixels>]>) {
     let places = layer_places(&commit.layers, scrollers, commit.scale);
     for item in &commit.items {
-        let (shift, layer_clip) = places.get(item.layer as usize).copied().unwrap_or(places[0]);
-        let by = item.by + shift;
-        let mut clip = Bounds { origin: item.clip.origin + shift, size: item.clip.size }.intersect(&layer_clip);
+        let (by, mut clip) = item.placement(&places);
+        let reach = item.list.at(by).clipped(&clip);
+        if reach.is_empty() {
+            continue;
+        }
         if let Some(parts) = parts {
-            let reach = Bounds { origin: item.list.bounds.origin + by, size: item.list.bounds.size }.intersect(&clip);
-            match parts.iter().filter(|p| !reach.intersect(p).is_empty()).copied().reduce(|a, b| a.union(&b)) {
+            match parts.iter().filter(|p| !reach.clipped(p).is_empty()).copied().reduce(|a, b| a.union(&b)) {
                 Some(hit) => clip = clip.intersect(&hit),
                 None => continue,
             }
-        }
-        if clip.is_empty() {
-            continue;
-        }
-        let reach = Bounds { origin: item.list.bounds.origin + by, size: item.list.bounds.size };
-        if reach.intersect(&clip).is_empty() {
-            continue;
         }
         scene.append(&item.list.scene, by, &clip);
     }
@@ -1462,12 +1583,10 @@ fn damage(before: &Commit, now: &Commit, scrollers: &FxHashMap<u64, Scroller>, i
     if a.is_empty() && b.is_empty() {
         return;
     }
-    // Part `r` of an item's drawing (where it was painted), where it
-    // shows in the window.
-    let place = |item: &Item, r: Bounds<ScaledPixels>| {
-        let (shift, clip) = places.get(item.layer as usize).copied().unwrap_or(places[0]);
-        let shown = Bounds { origin: r.origin + item.by, size: r.size }.intersect(&item.clip);
-        Bounds { origin: shown.origin + shift, size: shown.size }.intersect(&clip)
+    // The visible part of a recording in the window.
+    let place = |item: &Item| {
+        let (by, clip) = item.placement(&places);
+        item.list.at(by).clipped(&clip).clipped(&whole).bounds()
     };
     let mut add = |r: Bounds<ScaledPixels>| {
         if !r.is_empty() {
@@ -1494,7 +1613,7 @@ fn damage(before: &Commit, now: &Commit, scrollers: &FxHashMap<u64, Scroller>, i
     for (i, item) in a.iter().enumerate() {
         match b[j..].iter().position(|other| other.same_place(item)) {
             Some(at) => {
-                b[j..j + at].iter().for_each(|x| add(place(x, x.list.bounds)));
+                b[j..j + at].iter().for_each(|x| add(place(x)));
                 j += at + 1;
             }
             None => {
@@ -1513,17 +1632,18 @@ fn damage(before: &Commit, now: &Commit, scrollers: &FxHashMap<u64, Scroller>, i
                     && last_at.get_or_insert_with(|| a.iter().enumerate().map(|(at, x)| (Arc::as_ptr(&x.list), at)).collect()).get(&Arc::as_ptr(&next.list)).is_none_or(|at| *at <= i)
                 {
                     differ.clear();
-                    if next.list.scene.changed_since(&item.list.scene, &mut differ) && (differ.len() <= 1 || big(item)) {
-                        differ.iter().for_each(|r| add(place(item, *r)));
+                    let (by, clip) = item.placement(&places);
+                    if next.list.scene.changed_where(&item.list.scene, &mut differ, by, |r| r.clipped(&clip).clipped(&whole).bounds()) && (differ.len() <= 1 || big(item)) {
+                        differ.iter().copied().for_each(&mut add);
                         j += 1;
                         continue;
                     }
                 }
-                add(place(item, item.list.bounds));
+                add(place(item));
             }
         }
     }
-    b[j..].iter().for_each(|x| add(place(x, x.list.bounds)));
+    b[j..].iter().for_each(|x| add(place(x)));
     // (Many small pieces cost more to draw apart than together.)
     const MOST: usize = 16;
     if into.len() > MOST {
@@ -1534,9 +1654,54 @@ fn damage(before: &Commit, now: &Commit, scrollers: &FxHashMap<u64, Scroller>, i
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ContentMask, Hsla, Quad, Shadow, scene::Sector};
+
+    #[test]
+    fn a_later_scroll_cannot_change_the_rows_pressed_and_released() {
+        use std::{sync::mpsc, time::Duration};
+
+        use crate::{Cx, Element, InteractiveElement as _, MouseButton, ParentElement as _, ScrollHandle, Styled as _, View, WindowSpec, div};
+
+        const GUARD: Duration = Duration::from_secs(20);
+        struct Rows(ScrollHandle, mpsc::Sender<(bool, usize)>);
+        impl View for Rows {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                let rows = (0..8).map(|row| {
+                    let (press, release) = (self.1.clone(), self.1.clone());
+                    div()
+                        .w_full()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, move |_, _| press.send((true, row)).unwrap())
+                        .on_mouse_up(MouseButton::Left, move |_, _| release.send((false, row)).unwrap())
+                });
+                div().size_full().flex().flex_col().overflow_y_scroll().track_scroll(&self.0).children(rows)
+            }
+        }
+
+        crate::clock_tests::program();
+        let (tx, hits) = mpsc::channel();
+        let window = crate::open_window(WindowSpec::new("Rows", 120., 90.), move |_| Rows(ScrollHandle::new(), tx));
+        window.with(move |cx| {
+            cx.flush_then(move |cx| {
+                // Hold the looper until the display thread has seen all three turns.
+                let at = point(px(15.), px(15.));
+                let turn = point(px(0.), px(30.));
+                for down in [true, false] {
+                    cx.headless_wheel(at, turn).recv_timeout(GUARD).unwrap();
+                    cx.headless_button(at, MouseButton::Left, down).recv_timeout(GUARD).unwrap();
+                }
+                cx.headless_wheel(at, turn).recv_timeout(GUARD).unwrap();
+            });
+        });
+        let rows = [hits.recv_timeout(GUARD).unwrap(), hits.recv_timeout(GUARD).unwrap()];
+        window.close();
+        assert_eq!(rows, [(true, 1), (false, 2)]);
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
         Bounds { origin: point(ScaledPixels(x), ScaledPixels(y)), size: size(ScaledPixels(w), ScaledPixels(h)) }
@@ -1548,11 +1713,11 @@ mod tests {
         let mut scene = Scene::recording();
         scene.insert_primitive(Shadow { order: 0, blur_radius: ScaledPixels(4.0), bounds: at, corner_radii: Default::default(), content_mask: everywhere.clone(), color: Default::default() });
         scene.insert_primitive(Quad { bounds: at, content_mask: everywhere, background: crate::hsla(0.0, 0.0, shade, 1.0).into(), ..Default::default() });
-        Arc::new(Recording { scene, bounds: at })
+        Arc::new(Recording { scene, bounds: at.into() })
     }
 
     fn item(list: &Arc<Recording>) -> Item {
-        Item { list: list.clone(), by: point(ScaledPixels(0.0), ScaledPixels(0.0)), clip: EVERYTHING, layer: 0 }
+        Item { list: list.clone(), by: point(ScaledPixels(0.0), ScaledPixels(0.0)), clip: None, layer: 0 }
     }
 
     fn commit(items: Vec<Item>) -> Commit {
@@ -1574,6 +1739,594 @@ mod tests {
         }
     }
 
+    /// A window's list put together as a frame is, each scroller where
+    /// the looper has it.
+    pub(crate) fn frame(items: &[Item], layers: &[Layer], scale: f32) -> Scene {
+        let commit = Commit { scale, layers: layers.to_vec(), ..commit(items.to_vec()) };
+        let scrollers = layers.iter().map(|l| (l.id, Scroller { shown: l.at.0, ..Default::default() })).collect();
+        let mut scene = Scene::default();
+        assemble(&commit, &scrollers, &mut scene, None);
+        scene
+    }
+
+    #[cfg(target_os = "linux")]
+    mod wheel;
+
+    mod extent_tests {
+        use super::*;
+        use crate::{AtlasTextureId, AtlasTextureKind, AtlasTile, DevicePixels, FontId, GlyphId, GlyphRun, MonochromeSprite, Painter, PrimitiveBatch, TileId, TransformationMatrix, scene::Piece};
+
+        const FAR: f32 = 17_000_000.;
+        type Rect = Bounds<ScaledPixels>;
+
+        fn drawing(mut scene: Scene, shift: f32) -> Commit {
+            scene.seal();
+            let list = Arc::new(Recording { bounds: scene.extent(), scene });
+            let mut placed = item(&list);
+            placed.by.x = ScaledPixels(shift);
+            placed.clip = Some(rect(0., 0., 24., 12.));
+            commit(vec![placed])
+        }
+
+        fn assembled(commit: &Commit, parts: Option<&[Rect]>) -> Scene {
+            let mut scene = Scene::default();
+            assemble(commit, &FxHashMap::default(), &mut scene, parts);
+            scene.finish();
+            scene
+        }
+
+        fn paper(scene: &mut Scene, bounds: Rect, clip: Rect, shade: f32) {
+            scene.insert_primitive(Quad { bounds, content_mask: ContentMask { bounds: clip }, background: crate::hsla(0., 0., shade, 1.).into(), ..Default::default() });
+        }
+
+        // Paint the old black row first. A stale column must differ from
+        // the white row even if both full and partial assembly skip it.
+        #[track_caller]
+        fn check_row(by: f32, white: std::ops::Range<usize>, paint: impl Fn(&mut Scene, f32)) {
+            let page = |shade| {
+                let mut scene = Scene::recording();
+                paint(&mut scene, shade);
+                drawing(scene, by)
+            };
+            let (before, now) = (page(0.), page(1.));
+            let changed = damaged(&before, &now);
+            let mut expected = [[0; 4]; 24];
+            let mut pixels = expected;
+            expected[white.clone()].fill([0, 0, 0, 1f32.to_bits()]);
+            draw(&before, None, &mut pixels, 24);
+            assert_eq!(pixels, expected, "old row at {by}");
+            expected[white.clone()].fill([0, 0, 1f32.to_bits(), 1f32.to_bits()]);
+            draw(&now, Some(&changed), &mut pixels, 24);
+            assert_eq!(pixels, expected, "partial row at {by} with {changed:?}");
+            draw(&now, None, &mut pixels, 24);
+            assert_eq!(pixels, expected, "full row at {by}");
+            assert_eq!(changed, [rect(0., 0., white.end as f32, 1.)]);
+        }
+
+        #[test]
+        fn a_moved_quads_mask_and_width_set_the_last_repainted_column() {
+            let row = |x, width| rect(x, 0., width, 1.);
+            for (bounds, mask, by, columns) in [
+                (row(-16_777_216., 16_777_218.), row(-16_777_215., 16_777_218.), 0., 2),
+                // The origin at -2^24 stays put when moved left one pixel.
+                (row(-16_777_216., 16_777_224.), row(0., 24.), -1., 8),
+                (row(0., 24.), row(-16_777_216., 16_777_224.), -1., 8),
+                // This clip starts cutting the quad only after the move.
+                (row(-1., 8.75), row(-33_554_432., 33_554_440.), 1., 8),
+                (row(FAR, 1.), row(FAR, 1.), -FAR, 1),
+                (row(FAR, 5.), row(FAR, 5.), -FAR, 5),
+                (row(FAR, 7.), row(FAR, 9.), -FAR, 7),
+                (row(3., 17_000_002.), row(3., 17_000_002.), -FAR, 6),
+            ] {
+                check_row(by, 0..columns, |s, shade| paper(s, bounds, mask, shade));
+            }
+        }
+
+        #[test]
+        fn moving_two_quads_repaints_the_last_column_of_the_near_one() {
+            check_row(1., 1..5, |s, shade| {
+                for x in [-33_554_432., 0.] {
+                    let b = rect(x, 0., 4., 1.);
+                    paper(s, b, b, shade);
+                }
+            });
+        }
+
+        fn tile(kind: AtlasTextureKind) -> AtlasTile {
+            AtlasTile { texture_id: AtlasTextureId { index: 0, kind }, tile_id: TileId(7), padding: 0, bounds: Bounds::new(Point::default(), size(DevicePixels(8), DevicePixels(8))) }
+        }
+
+        fn letter(x: f32, clip: Rect) -> MonochromeSprite {
+            MonochromeSprite {
+                order: 0,
+                coverage: 0,
+                bounds: rect(x, 0., 8., 8.),
+                content_mask: ContentMask { bounds: clip },
+                color: crate::hsla(0., 0., 1., 1.),
+                tile: tile(AtlasTextureKind::Monochrome),
+                transformation: TransformationMatrix::unit(),
+            }
+        }
+
+        // Probe the same pixel in a full frame and a one-pixel redraw.
+        // An opacity change must also damage that pixel and stop at the edge.
+        #[track_caller]
+        fn check_mark(by: f32, (x, y): (f32, f32), right: f32, paint: impl Fn(&mut Scene, f32), covers: impl Fn(&Scene, Point<ScaledPixels>) -> bool) {
+            let page = |opacity| {
+                let mut scene = Scene::recording();
+                paint(&mut scene, opacity);
+                drawing(scene, by)
+            };
+            let (before, now) = (page(0.5), page(1.));
+            let pixel = point(ScaledPixels(x + 0.5), ScaledPixels(y + 0.5));
+            let part = [rect(x, y, 1., 1.)];
+            for pieces in [None, Some(part.as_slice())] {
+                assert!(covers(&assembled(&now, pieces), pixel), "missing {pixel:?} in {pieces:?}");
+            }
+            let changed = damaged(&before, &now);
+            assert!(changed.iter().any(|r| r.contains(&pixel) && r.right().0 == right), "damage {changed:?}");
+            assert!(changed.iter().all(|r| r.right().0 <= right), "extra column in {changed:?}");
+        }
+
+        #[test]
+        fn a_scrolled_drawing_without_a_local_mask_has_only_its_viewport() {
+            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+            for start in [0.0f32, 8_000_016., -8_000_016.] {
+                // A sealed glyph may be uploaded as recorded. A cached
+                // line gets its mask at placement, like the paper.
+                let page = |gfx: &mut crate::painter::Gfx, opacity| {
+                    let mut scene = Scene::recording();
+                    paint(&mut scene, gfx, |p| {
+                        let color = crate::hsla(0., 0., 1., opacity);
+                        let at = |x: f32| point(px(start + x), px(0.));
+                        let paper = Bounds::new(at(0.), size(px(24.), px(8.)));
+                        p.paint_quad(crate::fill(paper, color));
+                        p.paint_glyph(at(0.), FontId(0), GlyphId(7), px(12.), color).unwrap();
+                        p.paint_glyphs([(at(8.), FontId(0), GlyphId(7), px(12.), color)]);
+                        p.paint_glyph_run(&mut GlyphRun::default(), at(16.), 0, |emit| emit(Point::default(), FontId(0), GlyphId(7), px(12.), color));
+                    });
+                    drawing(scene, -start)
+                };
+                let (old, now) = (page(&mut gfx, 0.5), page(&mut gfx, 1.));
+                let changed = damaged(&old, &now);
+                let covers = |r: Rect, p| r.origin.x.0.is_finite() && r.origin.y.0.is_finite() && r.right().0.is_finite() && r.bottom().0.is_finite() && r.contains(&p);
+                for x in [0., 8., 16.] {
+                    let pixel = point(ScaledPixels(x + 0.5), ScaledPixels(0.5));
+                    let part = [rect(x, 0., 1., 1.)];
+                    assert!(changed.iter().any(|r| r.contains(&pixel)), "damage at {start} for {x}");
+                    for region in [None, Some(part.as_slice())] {
+                        let frame = assembled(&now, region);
+                        assert!(frame.quads.iter().any(|q| q.bounds.contains(&pixel) && covers(q.content_mask.bounds, pixel)), "paper at {start} for {x}");
+                        assert!(frame.drawn_glyphs().iter().any(|g| g.bounds.contains(&pixel) && covers(g.content_mask.bounds, pixel)), "glyph at {start} for {x}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_wide_clip_still_stops_at_its_bottom_edge() {
+            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+            gfx.scale_factor = 2.;
+            for across in [true, false] {
+                let mut scene = Scene::recording();
+                paint(&mut scene, &mut gfx, |p| {
+                    let length = if across { size(px(f32::MAX), px(1.)) } else { size(px(1.), px(f32::MAX)) };
+                    let band = ContentMask { bounds: Bounds::new(Point::default(), length) };
+                    let ink = crate::hsla(0., 0., 1., 1.);
+                    p.with_content_mask(Some(band), |p| {
+                        p.paint_quad(crate::fill(Bounds::new(Point::default(), size(px(8.), px(4.))), ink));
+                        p.paint_glyph(Point::default(), FontId(0), GlyphId(7), px(12.), ink).unwrap();
+                        p.paint_glyphs([(Point::default(), FontId(0), GlyphId(7), px(12.), ink)]);
+                    });
+                });
+                let page = assembled(&drawing(scene, 0.), None);
+                let glyphs = page.drawn_glyphs();
+                assert_eq!(glyphs.len(), 2);
+                let masks = std::iter::once(page.quads[0].content_mask.bounds).chain(glyphs.iter().map(|g| g.content_mask.bounds));
+                for mask in masks {
+                    assert!(mask.right().0.is_finite() && mask.bottom().0.is_finite(), "{mask:?}");
+                    assert_eq!(if across { mask.bottom().0 } else { mask.right().0 }, 2.);
+                }
+            }
+        }
+
+        #[test]
+        fn a_scrolled_underline_repaints_its_last_column() {
+            for w in [1., 5.] {
+                check_mark(
+                    -FAR,
+                    (w - 1., 0.),
+                    w,
+                    |s, opacity| {
+                        s.insert_primitive(crate::Underline {
+                            order: 0,
+                            pad: 0,
+                            bounds: rect(FAR, 0., w, 1.),
+                            content_mask: ContentMask { bounds: rect(FAR, 0., 8., 1.) },
+                            color: crate::hsla(0., 0., 1., opacity),
+                            thickness: ScaledPixels(1.),
+                            wavy: 0,
+                        });
+                    },
+                    |s, p| s.underlines.iter().any(|u| u.bounds.contains(&p) && u.content_mask.bounds.contains(&p)),
+                );
+            }
+        }
+
+        #[test]
+        fn a_scrolled_glyph_keeps_the_last_column_of_its_mask() {
+            for batch in [false, true] {
+                check_mark(
+                    -FAR,
+                    (4., 4.),
+                    5.,
+                    |s, opacity| {
+                        let mut g = letter(FAR, rect(FAR, 0., 5., 8.));
+                        g.color.a = opacity;
+                        if batch { s.insert_sprites([g]) } else { s.insert_primitive(g) }
+                    },
+                    |s, p| s.drawn_glyphs().iter().any(|g| g.bounds.contains(&p) && g.content_mask.bounds.contains(&p)),
+                );
+            }
+        }
+
+        #[test]
+        fn scrolled_pictures_and_video_keep_the_last_column_of_their_mask() {
+            let bounds = rect(FAR, 0., 8., 8.);
+            let mask = ContentMask { bounds: rect(FAR, 0., 5., 8.) };
+            check_mark(
+                -FAR,
+                (4., 4.),
+                5.,
+                |s, opacity| {
+                    s.insert_primitive(crate::PolychromeSprite {
+                        order: 0,
+                        nearest: 0,
+                        grayscale: false,
+                        opacity,
+                        bounds,
+                        content_mask: mask.clone(),
+                        corner_radii: Default::default(),
+                        tile: tile(AtlasTextureKind::Polychrome),
+                    });
+                },
+                |s, p| s.polychrome_sprites.iter().any(|g| g.bounds.contains(&p) && g.content_mask.bounds.contains(&p)),
+            );
+            let stream = crate::YuvFrame::new_stream();
+            check_mark(
+                -FAR,
+                (4., 4.),
+                5.,
+                |s, luma| {
+                    let picture =
+                        crate::YuvFrame { stream, width: 8, height: 8, deep: false, y: vec![(255. * luma) as u8; 64], uv: vec![128; 32], matrix: Default::default(), full_range: true, memory: None };
+                    s.insert_primitive(crate::PaintSurface { order: 0, bounds, content_mask: mask.clone(), frame: crate::SurfaceFrame::Video(Arc::new(picture)) });
+                },
+                |s, p| s.surfaces.iter().any(|g| g.bounds.contains(&p) && g.content_mask.bounds.contains(&p)),
+            );
+        }
+
+        fn paint(scene: &mut Scene, gfx: &mut crate::painter::Gfx, f: impl FnOnce(&mut Painter<'_>)) {
+            let (mut notes, mut state) = (crate::painter::Notes::default(), None);
+            f(&mut Painter::new(gfx, scene, &mut notes, &mut state, Bounds::default(), 1., vec![]));
+        }
+
+        #[test]
+        fn the_painters_first_clip_keeps_its_width_when_scrolled_into_view() {
+            for (start, shift) in [(0., 0.), (6_800_000., -FAR)] {
+                for (width, column) in [(0.25, 0.), (0.625, 1.), (2., 4.)] {
+                    check_mark(
+                        shift,
+                        (column, 1.),
+                        width * 2.5,
+                        |scene, opacity| {
+                            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+                            gfx.scale_factor = 2.5;
+                            let at = point(px(start), px(0.));
+                            let mask = ContentMask { bounds: Bounds::new(at, size(px(width), px(4.))) };
+                            let paper = Bounds::new(at, size(px(4.), px(4.)));
+                            paint(scene, &mut gfx, |p| {
+                                p.with_content_mask(Some(mask), |p| p.paint_quad(crate::fill(paper, crate::hsla(0., 0., 1., opacity))));
+                            });
+                        },
+                        |s, p| s.quads.iter().any(|q| q.bounds.contains(&p) && q.content_mask.bounds.contains(&p)),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn scrolled_segments_and_disks_keep_the_last_column_of_their_mask() {
+            for disk in [false, true] {
+                check_mark(
+                    -FAR,
+                    (4., 4.),
+                    5.,
+                    |s, opacity| {
+                        let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+                        gfx.scale_factor = 2.5;
+                        let at = |x: f32, y: f32| point(px(6_800_000. + x), px(y));
+                        let mask = ContentMask { bounds: Bounds::new(at(0., 0.), size(px(2.), px(4.))) };
+                        let color = crate::hsla(0., 0., 1., opacity);
+                        paint(s, &mut gfx, |p| {
+                            p.with_content_mask(Some(mask), |p| {
+                                if disk {
+                                    p.paint_sector(at(2., 2.), px(0.), px(1.6), 0., std::f32::consts::TAU, color);
+                                } else {
+                                    p.paint_segments(&[(at(0., 2.), at(4., 2.))], px(1.6), false, color);
+                                }
+                            })
+                        });
+                    },
+                    |s, p| {
+                        if disk {
+                            s.sectors.iter().any(|g| g.bounds.contains(&p) && g.content_mask.bounds.contains(&p) && (g.center.x.0 - p.x.0).hypot(g.center.y.0 - p.y.0) < g.outer.0)
+                        } else {
+                            s.segments.iter().any(|g| g.content_mask.bounds.contains(&p) && g.from.x < p.x && p.x < g.to.x && (g.from.y.0 - p.y.0).abs() < g.half_width.0)
+                        }
+                    },
+                );
+            }
+        }
+
+        #[test]
+        fn nested_clips_keep_their_last_column_in_either_order() {
+            for (left, width) in [(0., 0.25), (-0.5, 0.75)] {
+                for reverse in [false, true] {
+                    check_mark(
+                        -FAR,
+                        (0., 1.),
+                        0.625,
+                        |scene, opacity| {
+                            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+                            gfx.scale_factor = 2.5;
+                            let rect = |x: f32, w: f32| Bounds::new(point(px(6_800_000. + x), px(0.)), size(px(w), px(4.)));
+                            let (a, b) = (rect(0., 4.), rect(left, width));
+                            let (outer, inner) = if reverse { (b, a) } else { (a, b) };
+                            paint(scene, &mut gfx, |p| {
+                                p.with_content_mask(Some(ContentMask { bounds: outer }), |p| {
+                                    p.with_content_mask(Some(ContentMask { bounds: inner }), |p| p.paint_quad(crate::fill(a, crate::hsla(0., 0., 1., opacity))));
+                                });
+                            });
+                        },
+                        |s, p| s.quads.iter().any(|q| q.bounds.contains(&p) && q.content_mask.bounds.contains(&p)),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_scrolled_shadow_repaints_the_blur_outside_its_box() {
+            // One edge is the mask. The other is three blur radii past the box.
+            for (width, clip, edge) in [(8., 5., 5.), (4., 8., 5.5)] {
+                check_mark(
+                    -FAR,
+                    (4., 4.),
+                    edge,
+                    |s, opacity| {
+                        s.insert_primitive(Shadow {
+                            order: 0,
+                            bounds: rect(FAR, 0., width, 8.),
+                            content_mask: ContentMask { bounds: rect(FAR, 0., clip, 8.) },
+                            color: crate::hsla(0., 0., 1., opacity),
+                            blur_radius: ScaledPixels(0.5),
+                            corner_radii: Default::default(),
+                        });
+                    },
+                    |s, p| s.shadows.iter().any(|g| g.content_mask.bounds.contains(&p) && g.bounds.contains(&p) == (width == 8.)),
+                );
+            }
+        }
+
+        #[test]
+        fn an_image_triangle_keeps_the_column_inside_its_right_edge() {
+            check_mark(
+                0.,
+                (8., 0.),
+                8.75,
+                |s, opacity| {
+                    let at = |x, y| point(ScaledPixels(x), ScaledPixels(y));
+                    let corners = [at(-16_777_216., 0.), at(8.75, 0.), at(8.75, 8.)];
+                    s.insert_primitive(crate::ImageTriangle {
+                        order: 0,
+                        opacity,
+                        bounds: Bounds::from_corners(corners[0], corners[2]),
+                        content_mask: ContentMask { bounds: rect(0., 0., 12., 8.) },
+                        tile: tile(AtlasTextureKind::Polychrome),
+                        corners,
+                        uvs: [point(0., 0.), point(1., 0.), point(1., 1.)],
+                        tint: crate::hsla(0., 0., 1., 1.),
+                    });
+                },
+                |s, p| s.image_triangles.iter().any(|t| t.content_mask.bounds.contains(&p) && t.corners[1].x > p.x && t.corners[2].x > p.x),
+            );
+        }
+
+        #[test]
+        fn a_scrolled_path_keeps_the_last_column_of_its_mask() {
+            check_mark(
+                -FAR,
+                (4., 4.),
+                5.,
+                |s, opacity| {
+                    let at = |x, y| point(px(FAR + x), px(y));
+                    let mut path = crate::Path::new(at(0., 0.));
+                    path.content_mask = ContentMask { bounds: Bounds::new(at(0., 0.), size(px(5.), px(8.))) };
+                    for corner in [at(8., 0.), at(8., 8.), at(0., 8.), at(0., 0.)] {
+                        path.line_to(corner);
+                    }
+                    path.color = crate::hsla(0., 0., 1., opacity).into();
+                    s.insert_primitive(path.scale(1.));
+                },
+                |s, p| s.paths.iter().any(|path| path.clipped_bounds().contains(&p)),
+            );
+        }
+
+        #[test]
+        fn triangles_in_another_contour_do_not_cut_off_a_visible_path() {
+            let at = |x, y| point(px(x), px(y));
+            for (far, edge, scale) in [(33_554_432., 8.75, 1.), (3_500_003., 3.5, 2.5)] {
+                let mut path = crate::Path::new(at(-far, 0.));
+                path.line_to(at(-far + 4., 0.));
+                path.line_to(at(-far, 4.));
+                path.move_to(at(0., 0.));
+                for corner in [at(edge, 0.), at(edge, 4.), at(0., 4.), at(0., 0.)] {
+                    path.line_to(corner);
+                }
+                path.content_mask = ContentMask { bounds: Bounds::new(at(0., 0.), size(px(24.), px(12.))) };
+                path.color = crate::hsla(0., 0., 1., 1.).into();
+                let mut scene = Scene::recording();
+                scene.insert_primitive(path.scale(scale));
+                let frame = assembled(&drawing(scene, 0.), Some(&[rect(8., 0., 1., 1.)]));
+                assert_eq!(frame.paths.len(), 1, "missing last column of path");
+                assert_eq!(frame.paths[0].clipped_bounds(), rect(8., 0., 0.75, 1.));
+            }
+        }
+
+        // Read the topmost color in actual batch order, including a glyph
+        // placed as the renderer copies it out of a sealed drawing.
+        fn row_colors<const N: usize>(scene: &Scene, xs: [f32; N]) -> [Option<f32>; N] {
+            xs.map(|x| {
+                let p = point(ScaledPixels(x), ScaledPixels(0.5));
+                let mut top = None;
+                let mut ink = |b: Rect, mask: &ContentMask<ScaledPixels>, color| {
+                    if b.contains(&p) && mask.bounds.contains(&p) {
+                        top = Some(color);
+                    }
+                };
+                for batch in scene.batches() {
+                    match batch {
+                        PrimitiveBatch::MonochromeSprites { sprites, .. } => sprites.pieces(|piece| match piece {
+                            Piece::AsIs(list) => list.iter().for_each(|g| ink(g.bounds, &g.content_mask, g.color.l)),
+                            Piece::One(g) => ink(g.bounds, &g.content_mask, g.color.l),
+                        }),
+                        PrimitiveBatch::Quads(list) => list.iter().for_each(|q| ink(q.bounds, &q.content_mask, q.background.solid.l)),
+                        _ => panic!("unexpected drawing"),
+                    }
+                }
+                top
+            })
+        }
+
+        fn clipped_row(scene: &mut Scene) {
+            scene.insert_sprites([-6_000_000., 2., -12_000_000.].map(|x| letter(x, rect(x, 0., if x == 2. { 6.625 } else { 8. }, 8.))));
+        }
+
+        #[test]
+        fn repainting_a_row_keeps_the_middle_glyphs_clipped_edge() {
+            let mut scene = Scene::recording();
+            clipped_row(&mut scene);
+            let now = drawing(scene, 0.);
+            let changed = damaged(&commit(Vec::new()), &now);
+            for parts in [None, Some(changed.as_slice())] {
+                assert_eq!(row_colors(&assembled(&now, parts), [8.5, 9.5]), [Some(1.), None], "damage {parts:?}");
+            }
+            assert_eq!(changed, [rect(0., 0., 8.625, 8.)]);
+        }
+
+        #[test]
+        fn a_later_quad_covers_the_last_column_of_a_clipped_glyph() {
+            let mut page = Scene::recording();
+            let corner = rect(20., 0., 1., 1.);
+            paper(&mut page, corner, corner, 0.);
+            clipped_row(&mut page);
+            let cover = rect(8., 0., 1., 8.);
+            paper(&mut page, cover, cover, 0.);
+            assert_eq!(row_colors(&assembled(&drawing(page, 0.), None), [7.5, 8.5, 9.5]), [Some(1.), Some(0.), None]);
+        }
+
+        #[test]
+        fn a_scrolled_fractional_edge_covers_a_glyph_in_the_same_or_previous_drawing() {
+            for (x, separate) in [(0., false), (0., true), (4_000_000., false), (4_000_000., true)] {
+                let mut page = Scene::recording();
+                let corner = rect(x + 12., 0., 1., 1.);
+                paper(&mut page, corner, corner, 0.);
+                page.insert_primitive(letter(x, rect(x + 2.5, 0., 5.5, 8.)));
+                let mut frame = commit(Vec::new());
+                if separate {
+                    frame.items.extend(drawing(page, -x).items);
+                    page = Scene::recording();
+                }
+                // Both the glyph and the later quad cover the center of column 2.
+                paper(&mut page, rect(x, 0., 2.5625, 8.), rect(x, 0., 8., 8.), 0.);
+                frame.items.extend(drawing(page, -x).items);
+                let strip = [rect(1., 0., 3., 1.)];
+                for parts in [None, Some(strip.as_slice())] {
+                    let colors = row_colors(&assembled(&frame, parts), [1.5, 2.5, 3.5]);
+                    assert_eq!(colors, [Some(0.), Some(0.), Some(1.)], "x {x}, separate {separate}, {parts:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_distant_column_stays_on_top_of_the_glyph_it_covers() {
+            let page = |shade| {
+                let mut scene = Scene::recording();
+                let back = rect(FAR, 0., 8., 8.);
+                paper(&mut scene, back, back, 0.);
+                scene.insert_sprites([letter(FAR, back)]);
+                let cover = rect(FAR, 0., 1., 8.);
+                paper(&mut scene, cover, cover, shade);
+                drawing(scene, -FAR)
+            };
+            let (before, now) = (page(1.), page(0.));
+            let changes = damaged(&before, &now);
+            let xs = [0.5, 1.5, 8.5];
+            assert_eq!(row_colors(&assembled(&now, None), xs), [Some(0.), Some(1.), None]);
+            assert_eq!(row_colors(&assembled(&now, Some(&changes)), xs), [Some(0.), None, None]);
+        }
+
+        fn paint_letter(gfx: &mut crate::painter::Gfx, run: &mut GlyphRun, corner: Point<Pixels>, offset: Point<Pixels>, by: f32) -> Scene {
+            let mut scene = Scene::recording();
+            paint(&mut scene, gfx, |p| {
+                p.paint_glyph_run(run, corner, 0, |emit| emit(offset, FontId(0), GlyphId(7), px(12.), crate::hsla(0., 0., 1., 1.)));
+            });
+            assembled(&drawing(scene, by), None)
+        }
+
+        #[test]
+        fn a_line_starting_far_away_keeps_the_bearing_of_a_visible_glyph() {
+            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+            gfx.glyph_memo.get_mut(&(0, 7, 12f32.to_bits(), 0, 0)).unwrap().as_mut().unwrap().0.origin.x = DevicePixels(1);
+            for corner in [0., 33_554_432.] {
+                let mut run = GlyphRun::default();
+                for by in [0., 4., 4.] {
+                    let frame = paint_letter(&mut gfx, &mut run, point(px(corner + by), px(0.)), point(px(-corner), px(0.)), 0.);
+                    let colors = row_colors(&frame, [0.5, 1.5, 8.5, 9.5].map(|x| x + by));
+                    assert_eq!(colors, [None, Some(1.), Some(1.), None], "line starts at {corner}, moved by {by}");
+                }
+            }
+        }
+
+        #[test]
+        fn bringing_a_line_back_from_a_long_scroll_matches_a_fresh_line() {
+            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+            let sprite = gfx.glyph_memo[&(0, 7, 12f32.to_bits(), 0, 0)].clone();
+            gfx.glyph_memo.insert((0, 7, 12f32.to_bits(), 3, 0), sprite);
+            let mut draw = |run: &mut GlyphRun, x: f32| {
+                let frame = paint_letter(&mut gfx, run, point(px(x), px(0.)), point(px(63. / 64.), px(0.)), -x);
+                row_colors(&frame, [0.5, 1.5, 7.5, 8.5])
+            };
+            let fresh = draw(&mut GlyphRun::default(), 0.);
+            let mut kept = GlyphRun::default();
+            let scrolled = draw(&mut kept, 262_144.);
+            let back = draw(&mut kept, 0.);
+            assert_eq!(fresh, [Some(1.), Some(1.), Some(1.), None]);
+            assert_eq!([scrolled, back], [fresh, fresh]);
+        }
+
+        #[test]
+        fn a_horizontal_scroll_cannot_raise_a_glyph_by_a_pixel() {
+            let mut gfx = crate::scene::test_glyph_gfx(tile(AtlasTextureKind::Monochrome));
+            let sprite = gfx.glyph_memo[&(0, 7, 12f32.to_bits(), 0, 0)].clone();
+            gfx.glyph_memo.insert((0, 7, 12f32.to_bits(), 0, 3), sprite);
+            for x in [0., 6_800_000.] {
+                let frame = paint_letter(&mut gfx, &mut GlyphRun::default(), point(px(x), px(4.)), point(px(0.), px(-1. / 128.)), -x);
+                assert_eq!(frame.drawn_glyphs()[0].bounds.origin.y.0, 4., "line starts at {x}");
+            }
+        }
+    }
+
     fn damaged(before: &Commit, now: &Commit) -> Vec<Bounds<ScaledPixels>> {
         let mut into = Vec::new();
         damage(before, now, &FxHashMap::default(), &mut into);
@@ -1587,7 +2340,10 @@ mod tests {
         let mut next = commit(vec![item(&parent)]);
         let place = Bounds { origin: point(px(12.), px(50.)), size: size(px(400.), px(300.)) };
         let moved = Bounds { origin: point(px(12.), px(98.)), ..place };
-        for pictures in [vec![(1, place)], vec![(2, place)], vec![(2, moved)], vec![]] {
+        let picture = crate::ExternalPlacement { key: 1, bounds: place, opacity: u32::MAX };
+        let next_page = crate::ExternalPlacement { key: 2, ..picture };
+        let dimmed = crate::ExternalPlacement { opacity: u32::MAX / 2, ..next_page };
+        for pictures in [vec![picture], vec![next_page], vec![dimmed], vec![next_page], vec![crate::ExternalPlacement { bounds: moved, ..next_page }], vec![]] {
             next.externals = pictures;
             assert!(showing.update_damage(&next));
             assert!(showing.dirty);
@@ -1599,7 +2355,7 @@ mod tests {
             assert!(!showing.update_damage(&next));
             assert!(!showing.dirty);
         }
-        next.externals.push((3, place));
+        next.externals.push(crate::ExternalPlacement { key: 3, ..picture });
         next.items[0] = item(&card(rect(8., 8., 80., 32.), 0.7));
         assert!(showing.update_damage(&next));
         assert_eq!(showing.damage, [rect(8., 8., 80., 32.)]);
@@ -1669,7 +2425,7 @@ mod tests {
         quad(&mut scene, rect(30.0, 116.0, 80.0, 6.0), 0.5);
         quad(&mut scene, rect(230.0, 106.0, 30.0, 12.0), pill);
         ring(&mut scene, 286.0, right_turn);
-        Arc::new(Recording { scene, bounds: at })
+        Arc::new(Recording { scene, bounds: at.into() })
     }
 
     /// What a frame shows, drawn plainly, pixel by pixel (by each one's
@@ -1683,7 +2439,9 @@ mod tests {
         let mut scene = Scene::recording();
         assemble(commit, &FxHashMap::default(), &mut scene, parts);
         let inside = |r: &Bounds<ScaledPixels>, x: f32, y: f32| x >= r.left().0 && x < r.right().0 && y >= r.top().0 && y < r.bottom().0;
-        let whole = |r: &Bounds<ScaledPixels>| Bounds::from_corners(point(ScaledPixels(r.left().0.floor()), ScaledPixels(r.top().0.floor())), point(ScaledPixels(r.right().0.ceil()), ScaledPixels(r.bottom().0.ceil())));
+        let whole = |r: &Bounds<ScaledPixels>| {
+            Bounds::from_corners(point(ScaledPixels(r.left().0.floor()), ScaledPixels(r.top().0.floor())), point(ScaledPixels(r.right().0.ceil()), ScaledPixels(r.bottom().0.ceil())))
+        };
         let parts: Option<Vec<Bounds<ScaledPixels>>> = parts.map(|p| p.iter().map(whole).collect());
         let bits = |c: Hsla| [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()];
         for (i, pixel) in pixels.iter_mut().enumerate() {

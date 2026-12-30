@@ -20,7 +20,7 @@ use std::{
 
 use olo_kit::{
     Bounds, BoxShadow, Corners, Cx, Element, InteractiveElement as _, LayerKeyboard, LayerShellLayer, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    RenderImage, Styled as _, View, WindowCx, WindowHandle, WindowId, WindowOptions, div, hsla, point, px, size, theme,
+    RenderImage, Styled as _, View, WindowCx, WindowHandle, WindowOptions, div, hsla, point, px, size, theme,
 };
 
 const APP_ID: &str = "olo.screenshot";
@@ -71,19 +71,46 @@ const DRAW_HANG_GUARD: Duration = Duration::from_secs(5);
 
 /// A held layout can finish drawing before the kit sends it to the stage.
 /// Wait for the flush that releases it. Closing the window drops the sender.
-fn first_commit(cx: &mut WindowCx, first: mpsc::Sender<WindowId>) {
+fn first_commit(cx: &mut WindowCx, first: mpsc::Sender<()>) {
     if cx.commit_is_held() {
         cx.after_flush(move |cx| first_commit(cx, first));
     } else {
-        let _ = first.send(cx.window_id());
+        let _ = first.send(());
     }
+}
+
+/// A click or a resize can make the window's answer stale before the
+/// display checks it. Keep the same image and ask again on the next
+/// frame. Closing the window drops the pending callback.
+fn first_picture(window: &WindowHandle<Bubble>, mut picture: mpsc::Receiver<()>, guard: Duration) -> bool {
+    let deadline = Instant::now() + guard;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    while picture.recv_timeout(left()).is_ok() {
+        if olo_kit::wait_for_window_picture(window.id(), left()) {
+            return true;
+        }
+        if left().is_zero() {
+            break;
+        }
+        let (next, ready) = mpsc::channel();
+        window.with(move |cx| {
+            if cx.surface_id().is_some() {
+                cx.on_next_frame(move |cx| first_commit(cx, next));
+            } else {
+                // A window without a display has no frame clock.
+                cx.after_flush(move |cx| first_commit(cx, next));
+            }
+        });
+        picture = ready;
+    }
+    false
 }
 
 struct Bubble {
     latest: Latest,
     name: String,
     /// Tell the camera worker when the first image can be checked on the display thread.
-    first: Option<mpsc::Sender<WindowId>>,
+    first: Option<mpsc::Sender<()>>,
     /// The frame shown (the one before goes, its texture with it).
     frame: Option<Arc<RenderImage>>,
     /// Its margins from the right and bottom edges (points).
@@ -173,7 +200,7 @@ pub(crate) fn square(f: &olo_camera::Frame) -> Option<image::RgbaImage> {
 
 /// The bubble's window, low in the right corner of display `on` (a
 /// connector; else the active one), showing the frames left in `latest`.
-fn open(on: Option<String>, name: String, latest: Latest, first: Option<mpsc::Sender<WindowId>>) -> WindowHandle<Bubble> {
+fn open(on: Option<String>, name: String, latest: Latest, first: Option<mpsc::Sender<()>>) -> WindowHandle<Bubble> {
     let options =
         WindowOptions::new("Camera", SIDE + 2.0 * SHADOW, SIDE + 2.0 * SHADOW).no_panel().layer("screenshot-camera", LayerShellLayer::Overlay, (false, true, false, true)).layer_options(move |l| {
             l.output = on;
@@ -239,9 +266,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 if let Some(picture) = startup.take() {
                     // The first image stays in place until app_server has it.
-                    let deadline = Instant::now() + DRAW_HANG_GUARD;
-                    let shown = picture.recv_timeout(DRAW_HANG_GUARD).is_ok_and(|id| olo_kit::wait_for_window_picture(id, deadline.saturating_duration_since(Instant::now())));
-                    if !shown {
+                    if !first_picture(&window, picture, DRAW_HANG_GUARD) {
                         reply("the camera window couldn't show its first frame");
                         break;
                     }
@@ -304,11 +329,19 @@ mod tests {
                 window.close();
                 assert_eq!(picture.recv_timeout(TEST_GUARD), Err(mpsc::RecvTimeoutError::Disconnected));
             } else {
-                window.with(|cx| cx.release_commit());
-                let id = picture.recv_timeout(TEST_GUARD).unwrap();
-                assert_eq!(id, window.id());
-                assert!(olo_kit::wait_for_window_picture(id, TEST_GUARD));
+                let (clicked, click) = mpsc::channel();
+                window.with(move |cx| {
+                    cx.release_commit();
+                    // A click can reach the display thread between the
+                    // window's answer and the display's picture check.
+                    cx.after_flush(move |cx| {
+                        cx.after_flush(move |cx| clicked.send(cx.headless_click(point(px(96.0), px(96.0)))).unwrap());
+                    });
+                });
+                let shown = first_picture(&window, picture, TEST_GUARD);
+                click.recv_timeout(TEST_GUARD).unwrap().recv_timeout(TEST_GUARD).unwrap();
                 window.close();
+                assert!(shown, "a click during startup dropped the first camera frame");
             }
         }
     }
@@ -334,9 +367,9 @@ mod tests {
             assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), format!("unix:path={}/desks/bubble/bus", root.display()));
             return clicks_in_the_session();
         }
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
+        let target = crate::test_live::desktop_target();
         for name in ["olo-app-server", "olo-bus"] {
-            assert!(target.join("debug").join(name).is_file(), "missing {name}, run jato build -p app_server -p olo-bus");
+            assert!(target.join("debug").join(name).is_file(), "missing {name}, run tools/dev/test-changed for this module");
         }
         let scratch = crate::test_dir::new("bb");
         let dir = scratch.path();
@@ -349,6 +382,7 @@ mod tests {
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)
             .env("TSESSION_DIR", dir)
+            .env("TSESSION_PROFILE", "debug")
             .env("CARGO_TARGET_DIR", target)
             .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}/no-bus", dir.display()))
             .env("PULSE_SERVER", format!("unix:{}/no-sound", dir.display()))

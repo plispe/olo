@@ -21,7 +21,7 @@ mod signature;
 mod video_edit;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -47,6 +47,7 @@ use olo_preview::{
     edit::{self, EditEvent, Editor, Op, SaveWhy},
     kit::{PreviewEvent, PreviewView, VideoZoom},
 };
+use olo_protocol::notifications::FileId;
 use serde::{Deserialize, Serialize};
 
 use crop::CropFrame;
@@ -100,7 +101,14 @@ fn pdf_info_fits(room: f32, page: f32, note: f32) -> (bool, bool) {
 
 /// What a window asks of the app (through the proxy, to its looper).
 enum ToHub {
-    Copied(u64, u64, Option<Result<olo_kit::ClipboardItem, edit::CopyError>>),
+    Copied {
+        window: u64,
+        id: u64,
+        /// A Find field's context menu copies through the kit without
+        /// sending the window a Copy command.
+        clipboard_at_start: u64,
+        result: Option<Result<olo_kit::ClipboardItem, edit::CopyError>>,
+    },
     CopyChanged,
     /// A file to show in a window of its own (or its window forward).
     Open(PathBuf),
@@ -111,6 +119,8 @@ enum ToHub {
     OnDisk(Vec<PathBuf>),
     /// A look following a file panel (`--follow`): the file to show now.
     LookAt(PathBuf),
+    /// The panel put its look away, or has gone itself.
+    LookOver,
     /// The signatures kept changed: every window's menus say them again.
     Signatures,
     /// Quit: Save All's act over every window.
@@ -122,20 +132,47 @@ enum ToHub {
     Test(Box<dyn FnOnce(&mut Hub) + Send>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum EditRequest {
+    Video,
+    Recording(olo_protocol::notifications::FileId),
+}
+
+impl EditRequest {
+    fn check(self, path: &Path, metadata: &std::fs::Metadata) -> Result<(), String> {
+        if let Self::Recording(receipt) = self
+            && receipt != olo_protocol::notifications::FileId::of_meta(metadata)
+        {
+            return Err(olo_kit::tr!("“{}” changed outside this window.", file_name(path)));
+        }
+        Ok(())
+    }
+}
+
 /// What a document's window is told: by its workers, and by the app.
 pub(crate) enum DocMsg {
     /// What the PDF worker of a load (`Doc::load_id`) sent, and the name
     /// of the file it was loaded from.
     Pdf(u64, Arc<str>, Event),
-    Stat(PathBuf, Option<Item>),
+    /// The file of a load (`Doc::load_id`), as it was found (None: it isn't there).
+    Stat(u64, Option<(std::fs::Metadata, Item)>),
     Siblings(PathBuf, Vec<PathBuf>),
     Edit(u64, EditEvent),
     CopyFinished(u64, Option<edit::CopyError>),
     CopyChanged,
     OnDisk(Vec<PathBuf>),
+    /// What the disk says of the file since it told of a change, for the
+    /// load it was asked in: the file and what was known of it when it was
+    /// asked, and what it is now (None: it isn't there).
+    Now(u64, (PathBuf, Option<files::Identity>), Option<files::Identity>),
+    /// The copy a look that only shows wrote of its file (Save As), for the
+    /// load it was asked in: where to, and the file written, or why not.
+    Written(u64, PathBuf, Result<files::Identity, String>),
     /// Another file in this window (a look's panel chose it), asking
     /// about unsaved changes first.
     LookAt(PathBuf),
+    /// A look put away: closed, once a save under way is done.
+    LookOver,
     /// A video trimmed (`Doc::trim_command`): where the trimmed copy
     /// went, or why not.
     Trimmed(u64, Result<PathBuf, String>),
@@ -143,7 +180,8 @@ pub(crate) enum DocMsg {
     /// (which, the scale it's made for, it), the waveform's peaks, how far
     /// an export is, and what it made (with the edits it made it of).
     EditPicture(u64, usize, f32, Arc<RenderImage>),
-    EditPeaks(u64, Option<Vec<f32>>),
+    EditPicturesFailed(u64, f32, String),
+    EditPeaks(u64, f32, Result<Option<Vec<f32>>, String>),
     ExportProgress(u64, f32),
     Exported(u64, Result<PathBuf, String>, video_edit::Edits),
     /// A file panel of this window's answered.
@@ -159,10 +197,12 @@ pub(crate) enum DocMsg {
     /// The video read for its editor, for the load it was asked in.
     VideoOpened(u64, Result<video_edit::Opened, String>),
     /// Opened again with `--edit`: its video's editor.
-    EditVideo,
+    EditVideo(EditRequest),
     /// The signatures changed.
     Signatures,
-    /// (A drag of the file out of the window ended.)
+    /// The file and any image data gathered for a drag.
+    DragReady(Weak<()>, Option<olo_kit::OutgoingDrag>),
+    /// The drag ended.
     Dragged,
 }
 
@@ -207,16 +247,42 @@ struct Shared {
     /// stdout), and it says what to show (a path a line on stdin), so the
     /// look steps through the panel's list as the panel's selection does.
     follow: bool,
+    /// The look only shows (`--view-only`): the file is a copy its app
+    /// deletes, so an edit saved in it would be lost (`refused_in_a_look`).
+    view_only: bool,
     copies: Arc<edit::Copies>,
     signatures: Mutex<Vec<Signature>>,
     video: Arc<Mutex<olo_protocol::VideoSettings>>,
     save_video: std::sync::mpsc::Sender<olo_protocol::VideoSettings>,
-    /// Each window's "unsaved changes, or a save under way" (an upgrade
-    /// waits while any says so).
-    busy: Mutex<Vec<Weak<AtomicBool>>>,
+    /// An upgrade waits for unsaved windows and for workers that can
+    /// outlive their windows.
+    busy: Mutex<Activity>,
+}
+
+#[derive(Default)]
+struct Activity {
+    upgrading: bool,
+    flags: Vec<Weak<AtomicBool>>,
+}
+
+impl Activity {
+    fn flag(&mut self, initial: bool) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(initial));
+        self.flags.retain(|b| b.strong_count() > 0);
+        self.flags.push(Arc::downgrade(&flag));
+        flag
+    }
 }
 
 impl Shared {
+    fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn upgrade_waits(&self) -> bool {
+        self.activity().flags.iter().any(|b| b.upgrade().is_some_and(|b| b.load(Ordering::Relaxed)))
+    }
+
     fn signatures(&self) -> std::sync::MutexGuard<'_, Vec<Signature>> {
         self.signatures.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -239,6 +305,36 @@ impl Shared {
     }
 }
 
+/// The commands a look that only shows refuses: what would change the file
+/// it shows, open another, or hand on where it is.
+fn refused_in_a_look(command: &str) -> bool {
+    use olo_protocol::airplay::{MENU_COMMAND, SETTINGS_COMMAND};
+    matches!(
+        command,
+        "open"
+            | "save"
+            | "revert"
+            | "undo"
+            | "redo"
+            | "delete"
+            | "rotate-left"
+            | "rotate-right"
+            | "flip-h"
+            | "flip-v"
+            | "crop"
+            | "crop-cancel"
+            | "resize"
+            | "trim"
+            | "trim-save"
+            | "trim-cancel"
+            | "tool-text"
+            | "tool-draw"
+            | "new-signature"
+            | olo_kit::tracker::COMMAND
+            | SETTINGS_COMMAND
+    ) || ["edit-", "ink:", "sign:", "unsign:", MENU_COMMAND].iter().any(|kind| command.starts_with(kind))
+}
+
 /// The app's looper: the windows open and the files they show, followed
 /// as they change on disk.
 struct Hub {
@@ -250,7 +346,7 @@ struct Hub {
     /// The open files and their folders, followed as they change: a file
     /// another program changed is shown again unless it has changes here,
     /// and Previous / Next know new files.
-    watch: Option<olo_kit::watch::Watch>,
+    watch: Option<FileWatch>,
     next: u64,
     /// Save All's act over the windows (Quit, Close All).
     save_all: save_all::HubAct,
@@ -262,12 +358,59 @@ struct Open {
     window: WindowHandle<Doc>,
 }
 
+/// Adding a watch can wait on a mount. The same worker owns and drops
+/// the watch, and takes only the latest list of files when it returns.
+struct FileWatch {
+    worker: olo_kit::LooperHandle,
+    files: olo_kit::app_kit::Latest<BTreeSet<PathBuf>>,
+}
+
+impl FileWatch {
+    fn new() -> Self {
+        Self { worker: olo_kit::app_kit::Looper::spawn("viewer-watch", |_| {}), files: Default::default() }
+    }
+
+    fn follow(&self, files: BTreeSet<PathBuf>) {
+        self.files.put(&self.worker, files, |worker, files| {
+            let mut paths = files.clone();
+            paths.extend(files.iter().filter_map(|p| p.parent().map(Path::to_path_buf)));
+            #[cfg(test)]
+            for path in &paths {
+                key_tests::answers(path);
+            }
+            if let Some(watch) = worker.state::<olo_kit::watch::Watch>() {
+                watch.set(paths);
+            } else if let Some(watch) = olo_kit::watch::watch(paths, |changed| to_hub(ToHub::OnDisk(changed.to_vec()))) {
+                worker.set_state(watch);
+            }
+            // Check for a replacement between opening the file (or Save
+            // As) and installing its watch.
+            let added: Vec<_> = match worker.state::<BTreeSet<PathBuf>>() {
+                Some(previous) => files.difference(previous).cloned().collect(),
+                None => files.iter().cloned().collect(),
+            };
+            worker.set_state(files);
+            if !added.is_empty() {
+                to_hub(ToHub::OnDisk(added));
+            }
+        });
+    }
+}
+
+impl Drop for FileWatch {
+    fn drop(&mut self) {
+        self.worker.quit();
+    }
+}
+
 struct Doc {
     id: u64,
     shared: Arc<Shared>,
-    /// Unsaved, or being saved (as `body` last found; `Shared::busy`).
+    /// Unsaved or being saved. An upgrade checks this between draws.
     busy_said: Arc<AtomicBool>,
     copying: Option<u64>,
+    /// Only the press that asked for the picture can start its drag.
+    dragging: Option<Arc<()>>,
     close_after_copy: bool,
     path: PathBuf,
     content: Content,
@@ -282,6 +425,27 @@ struct Doc {
     next_save_question: u64,
     /// The Save As panel the act's question opened, while it may be up.
     act_panel: Option<olo_kit::WindowHandle<file_panel::PanelView>>,
+    /// Save As and Export belong to this document. Close them when
+    /// the window closes or moves on to a different document.
+    panels: Vec<(Purpose, olo_kit::WindowHandle<file_panel::PanelView>)>,
+    pad: Option<LocalWindow<Pad>>,
+    resize: Option<LocalWindow<Resize>>,
+    /// The file as it was when it was last loaded, where what shows it
+    /// doesn't say which it read ([`Doc::shown_file`]).
+    loaded_as: Option<files::Identity>,
+    /// The same lookup as loaded_as. Only use this for a preview whose
+    /// decoder confirms that it read that file.
+    loaded_id: Option<FileId>,
+    /// The recording selected in Screenshot. Keep checking it if the
+    /// directory changes or this window returns after an upgrade.
+    recording: Option<FileId>,
+    /// The file is being looked at on a thread, for a load ([`Doc::found`])
+    /// or as the disk told of a change to it ([`Doc::is_now`]), and whether
+    /// it has told of another since.
+    looking: Option<bool>,
+    /// Another program changed the file while it was busy here ([`Doc::busy`]): asked about
+    /// again once it isn't ([`Doc::settled`]).
+    missed: bool,
     /// Save All's act counted it exporting with this editor, and waits to
     /// hear that export has ended (`act_export_done`) or the editor gone.
     act_waits: Option<u64>,
@@ -295,7 +459,7 @@ struct Doc {
     fullscreen: bool,
     /// Presentation: still a window, with nothing in it but what it
     /// shows (no menu bar, no tool bar), for sharing the window as it is
-    /// (in a call, over AirPlay). A PDF is then a page at a time, as
+    /// (in a call, on a television). A PDF is then a page at a time, as
     /// full screen.
     presenting: bool,
     /// The window's size before Presentation took it to its page's shape.
@@ -310,19 +474,19 @@ struct Doc {
     edit: Option<ImageEdit>,
     /// The file as last opened or saved here (when it was written, how
     /// long), to tell another program's change from our own save.
-    on_disk: Option<(std::time::SystemTime, u64)>,
+    on_disk: Option<files::Identity>,
     focus: FocusHandle,
     /// A press on the picture while cropping, and whether it has dragged.
     crop_press: Option<bool>,
-    /// A video being trimmed into a copy, on a worker.
-    trimming: bool,
+    /// While a worker writes a trimmed copy, this flag stops it.
+    trimming: Option<Arc<AtomicBool>>,
     /// A video being edited (`video_edit`).
     video_edit: Option<video_edit::VideoEdit>,
     next_video_edit: u64,
     /// Its video being read for an editor (`start_video_edit`).
     opening_video: bool,
     /// Opened to be edited (`--edit`): the editor as soon as it shows.
-    pending_edit: bool,
+    pending_edit: Option<EditRequest>,
     /// How fast its sound or video plays (View ▸ Playback Speed): kept
     /// as it goes to the file before or after, and over an upgrade.
     speed: f64,
@@ -333,8 +497,7 @@ struct Doc {
     /// `act`, so a row being written keeps its report.
     count_owed: Option<olo_kit::save_all::Turn>,
     /// The file as its edits were read from it or it was last written
-    /// here, from the descriptors that did it: a Save All row writes only
-    /// over that file.
+    /// here. A save in place may replace only that file.
     read_as: Option<files::Identity>,
 }
 
@@ -346,24 +509,39 @@ struct PendingSave {
 struct QueuedWrite {
     target: SaveTarget,
     edits: SaveEdits,
-    /// Written in place only over the file read or last written here (a
-    /// save Save All's question asked for), never over another put there.
-    checked: bool,
 }
 
 enum SaveTarget {
     InPlace,
     SaveAs(PathBuf),
     Flatten(PathBuf),
+    /// Save As in a look that only shows: a file beside what it shows,
+    /// which it goes on showing.
+    Copy(PathBuf),
     /// A Save All row's: in place, or to the new file the window then
     /// shows.
     Row,
 }
 
+impl SaveTarget {
+    fn path<'a>(&'a self, current: &'a Path) -> &'a Path {
+        match self {
+            Self::InPlace | Self::Row => current,
+            Self::SaveAs(path) | Self::Flatten(path) | Self::Copy(path) => path,
+        }
+    }
+}
+
 enum SaveEdits {
     Picture(Vec<Op>),
     Pdf(pdfdoc::Model),
+    /// The file's own bytes (`Doc::as_it_is`).
+    AsItIs,
 }
+
+/// The id of a file copied as it is (`SaveEdits::AsItIs`): no worker's, which
+/// count from 0.
+const AS_IT_IS: u64 = u64::MAX;
 
 struct SaveQuestion {
     id: u64,
@@ -415,6 +593,14 @@ struct Shown {
     /// reload in place every window went back to its document's size.)
     #[serde(default)]
     size: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording: Option<SavedRecording>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct SavedRecording {
+    id: FileId,
+    edit: bool,
 }
 
 /// What one window keeps (`View::save_state`).
@@ -447,13 +633,45 @@ fn at_least(size: (f32, f32), least: (f32, f32)) -> (f32, f32) {
     (size.0.max(least.0), size.1.max(least.1))
 }
 
-/// When a file was last written and how long it is.
-fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-    std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
+/// Of the file at `path`, asked on a thread as [`look_at`] is.
+fn stamp(path: &Path) -> Option<files::Identity> {
+    #[cfg(test)]
+    key_tests::answers(path);
+    std::fs::metadata(path).ok().map(|meta| files::Identity::of(&meta))
+}
+
+/// Of a file as a save here wrote it.
+fn stamp_of_saved(file: files::Identity) -> (std::time::SystemTime, u64) {
+    let (secs, nanos) = file.written;
+    let since = std::time::Duration::new(secs.try_into().unwrap_or(0), nanos.try_into().unwrap_or(0));
+    (std::time::UNIX_EPOCH + since, file.size)
+}
+
+/// The file at `path` for a load, on its thread: a disk may be long in
+/// saying, or never say.
+fn look_at(path: &Path) -> Option<(std::fs::Metadata, Item)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(test)]
+    key_tests::answers(path);
+    let item = Item::of(path, &meta);
+    Some((meta, item))
 }
 
 fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// A worker can look up the folder or disk named by a save error.
+fn save_reason(to: &Path, why: &SaveWhy) -> String {
+    match why {
+        SaveWhy::Io(at, error) => olo_kit::widgets::FailureWords::file_error(to, at, error),
+        _ => why.to_string(),
+    }
+}
+
+fn save_alert(name: &str, reason: &str) -> String {
+    let title = olo_kit::tr!("“{}” couldn’t be saved.", style::one_line(name));
+    format!("{title}\n\n{reason}")
 }
 
 /// A save another file came in on as it went (`SaveWhy::Unfinished`),
@@ -488,8 +706,9 @@ fn no_safe_new_file(to: &Path) -> String {
     olo_kit::tr!("New files can’t be saved in “{}” without the risk of replacing another file.", folder)
 }
 
-/// Files Viewer can step through: everything but folders and hidden
-/// files, by name.
+/// The files Viewer can step to, plus the current name even if the
+/// file moved or the person opened a folder directly. The arrows can
+/// still step from that position in the list.
 fn list_siblings(path: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -498,7 +717,9 @@ fn list_siblings(path: &Path) -> Vec<PathBuf> {
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
         .map(|e| e.path())
+        .filter(|p| p != path)
         .filter(|p| !matches!(files::kind_for(p, false, 0o644), Kind::Folder | Kind::Executable | Kind::Application))
+        .chain(std::iter::once(path.to_owned()))
         .collect();
     v.sort_by_key(|p| file_name(p).to_lowercase());
     v
@@ -548,16 +769,32 @@ impl Hub {
     /// `speed`: how fast it plays, kept over an upgrade), or its window
     /// brought forward.
     fn open_file(&mut self, path: PathBuf, edit: bool, speed: Option<f64>) {
-        self.open_file_as(path, edit, speed, Shown::default());
+        self.open_file_as(path, edit.then_some(EditRequest::Video), speed, Shown::default());
     }
 
     /// [`Self::open_file`], shown as it was (after an upgrade in place).
-    fn open_file_as(&mut self, path: PathBuf, edit: bool, speed: Option<f64>, shown: Shown) {
+    fn open_file_as(&mut self, path: PathBuf, edit: Option<EditRequest>, speed: Option<f64>, shown: Shown) {
         self.docs.retain(|d| d.window.is_open());
+        let edit = shown.recording.filter(|r| r.edit).map(|r| EditRequest::Recording(r.id)).or(edit);
         if let Some(doc) = self.docs.iter().find(|d| d.path == path) {
+            if let Some(request) = shown.recording.filter(|r| !r.edit) {
+                doc.window.update(move |d, cx| {
+                    if d.path != path {
+                        return;
+                    }
+                    let displayed = matches!(&d.content, Content::Other(p) if d.loaded_as.is_some() && p.read(cx).shown_file() == d.loaded_as);
+                    if displayed && d.loaded_id == Some(request.id) {
+                        d.recording = Some(request.id);
+                        cx.activate_window();
+                    } else {
+                        d.error(olo_kit::tr!("“{}” changed outside this window.", file_name(&path)), cx);
+                    }
+                });
+                return;
+            }
             olo_kit::raise(Some(&doc.window));
-            if edit {
-                doc.window.messenger().send(DocMsg::EditVideo);
+            if let Some(edit) = edit {
+                doc.window.messenger().send(DocMsg::EditVideo(edit));
             }
             return;
         }
@@ -583,17 +820,7 @@ impl Hub {
 
     /// Follow the open files and their folders (as they are now).
     fn follow_files(&mut self) {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for d in &self.docs {
-            paths.push(d.path.clone());
-            paths.extend(d.path.parent().map(Path::to_path_buf));
-        }
-        paths.sort();
-        paths.dedup();
-        match &self.watch {
-            Some(w) => w.set(paths),
-            None => self.watch = olo_kit::watch::watch(paths, |changed| to_hub(ToHub::OnDisk(changed.to_vec()))),
-        }
+        self.watch.get_or_insert_with(FileWatch::new).follow(self.docs.iter().map(|d| d.path.clone()).collect());
     }
 
     /// Open…, with no document to ask from (started with no file): the
@@ -615,6 +842,20 @@ impl Hub {
 
     fn handle_args(&mut self, args: &[String], cwd: Option<&Path>) {
         if self.show_saved_args(args) {
+            return;
+        }
+        // One receipt belongs to one absolute path, including when a
+        // running Viewer receives the request from another process.
+        if args.iter().any(|a| a.starts_with("--saved-recording")) {
+            let _hold = olo_kit::expect_window();
+            if let [flag, receipt, path] = args
+                && matches!(flag.as_str(), "--edit" | "--play")
+                && Path::new(path).is_absolute()
+                && let Some(id) = receipt.strip_prefix("--saved-recording=").and_then(FileId::parse)
+            {
+                let recording = Some(SavedRecording { id, edit: flag == "--edit" });
+                self.open_file_as(path.into(), None, None, Shown { recording, ..Shown::default() });
+            }
             return;
         }
         let mut opened = false;
@@ -650,11 +891,12 @@ impl Hub {
         let Ok(msg) = message.downcast::<ToHub>() else { return };
         match *msg {
             ToHub::CopyChanged => self.tell_all(|| DocMsg::CopyChanged),
-            ToHub::Copied(window, id, result) => {
+            ToHub::Copied { window, id, clipboard_at_start, result } => {
                 // Write before releasing a pending close. The kit keeps
                 // serving our clipboard after the last window closes.
                 let mut error = None;
                 if self.shared.copies.current(id)
+                    && olo_kit::clipboard::copies() == clipboard_at_start
                     && let Some(result) = result
                 {
                     match result {
@@ -685,6 +927,11 @@ impl Hub {
                     d.window.messenger().send(DocMsg::LookAt(path));
                 }
             }
+            // (Closed as the person would: a save under way is done first.)
+            ToHub::LookOver => match self.docs.first() {
+                Some(d) => drop(d.window.messenger().send(DocMsg::LookOver)),
+                None => olo_kit::close_all_and_quit(),
+            },
             ToHub::Signatures => self.tell_all(|| DocMsg::Signatures),
             ToHub::Quit => self.start_act(None),
             ToHub::Act(word) => self.act_word(word),
@@ -695,18 +942,14 @@ impl Hub {
 }
 
 impl Doc {
-    fn new(id: u64, shared: Arc<Shared>, path: PathBuf, edit: bool, speed: f64, shown: Shown, cx: &mut Cx<Self>) -> Doc {
-        let busy_said = Arc::new(AtomicBool::new(false));
-        {
-            let mut busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
-            busy.retain(|b| b.strong_count() > 0);
-            busy.push(Arc::downgrade(&busy_said));
-        }
+    fn new(id: u64, shared: Arc<Shared>, path: PathBuf, edit: Option<EditRequest>, speed: f64, shown: Shown, cx: &mut Cx<Self>) -> Doc {
+        let busy_said = shared.activity().flag(false);
         let mut doc = Doc {
             id,
             shared,
             busy_said,
             copying: None,
+            dragging: None,
             close_after_copy: false,
             path: path.clone(),
             content: Content::Loading,
@@ -719,6 +962,14 @@ impl Doc {
             save_question: None,
             next_save_question: 0,
             act_panel: None,
+            panels: Vec::new(),
+            pad: None,
+            resize: None,
+            loaded_as: None,
+            loaded_id: None,
+            recording: shown.recording.map(|r| r.id),
+            looking: None,
+            missed: false,
             act_waits: None,
             act_watch: None,
             saved_revision: 0,
@@ -730,7 +981,7 @@ impl Doc {
             load_id: 0,
             gamut: Gamut::Srgb,
             edit: None,
-            trimming: false,
+            trimming: None,
             video_edit: None,
             next_video_edit: 0,
             opening_video: false,
@@ -755,21 +1006,30 @@ impl Doc {
         if let Content::Other(p) = &self.content {
             self.speed = p.read(cx).chosen_rate();
         }
-        self.on_disk = stamp(&path);
+        self.dragging = None;
+        if self.shared.follow
+            && let Some(path) = path.to_str().filter(|s| !s.contains(['\n', '\r']))
+        {
+            tell_panel(format!("showing {path}"));
+        }
+        (self.on_disk, self.loaded_as, self.looking, self.missed) = (None, None, Some(false), false);
         self.read_as = None;
+        self.loaded_id = None;
         self.act_document_changed(cx);
         if path != self.path {
-            self.pending_edit = false;
+            self.recording = None;
+            self.pending_edit = None;
+            self.close_after_copy = false;
         }
         self.path = path.clone();
         self.sized = false;
         self.edit = None;
         self.retire_video_editor(cx);
-        self.trimming = false;
+        self.retire_trim();
         self.writing = None;
         self.write_queue.clear();
         self.leave_after_writes = None;
-        self.save_question = None;
+        self.close_panels(cx);
         self.title = file_name(&path);
         cx.set_window_title(self.title.clone());
         agent::set_path(cx, Some(path.clone()));
@@ -780,21 +1040,19 @@ impl Doc {
         // last file's worker never reaches this one's view.)
         self.load_id += 1;
         self.opening_video = false;
-        if is_pdf(&path) {
+        if is_pdf(&path) && self.recording.is_none() && !matches!(self.pending_edit, Some(EditRequest::Recording(_))) {
             let tx = pdfwork::start(path.clone(), pdf_messages(to.clone(), self.load_id, &path));
             // (The page it was on before an upgrade in place, once.)
             let page = std::mem::take(&mut self.start_page);
-            let pdf = cx.new_view(|_| PdfView::new(tx).starting_at(page));
+            let view_only = self.shared.view_only;
+            let pdf = cx.new_view(|_| PdfView::new(tx).starting_at(page).view_only(view_only));
             // (The tool bar says its page and zoom.)
             cx.subscribe(&pdf, |_: &mut Doc, _: &pdfview::Changed, cx| cx.invalidate());
             self.content = Content::Pdf(pdf);
         } else {
             self.content = Content::Loading;
-            let (p, sending) = (path.clone(), to.clone());
-            std::thread::spawn(move || {
-                let item = Item::stat(&p);
-                sending.send(DocMsg::Stat(p, item));
-            });
+            let (p, sending, load) = (path.clone(), to.clone(), self.load_id);
+            std::thread::spawn(move || sending.send(DocMsg::Stat(load, look_at(&p))));
         }
         std::thread::spawn(move || {
             let s = list_siblings(&path);
@@ -836,21 +1094,38 @@ impl Doc {
         }
     }
 
-    fn stat(&mut self, path: PathBuf, item: Option<Item>, cx: &mut Cx<Self>) {
-        if self.path != path {
-            return;
+    /// The file being loaded, as the thread that looked at it says it is
+    /// (None: it isn't there), before anything of it is read. What the
+    /// disk told of it meanwhile is heard again now.
+    fn found(&mut self, meta: Option<&std::fs::Metadata>, cx: &mut Cx<Self>) {
+        self.on_disk = meta.map(files::Identity::of);
+        self.loaded_as = meta.filter(|meta| meta.is_file()).map(files::Identity::of);
+        self.loaded_id = meta.filter(|meta| meta.is_file()).map(FileId::of_meta);
+        if self.looking.take() == Some(true) {
+            cx.send(DocMsg::OnDisk(vec![self.path.clone()]));
         }
+    }
+
+    fn stat(&mut self, item: Option<Item>, cx: &mut Cx<Self>) {
         match item {
             Some(item) => {
                 let (speed, generation) = (self.speed, next_generation());
                 // (A presentation: the slide it was at before an upgrade
                 // in place, once.)
                 let page = std::mem::take(&mut self.start_page);
-                let focus = self.focus.clone();
+                let (focus, view_only) = (self.focus.clone(), self.shared.view_only);
+                let recording = self.recording.map(EditRequest::Recording).or(self.pending_edit);
                 let preview = cx.new_view(|cx| {
-                    let mut p = PreviewView::new(item, generation, true, cx);
+                    let mut p = if let Some(request @ EditRequest::Recording(_)) = recording {
+                        let path = item.path.clone();
+                        PreviewView::recording(item, generation, move |meta| request.check(&path, meta), cx)
+                    } else {
+                        PreviewView::new(item, generation, true, cx)
+                    };
                     p.start_at_page(page);
-                    p.offer_reveal();
+                    if !view_only {
+                        p.offer_reveal();
+                    }
                     p.set_playback_rate(speed, cx);
                     // (A field in it gives the keyboard back to the document.)
                     p.keyboard_home(focus, cx);
@@ -858,11 +1133,14 @@ impl Doc {
                 });
                 cx.subscribe(&preview, |d: &mut Doc, e: &PreviewEvent, cx| d.preview_event(e, cx));
                 // Dragging the picture out where it doesn't pan: the file.
-                let (doc, image) = (cx.view_ref(), preview.read(cx).image_view().downgrade());
-                image.update(cx, move |v, _| v.on_drag_out(move |cx| doc.update(cx, |d, cx| d.drag_out(cx))));
+                // (Not a copy that goes away: what took it would lose it.)
+                if !view_only {
+                    let (doc, image) = (cx.view_ref(), preview.read(cx).image_view().downgrade());
+                    image.update(cx, move |v, _| v.on_drag_out(move |cx| doc.update(cx, |d, cx| d.drag_out(cx))));
+                }
                 self.content = Content::Other(preview);
             }
-            None => self.content = Content::Failed(olo_kit::tr!("“{}” can't be found.", file_name(&path))),
+            None => self.content = Content::Failed(olo_kit::tr!("“{}” can’t be found.", file_name(&self.path))),
         }
         cx.invalidate();
     }
@@ -893,9 +1171,8 @@ impl Doc {
         // Opened to be edited (`--edit`): the editor, once the video
         // shows.
         let Content::Other(prev) = &self.content else { return };
-        if *e == PreviewEvent::Shown && self.pending_edit && prev.read(cx).is_video() {
-            self.pending_edit = false;
-            self.start_video_edit(cx);
+        if *e == PreviewEvent::Shown && prev.read(cx).is_video() && let Some(request) = self.pending_edit.take() {
+            self.edit_video_for(request, cx);
         }
         cx.invalidate();
     }
@@ -904,7 +1181,16 @@ impl Doc {
     fn drag_out(&mut self, cx: &mut Cx<Self>) {
         let cropping = self.edit.as_ref().is_some_and(|e| e.crop.is_some());
         if !cropping {
-            olo_kit::dnd::start(cx, file_drag(&self.path), |_| DocMsg::Dragged);
+            let (path, shown) = (self.path.clone(), self.shown_file(cx));
+            let press = Arc::downgrade(self.dragging.insert(Arc::new(())));
+            cx.work(
+                move || {
+                    let drag = file_drag(&path, shown, &press);
+                    (press, drag)
+                },
+                |(press, drag)| DocMsg::DragReady(press, drag),
+            );
+            cx.invalidate();
         }
     }
 
@@ -926,8 +1212,16 @@ impl Doc {
         let mut error = None;
         let mut saved = None;
         let mut failed = None;
+        let destination = self.writing.as_ref().map_or(self.path.as_path(), |save| save.target.path(&self.path));
         match &mut ev {
-            Event::Failed(e) => error = Some(e.clone()),
+            Event::Found(meta) => return self.found(Some(meta), cx),
+            Event::Failed(e) => {
+                error = Some(e.clone());
+                // (Not found by the load either.)
+                if self.looking.is_some() && self.on_disk.is_none() {
+                    self.found(None, cx);
+                }
+            }
             Event::Opened { source, .. } => self.read_as = *source,
             // (A Save All row's failure is said in the question's report.)
             Event::SaveFailed { id, reason, why } if self.row_write(*id) => {
@@ -935,21 +1229,19 @@ impl Doc {
                 failed = Some(*id);
             }
             Event::SaveFailed { id, why: Some(SaveWhy::Changed), .. } => {
-                error = Some(olo_kit::tr!("“{}” changed outside this window.", file_name(&self.path)));
+                error = Some(olo_kit::tr!("“{}” changed outside this window.", file_name(destination)));
                 failed = Some(*id);
             }
-            // (Only a save in place that checks the file says this: the
-            // PDF's own folder.)
             Event::SaveFailed { id, why: Some(SaveWhy::NoSafeWay), .. } => {
-                error = Some(no_safe_new_file(&self.path));
+                error = Some(no_safe_new_file(destination));
                 failed = Some(*id);
             }
             Event::SaveFailed { id, why: Some(SaveWhy::Unfinished { displaced, back, elsewhere }), .. } => {
-                error = Some(unfinished(&file_name(&self.path), displaced, *back, elsewhere.as_deref()));
+                error = Some(unfinished(&file_name(destination), displaced, *back, elsewhere.as_deref()));
                 failed = Some(*id);
             }
             Event::SaveFailed { id, reason, .. } => {
-                error = Some(olo_kit::tr!("“{}” couldn't be saved. {}", file_name(&self.path), reason));
+                error = Some(save_alert(&file_name(destination), reason));
                 failed = Some(*id);
             }
             Event::Saved { id, to, adopted, identity } => saved = Some((*id, to.clone(), adopted.is_some(), *identity)),
@@ -1019,7 +1311,7 @@ impl Doc {
                 self.save_failed(id, cx);
             }
             EditEvent::SaveFailed { id, to, reason, .. } => {
-                self.error(olo_kit::tr!("“{}” couldn't be saved. {}", file_name(&to), reason), cx);
+                self.error(save_alert(&file_name(&to), &reason), cx);
                 self.save_failed(id, cx);
             }
             EditEvent::Failed(m) => self.error(m, cx),
@@ -1042,16 +1334,50 @@ impl Doc {
         if !paths.contains(&self.path) {
             return;
         }
-        let now = stamp(&self.path);
-        if now.is_some() && now != self.on_disk && !self.busy(cx) {
+        // (Asked already what it is: heard again once that is known.)
+        if let Some(changed) = &mut self.looking {
+            *changed = true;
+            return;
+        }
+        self.looking = Some(false);
+        let (to, load, known) = (cx.messenger(), self.load_id, (self.path.clone(), self.on_disk));
+        std::thread::spawn(move || {
+            let now = stamp(&known.0);
+            to.send(DocMsg::Now(load, known, now));
+        });
+    }
+
+    /// The file as the thread that asked the disk says it is now, `known`
+    /// what was known of it then: shown again where another program changed
+    /// it. What was saved here since, or the disk told of, is asked about
+    /// again.
+    fn is_now(&mut self, known: (PathBuf, Option<files::Identity>), now: Option<files::Identity>, cx: &mut Cx<Self>) {
+        let changed = self.looking.take() == Some(true);
+        let saved = known.0 != self.path || known.1 != self.on_disk;
+        let theirs = !saved && now.is_some() && now != self.on_disk;
+        if theirs && !self.busy(cx) {
             self.load(self.path.clone(), cx);
             self.sized = true;
+            return;
+        }
+        self.missed |= theirs;
+        if saved || changed {
+            cx.send(DocMsg::OnDisk(vec![self.path.clone()]));
+        }
+    }
+
+    /// Nothing here is unsaved or being written any more: what the disk told of the file
+    /// meanwhile, passed over for that, is heard again.
+    pub(crate) fn settled(&mut self, cx: &mut Cx<Self>) {
+        if self.missed && !self.busy(cx) {
+            self.missed = false;
+            cx.send(DocMsg::OnDisk(vec![self.path.clone()]));
         }
     }
 
     /// Unsaved, or being saved.
     fn busy(&self, cx: &WindowCx) -> bool {
-        self.dirty(cx) || self.writes_pending() || self.video_edit.as_ref().is_some_and(|e| e.exporting.is_some())
+        self.dirty(cx) || self.writes_pending() || self.trimming.is_some() || self.video_edit.as_ref().is_some_and(|e| e.exporting.is_some())
     }
 
     fn dirty(&self, cx: &WindowCx) -> bool {
@@ -1059,7 +1385,11 @@ impl Doc {
     }
 
     fn update_title(&mut self, cx: &mut Cx<Self>) {
-        let title = format!("{}{}", file_name(&self.path), if self.dirty(cx) { " — Edited" } else { "" });
+        let mut title = file_name(&self.path);
+        if self.dirty(cx) {
+            title.push_str(" · ");
+            title.push_str(olo_kit::words::tr("Edited"));
+        }
         if title != self.title {
             self.title = title;
             cx.set_window_title(self.title.clone());
@@ -1079,18 +1409,56 @@ impl Doc {
             Some(SaveEdits::Picture(e.editor.ops().to_vec()))
         } else if let Content::Pdf(v) = &self.content {
             if !v.read(cx).editable {
-                self.error(olo_kit::words::tr("This PDF can't be edited, so it can't be saved.").into(), cx);
+                self.error(olo_kit::words::tr("This PDF can’t be edited, so it can’t be saved.").into(), cx);
                 return None;
             }
-            Some(SaveEdits::Pdf(v.update(cx, |v, cx| v.edits_to_save(cx))))
+            // Export commits any typing to its PDF field or mark. If a
+            // question covers those edits, it still covers them after
+            // the text leaves the editor.
+            let asked = self.save_question.as_ref().is_some_and(|q| self.revision_is_current(&q.revision, cx));
+            let model = v.update(cx, |v, cx| v.edits_to_save(cx));
+            if asked && let Some(q) = &mut self.save_question {
+                q.revision.edits = QuestionEdits::Pdf(v.read(cx).question_edits());
+            }
+            Some(SaveEdits::Pdf(model))
         } else {
             None
         }
     }
 
+    /// Whether a look's Save As to `to` is its file as it is: a PDF, or a
+    /// picture in the format it has already (made again it would lose
+    /// quality, or an animation all but its first picture).
+    fn as_it_is(&self, to: &Path) -> bool {
+        is_pdf(&self.path) || (edit::save_format(to).is_some() && edit::save_format(to) == edit::save_format(&self.path))
+    }
+
+    /// The file shown, as it was read.
+    fn shown_file(&self, cx: &Cx<Self>) -> Option<files::Identity> {
+        let drawn = || if let Content::Other(p) = &self.content { p.read(cx).shown_file() } else { None };
+        self.read_as.or_else(drawn).or(self.loaded_as)
+    }
+
+    /// The file shown written to `to` as it is, on a thread: never another
+    /// put at its name since, which nobody has seen here.
+    fn copy_as_it_is(&self, to: PathBuf, cx: &Cx<Self>) {
+        let (from, shown, load, done) = (self.path.clone(), self.shown_file(cx), self.load_id, cx.messenger());
+        std::thread::spawn(move || {
+            let copy = || {
+                let mut file = std::fs::File::open(&from).map_err(|e| edit::SaveWhy::Io(from.clone(), e))?;
+                edit::publish_file(&mut file, shown, &to, &edit::Put::Over).map(|(_, file)| file)
+            };
+            let written = copy().map_err(|why| save_reason(&to, &why));
+            done.send(DocMsg::Written(load, to, written));
+        });
+    }
+
     fn write(&mut self, target: SaveTarget, after: After, cx: &mut Cx<Self>) {
-        let Some(edits) = self.edits_to_save(cx) else { return };
-        let checked = matches!(after, After::Act(_)) && matches!(target, SaveTarget::InPlace);
+        let edits = match &target {
+            SaveTarget::Copy(to) if self.as_it_is(to) => Some(SaveEdits::AsItIs),
+            _ => self.edits_to_save(cx),
+        };
+        let Some(edits) = edits else { return };
         if after != After::Nothing {
             self.leave_after_writes.get_or_insert(PendingDeparture { after, discard: None });
         }
@@ -1100,22 +1468,23 @@ impl Doc {
             self.leave_after_writes.get_or_insert(PendingDeparture { after: question.after, discard: None });
             question.window.close(cx);
         }
-        self.write_queue.push_back(QueuedWrite { target, edits, checked });
+        self.write_queue.push_back(QueuedWrite { target, edits });
         self.advance_writes(cx);
     }
 
     /// Apply each write's reply before resolving the next write's destination.
     fn advance_writes(&mut self, cx: &mut Cx<Self>) {
         while self.writing.is_none()
-            && let Some(QueuedWrite { target, edits, checked }) = self.write_queue.pop_front()
+            && let Some(QueuedWrite { target, edits }) = self.write_queue.pop_front()
         {
-            let checked = checked.then(|| self.read_as.map_or(edit::Put::OverRead, edit::Put::OverOnly));
-            let to = match &target {
-                SaveTarget::InPlace | SaveTarget::Row => self.path.clone(),
-                SaveTarget::SaveAs(path) | SaveTarget::Flatten(path) => path.clone(),
-            };
+            let checked = matches!(target, SaveTarget::InPlace).then(|| self.read_as.map_or(edit::Put::OverRead, edit::Put::OverOnly));
+            let to = target.path(&self.path).to_path_buf();
             let name = file_name(&to);
             let id = match (edits, &mut self.edit, &self.content) {
+                (SaveEdits::AsItIs, ..) => {
+                    self.copy_as_it_is(to, cx);
+                    Ok(AS_IT_IS)
+                }
                 (SaveEdits::Picture(ops), Some(e), _) => match checked {
                     Some(put) => e.editor.save_put(self.path.clone(), to, ops, put, None),
                     None => e.editor.save_snapshot(self.path.clone(), to, ops),
@@ -1136,11 +1505,12 @@ impl Doc {
                     cx.invalidate();
                 }
                 Err(reason) => {
-                    self.error(olo_kit::tr!("“{}” couldn't be saved. {}", name, reason), cx);
+                    self.error(save_alert(&name, &reason), cx);
                     self.write_failed(&target);
                 }
             }
         }
+        self.settled(cx);
         if !self.writes_pending()
             && let Some(PendingDeparture { after, discard }) = self.leave_after_writes.take()
             && !matches!(&after, After::Open(path) if self.path == *path)
@@ -1163,7 +1533,7 @@ impl Doc {
     }
 
     fn baseline_write_pending(&self) -> bool {
-        self.save_targets().any(|target| !matches!(target, SaveTarget::Flatten(_)))
+        self.save_targets().any(|target| !matches!(target, SaveTarget::Flatten(_) | SaveTarget::Copy(_)))
     }
 
     fn is_current_write(&self, id: u64) -> bool {
@@ -1194,8 +1564,11 @@ impl Doc {
 
     fn save_finished(&mut self, id: u64, to: PathBuf, adopted: bool, identity: Option<files::Identity>, cx: &mut Cx<Self>) {
         let Some(save) = self.writing.take_if(|save| save.id == id) else { return };
+        let adopted = adopted && !matches!(save.target, SaveTarget::Copy(_));
         if adopted || self.path == to {
-            self.on_disk = stamp(&to);
+            self.recording = None;
+            self.loaded_id = None;
+            self.on_disk = identity;
             self.read_as = identity;
         }
         if adopted {
@@ -1213,7 +1586,7 @@ impl Doc {
             if let Content::Other(prev) = &self.content {
                 let path = to.clone();
                 let name = file_name(&path);
-                let stamp = self.on_disk;
+                let stamp = self.on_disk.map(stamp_of_saved);
                 prev.update(cx, move |p, _| {
                     p.item.path = path;
                     p.item.name = name;
@@ -1224,6 +1597,9 @@ impl Doc {
                 });
             }
             self.siblings.clear();
+            // Another writer could already have replaced the new file
+            // while the worker's reply was on its way.
+            self.on_disk_changed(std::slice::from_ref(&to), cx);
             let sending = cx.messenger();
             std::thread::spawn(move || {
                 let siblings = list_siblings(&to);
@@ -1244,19 +1620,51 @@ impl Doc {
         self.ask_panel_after(purpose, After::Nothing, cx);
     }
 
+    fn close_panels(&mut self, cx: &mut Cx<Self>) {
+        if let Some(question) = self.save_question.take() {
+            question.window.close(cx);
+        }
+        for (_, panel) in self.panels.drain(..) {
+            panel.close();
+        }
+        if let Some(pad) = self.pad.take() {
+            pad.close(cx);
+        }
+        if let Some(resize) = self.resize.take() {
+            resize.close(cx);
+        }
+    }
+
     fn ask_panel_after(&mut self, purpose: Purpose, after: After, cx: &mut Cx<Self>) {
+        // (Asked for again in a look, the one that is up comes forward.)
+        self.panels.retain(|(_, panel)| panel.is_open());
+        if self.shared.look
+            && let Some((_, panel)) = self.panels.iter().find(|(of, _)| *of == purpose && after == After::Nothing)
+        {
+            panel.with(|cx| cx.activate_window());
+            return;
+        }
         let path = &self.path;
-        let dir = path.parent().map_or_else(|| std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from), Path::to_path_buf);
+        let home = || std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        // (A look's file is in a folder that goes away: its copy is offered
+        // at home, by the name it has.)
+        let view_only = self.shared.view_only;
+        let dir = path.parent().filter(|_| !view_only).map_or_else(home, Path::to_path_buf);
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let named = |suffix: &str, ext: &str| match path.extension() {
+            Some(e) if view_only && e.eq_ignore_ascii_case(ext) => file_name(path),
+            _ if view_only => format!("{stem}.{ext}"),
+            _ => format!("{stem}{suffix}.{ext}"),
+        };
         let (title, panel) = match purpose {
             Purpose::Open => ("Open", FilePanel::open(dir)),
             Purpose::SaveAs if !is_pdf(path) => {
                 // A picture: its own format if we write it, else PNG.
                 let ext = Some(path.as_path()).filter(|p| edit::save_format(p).is_some()).and_then(Path::extension).map_or("png".into(), |e| e.to_string_lossy().to_lowercase());
-                ("Save As", FilePanel::save(dir, format!("{stem} copy.{ext}")).types(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"]))
+                ("Save As", FilePanel::save(dir, named(" copy", &ext)).types(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"]))
             }
-            Purpose::SaveAs => ("Save As", FilePanel::save(dir, format!("{stem} copy.pdf")).types(&["pdf"])),
-            Purpose::Export => ("Export Flattened PDF", FilePanel::save(dir, format!("{stem} (flattened).pdf")).types(&["pdf"])),
+            Purpose::SaveAs => ("Save As", FilePanel::save(dir, named(" copy", "pdf")).types(&["pdf"])),
+            Purpose::Export => ("Export Flattened PDF", FilePanel::save(dir, named(" (flattened)", "pdf")).types(&["pdf"])),
         };
         let (to, load, for_act) = (cx.messenger(), self.load_id, matches!(after, After::Act(_)));
         let panel = file_panel::show(title, panel, move |answer| match answer.result {
@@ -1272,6 +1680,8 @@ impl Doc {
         // (Kept for the act: a second Quit brings it forward.)
         if for_act {
             self.act_panel = Some(panel);
+        } else if self.shared.look || purpose != Purpose::Open {
+            self.panels.push((purpose, panel));
         }
     }
 
@@ -1290,12 +1700,21 @@ impl Doc {
                     }
                     return;
                 }
+                if self.shared.view_only && self.as_it_is(&path) {
+                    return self.write(SaveTarget::Copy(path), after, cx);
+                }
                 self.ensure_editor(cx);
-                self.write(SaveTarget::SaveAs(path), after, cx);
+                self.write(self.save_as(path), after, cx);
             }
-            Purpose::SaveAs => self.write(SaveTarget::SaveAs(path), after, cx),
+            Purpose::SaveAs => self.write(self.save_as(path), after, cx),
             Purpose::Export => self.write(SaveTarget::Flatten(path), after, cx),
         }
+    }
+
+    /// What Save As to `path` writes: the file the window shows from then on,
+    /// but in a look that only shows.
+    fn save_as(&self, path: PathBuf) -> SaveTarget {
+        if self.shared.view_only { SaveTarget::Copy(path) } else { SaveTarget::SaveAs(path) }
     }
 
     fn revision_is_current(&self, revision: &QuestionRevision, cx: &WindowCx) -> bool {
@@ -1402,6 +1821,10 @@ impl Doc {
 
     /// Previous (-1) or next (+1) file in the folder.
     fn step(&mut self, d: isize, cx: &mut Cx<Self>) {
+        // (A look at a copy: the file before or after is its app's to show.)
+        if self.shared.view_only {
+            return ask_for_step(d);
+        }
         let Some(i) = self.siblings.iter().position(|p| *p == self.path) else { return };
         let j = i as isize + d;
         if j < 0 || j as usize >= self.siblings.len() {
@@ -1429,7 +1852,10 @@ impl Doc {
 
     fn picture_messages(&self, cx: &mut Cx<Self>) -> impl Fn(EditEvent) + Send + use<> {
         let (to, load) = (cx.messenger(), self.load_id);
-        move |event| {
+        move |mut event| {
+            if let EditEvent::SaveFailed { to, why: SaveWhy::Io(at, error), reason, .. } = &mut event {
+                *reason = olo_kit::widgets::FailureWords::file_error(to, at, error);
+            }
             to.send(DocMsg::Edit(load, event));
         }
     }
@@ -1439,6 +1865,15 @@ impl Doc {
     }
 
     fn menus(&self, cx: &WindowCx) -> Vec<Menu> {
+        let mut menus = self.all_menus(cx);
+        if self.shared.view_only {
+            menus.iter_mut().for_each(|menu| menu.dim(&refused_in_a_look));
+        }
+        menus
+    }
+
+    fn all_menus(&self, cx: &WindowCx) -> Vec<Menu> {
+        let view_only = self.shared.view_only;
         let pdf = match &self.content {
             Content::Pdf(v) => Some(v.read(cx)),
             _ => None,
@@ -1457,7 +1892,7 @@ impl Doc {
                 .enabled(editable && v.dirty() && !v.saving)
                 .item("Save As…", "save-as")
                 .shift_key("s")
-                .enabled(editable)
+                .enabled(editable || (view_only && v.loaded()))
                 .item("Export Flattened PDF…", "export")
                 .enabled(editable)
                 .separator();
@@ -1478,18 +1913,29 @@ impl Doc {
         if let Content::Other(prev) = &self.content
             && prev.read(cx).is_video()
         {
-            let trimming = prev.read(cx).trimming().is_some();
+            let selection = prev.read(cx).trimming();
+            let ready = !self.opening_video && self.trimming.is_none();
+            let can_trim = ready && !self.shared.activity().upgrading;
             let menu = match &self.video_edit {
                 // Editing: its steps, undone and done again, and its tools.
                 Some(e) => {
                     let busy = e.exporting.is_some();
-                    olo_kit::undo::edit_items_as(Menu::new("Edit"), e.undo_name().filter(|_| !busy), e.redo_name().filter(|_| !busy), ("edit-undo", "edit-redo"))
-                        .separator()
+                    let mut edit = olo_kit::undo::edit_items_as(Menu::new("Edit"), e.undo_name().filter(|_| !busy), e.redo_name().filter(|_| !busy), ("edit-undo", "edit-redo"));
+                    for item in &mut edit.items {
+                        if let olo_kit::MenuItem::Action(a) = item {
+                            a.keyed_as = match a.command.as_str() {
+                                "edit-undo" => Some("undo"),
+                                "edit-redo" => Some("redo"),
+                                _ => continue,
+                            };
+                        }
+                    }
+                    edit.separator()
                         .item("Cut", "edit-cut")
-                        .key("x")
+                        .keyed_as("cut")
                         .enabled(!busy && (e.selection.is_some() || e.mark.is_some()))
                         .item("Add Mark", "edit-add-mark")
-                        .key("k")
+                        .keyed_as("crop")
                         .enabled(!busy)
                         .item("Delete Mark", "edit-delete-mark")
                         .enabled(!busy && e.mark.is_some())
@@ -1502,23 +1948,23 @@ impl Doc {
                         .enabled(!busy)
                         .separator()
                         .item("Export…", "edit-export")
-                        .shift_key("e")
+                        .keyed_as("export")
                         .enabled(!busy)
                         .item("Done Editing", "edit-done")
-                        .key("e")
+                        .keyed_as("toggle-video-edit")
                 }
                 None => Menu::new("Edit")
                     .item("Edit Video…", "edit-video")
-                    .key("e")
-                    .enabled(!trimming && !self.trimming)
+                    .keyed_as("toggle-video-edit")
+                    .enabled(ready && selection.is_none())
                     .separator()
                     .item("Trim…", "trim")
                     .key("t")
-                    .enabled(!trimming && !self.trimming)
+                    .enabled(can_trim && selection.is_none())
                     .item("Trim to Selection", "trim-save")
-                    .enabled(trimming)
+                    .enabled(can_trim && selection.is_some_and(Self::can_save_trim))
                     .item("Cancel Trimming", "trim-cancel")
-                    .enabled(trimming),
+                    .enabled(selection.is_some() || self.trimming.is_some()),
             };
             menus.push(menu);
         }
@@ -1675,10 +2121,10 @@ impl Doc {
             menus.push(
                 Menu::new("View")
                     .item("Actual Size", "video-actual")
-                    .key("0")
+                    .keyed_as("zoom-100")
                     .checked(zoom == VideoZoom::Actual)
                     .item("Zoom to Fit", "video-fit")
-                    .key("9")
+                    .keyed_as("zoom-fit")
                     .checked(zoom == VideoZoom::Fit)
                     .item("Zoom to Fill", "video-fill")
                     .shift_key("9")
@@ -1719,10 +2165,10 @@ impl Doc {
         let mut go = Menu::new("Go")
             .item("Previous File", "prev-file")
             .key("[")
-            .enabled(pos.is_some_and(|i| i > 0))
+            .enabled(view_only || pos.is_some_and(|i| i > 0))
             .item("Next File", "next-file")
             .key("]")
-            .enabled(pos.is_some_and(|i| i + 1 < self.siblings.len()));
+            .enabled(view_only || pos.is_some_and(|i| i + 1 < self.siblings.len()));
         // A video's chapters (an Olo recording's marks).
         if let Content::Other(prev) = &self.content {
             let prev = prev.read(cx);
@@ -1762,7 +2208,7 @@ impl Doc {
         if let Some(v) = pdf
             && editable
         {
-            let mut ink = Menu::new("Ink Colour");
+            let mut ink = Menu::new("Ink Color");
             for (k, (name, rgb)) in pdfview::INKS.iter().enumerate() {
                 ink = ink.item(*name, format!("ink:{k}")).checked(v.ink == *rgb);
             }
@@ -1788,6 +2234,9 @@ impl Doc {
     }
 
     fn run(&mut self, command: &str, cx: &mut Cx<Self>) {
+        if self.shared.view_only && refused_in_a_look(command) {
+            return;
+        }
         if olo_kit::airplay::play_from_menu(command, &self.path.to_string_lossy()) {
             return;
         }
@@ -1914,9 +2363,10 @@ impl Doc {
                 self.ensure_editor(cx);
                 if let Some(edit) = &self.edit {
                     let window = self.id;
+                    let clipboard_at_start = olo_kit::clipboard::copies();
                     self.copying = Some(self.shared.copies.copy(&edit.editor, move |id, result| {
-                        let item = result.map(|r| r.map(|png| olo_kit::ClipboardItem::new_data("image/png", png)));
-                        to_hub(ToHub::Copied(window, id, item));
+                        let result = result.map(|r| r.map(|png| olo_kit::ClipboardItem::new_data("image/png", png)));
+                        to_hub(ToHub::Copied { window, id, clipboard_at_start, result });
                     }));
                     self.check_watch(cx);
                     to_hub(ToHub::CopyChanged);
@@ -2045,16 +2495,22 @@ impl Doc {
     /// New Signature…: the pad, a window of this one's; what's signed is
     /// kept, and placed on this document.
     fn new_signature(&mut self, cx: &mut Cx<Self>) {
-        let (doc, shared) = (cx.view_ref(), self.shared.clone());
+        if self.pad.is_some_and(|pad| pad.with(cx, |cx| cx.activate_window()).is_some()) {
+            return;
+        }
+        let (doc, load) = (cx.view_ref(), self.load_id);
         let pad_done = move |sig: Option<Signature>, cx: &mut WindowCx| {
             let Some(sig) = sig else { return };
-            {
-                let mut signatures = shared.signatures();
-                signatures.push(sig.clone());
-                signature::store(&signatures);
-            }
-            to_hub(ToHub::Signatures);
             doc.update(cx, move |d, cx| {
+                if d.load_id != load {
+                    return;
+                }
+                {
+                    let mut signatures = d.shared.signatures();
+                    signatures.push(sig.clone());
+                    signature::store(&signatures);
+                }
+                to_hub(ToHub::Signatures);
                 if let Content::Pdf(v) = &d.content {
                     v.update(cx, |v, cx| v.place_signature(sig.strokes, sig.aspect, cx));
                 }
@@ -2063,7 +2519,7 @@ impl Doc {
             });
         };
         let (w, h) = signature::PAD_SIZE;
-        olo_kit::open_window_here(cx, WindowOptions::new("New Signature", w, h).min_size(360.0, 200.0).child(), move |_| Pad::new(pad_done));
+        self.pad = olo_kit::open_window_here(cx, WindowOptions::new("New Signature", w, h).min_size(360.0, 200.0).child(), move |_| Pad::new(pad_done));
     }
 
     /// Editing a picture (an Image menu or Edit menu command).
@@ -2103,8 +2559,11 @@ impl Doc {
                 image.update(cx, |v, _| v.set_still(false));
             }
             "resize" => {
-                let (size, doc) = (e.editor.size(), cx.view_ref());
-                olo_kit::open_window_here(cx, WindowOptions::new("Adjust Size", 300.0, 168.0).min_size(300.0, 168.0).child(), move |cx| Resize::new(doc, size, cx));
+                if self.resize.is_some_and(|window| window.with(cx, |cx| cx.activate_window()).is_some()) {
+                    return;
+                }
+                let (size, doc, load) = (e.editor.size(), cx.view_ref(), self.load_id);
+                self.resize = olo_kit::open_window_here(cx, WindowOptions::new("Adjust Size", 300.0, 168.0).min_size(300.0, 168.0).child(), move |cx| Resize::new(doc, load, size, cx));
                 return;
             }
             _ => {}
@@ -2139,14 +2598,38 @@ impl Doc {
         if field {
             return;
         }
-        use std::io::Write as _;
-        let by = if matches!(key, "up" | "left") { -1 } else { 1 };
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "step {by}").and_then(|_| out.flush());
+        ask_for_step(if matches!(key, "up" | "left") { -1 } else { 1 });
         cx.stop_propagation();
     }
 
+    // Before movie menus followed the keyboard profile, Windows also
+    // used Ctrl+Shift+Z for Redo. Keep it until the person changes Redo
+    // or assigns that shortcut, even as the first of two presses.
+    fn previous_video_redo(e: &KeyDownEvent) -> bool {
+        use olo_kit::keys::{Shortcut, evdev, pressed, profile};
+        use olo_protocol::{Chord, CommandKey, Keys, Platform};
+
+        let z = evdev("z");
+        if !pressed(&Shortcut::command(z).shifted(), &e.keystroke) {
+            return false;
+        }
+        let p = profile();
+        if p.platform != Platform::Windows || p.command_key != CommandKey::Control || p.shortcuts.contains_key("app.redo") {
+            return false;
+        }
+        let layout = olo_protocol::letters::current();
+        let Some(old) = layout.press(Chord { ctrl: true, shift: true, ..Chord::new(z) }) else { return false };
+        !p.shortcuts.iter().any(|(id, keys)| {
+            keys.iter().filter_map(|s| s.parse::<Keys>().ok()).any(|k| layout.press(k.first) == Some(old))
+                && olo_protocol::app_keys::by_id(id).and_then(|entry| entry.app).is_none_or(|app| app == APP_ID)
+        })
+    }
+
     fn keys(&mut self, e: &KeyDownEvent, cx: &mut Cx<Self>) {
+        if self.video_edit.is_some() && e.keystroke.modifiers.control && e.keystroke.modifiers.shift && Self::previous_video_redo(e) && self.command("redo", cx) {
+            cx.stop_propagation();
+            return;
+        }
         let key = e.keystroke.key.as_str();
         let plain = !e.keystroke.modifiers.modified();
         // A video or a sound: `>` a speed faster, `<` slower.
@@ -2237,6 +2720,10 @@ impl Doc {
                 }
                 _ => {}
             },
+            Content::Failed(_) if plain && matches!(key, "up" | "down" | "left" | "right") => {
+                self.step(if matches!(key, "left" | "up") { -1 } else { 1 }, cx);
+                cx.stop_propagation();
+            }
             Content::Other(prev) if plain && matches!(key, "up" | "down" | "left" | "right" | "space" | "p") => {
                 // A video or a sound: ← and → move its time by 10 s, ↑ and ↓
                 // go to the next file.
@@ -2334,7 +2821,7 @@ impl Doc {
     /// The PDF toolbar: tools, Sign, zoom and where you are.
     fn toolbar(&self, v: &Child<PdfView>, cx: &Cx<Self>) -> Element {
         let pv = v.read(cx);
-        let editable = pv.editable && pv.loaded();
+        let editable = pv.edits() && pv.loaded();
         let cmd = |c: &'static str| cx.listener(move |d: &mut Doc, _: &ClickEvent, cx| d.run(c, cx));
         let page = pv.loaded().then(|| olo_kit::tr!("Page {} of {}", pv.current_page + 1, pv.geoms.len()));
         let width = |text: olo_kit::SharedString| f32::from(style::text_width(text, style::PLAIN_SIZE, style::ui_font(FontWeight::NORMAL))).ceil();
@@ -2426,32 +2913,65 @@ impl Doc {
             .into_any_element()
     }
 
-    /// Trim… (a video): handles on its timeline (the player's own,
-    /// `PreviewView::set_trimming`), Cancel and Trim over it; Trim copies
-    /// the stretch kept into "NAME (trimmed).mp4" beside it on a worker
-    /// (`olo_video::trim`: nothing encoded again) and shows that.
+    /// Stop the old document's worker when the window closes or changes files.
+    fn retire_trim(&mut self) {
+        if let Some(cancel) = self.trimming.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn can_save_trim((from, to): (f64, f64)) -> bool {
+        // A handle can land at 0.4 on a clip ending at 0.5. Subtracting
+        // those times rounds the permitted tenth of a second down.
+        to > from && to - from + f64::EPSILON * to >= 0.1
+    }
+
+    /// Trim… puts handles on the timeline. A worker copies the selected
+    /// stretch without encoding it again and returns the name it saved.
     fn trim_command(&mut self, command: &str, cx: &mut Cx<Self>) {
+        if let Some(cancel) = &self.trimming {
+            if command == "trim-cancel" {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if self.opening_video || self.video_edit.is_some() {
+            return;
+        }
         let Content::Other(prev) = &self.content else { return };
         match command {
+            "trim" if self.shared.activity().upgrading => return,
             "trim" => prev.update(cx, |p, cx| p.set_trimming(true, cx)),
             "trim-cancel" => prev.update(cx, |p, cx| p.set_trimming(false, cx)),
             _ => {
-                let Some((from, to)) = prev.read(cx).trimming() else { return };
+                let Some((from, to)) = prev.read(cx).trimming().filter(|&range| Self::can_save_trim(range)) else { return };
+                // Reserve the worker before changing the handles. An
+                // upgrade must either wait for it or prevent it starting.
+                let saving = {
+                    let mut activity = self.shared.activity();
+                    if activity.upgrading {
+                        return;
+                    }
+                    activity.flag(true)
+                };
                 prev.update(cx, |p, cx| {
-                    p.stop(cx);
+                    // Keep the player for Cancel Trimming and for a retry if the save fails.
+                    if p.playing_video() {
+                        p.toggle_playback(cx);
+                    }
                     p.set_trimming(false, cx);
                 });
-                self.trimming = true;
-                let (src, done, load) = (self.path.clone(), cx.messenger(), self.load_id);
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.trimming = Some(cancel.clone());
+                let (src, source, done, load) = (self.path.clone(), self.shown_file(cx), cx.messenger(), self.load_id);
+                // If the last window closes, let the worker remove its draft before Viewer exits.
+                let hold = olo_kit::expect_window();
                 std::thread::spawn(move || {
-                    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let dst = src.with_file_name(format!("{stem} (trimmed).mp4"));
-                    let part = dst.with_extension("mp4.part");
-                    let r = olo_video::trim::trim(&src, &part, from, to).and_then(|_| std::fs::rename(&part, &dst).map_err(|e| e.to_string()));
-                    if r.is_err() {
-                        let _ = std::fs::remove_file(&part);
-                    }
-                    done.send(DocMsg::Trimmed(load, r.map(|()| dst)));
+                    let result = video_edit::trim_new(&src, source, from, to, &cancel);
+                    done.send(DocMsg::Trimmed(load, result));
+                    drop(saving);
+                    olo_kit::upgrade_may_be_free();
+                    drop(hold);
                 });
             }
         }
@@ -2483,7 +3003,13 @@ impl Doc {
                         .bg(style::c(p.scrim))
                         .child(olo_kit::widgets::StringView::new(kept).color(style::c(p.desktop_text)))
                         .child(Button::new("Cancel").min_width(bw).on_click(cx.listener(|d: &mut Doc, _: &ClickEvent, cx| d.trim_command("trim-cancel", cx))))
-                        .child(Button::new("Trim").default(true).min_width(bw).enabled(to - from >= 0.1).on_click(cx.listener(|d: &mut Doc, _: &ClickEvent, cx| d.trim_command("trim-save", cx)))),
+                        .child(
+                            Button::new("Trim")
+                                .default(true)
+                                .min_width(bw)
+                                .enabled(Self::can_save_trim((from, to)) && !self.shared.activity().upgrading)
+                                .on_click(cx.listener(|d: &mut Doc, _: &ClickEvent, cx| d.trim_command("trim-save", cx))),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -2540,11 +3066,13 @@ impl Doc {
                     }
                 }),
             );
-        // Crop and Cancel, floating at the bottom.
+        // The crop frame treats a click outside the selection as a request
+        // to clear it. Keep presses on the buttons out of that handler.
         let has_sel = crop.sel.is_some();
         let bw = m::BUTTON_MIN_WIDTH;
         let buttons = div().absolute().bottom(px(m::SPACING)).left_0().right_0().flex().justify_center().child(
             div()
+                .occlude()
                 .flex()
                 .gap(px(m::SPACING))
                 .p(px(6.0))
@@ -2568,9 +3096,13 @@ impl View for Doc {
             // Export Flattened PDF, another file shown meanwhile): said of
             // it, and nothing of it reaches the file shown now. The rest
             // of what its worker sends is for a view that's gone.
-            DocMsg::Pdf(_, name, Event::SaveFailed { reason, .. }) => self.error(olo_kit::tr!("“{}” couldn't be saved. {}", name, reason), cx),
+            DocMsg::Pdf(_, name, Event::SaveFailed { reason, .. }) => self.error(save_alert(&name, &reason), cx),
             DocMsg::Pdf(..) => {}
-            DocMsg::Stat(path, item) => self.stat(path, item, cx),
+            DocMsg::Stat(load, _) if load != self.load_id => {}
+            DocMsg::Stat(_, found) => {
+                self.found(found.as_ref().map(|(meta, _)| meta), cx);
+                self.stat(found.map(|(_, item)| item), cx);
+            }
             DocMsg::Siblings(path, list) => {
                 if self.path == path {
                     self.siblings = list;
@@ -2579,7 +3111,7 @@ impl View for Doc {
                 }
             }
             DocMsg::Edit(load, ev) if load == self.load_id => self.edit_event(ev, cx),
-            DocMsg::Edit(_, EditEvent::SaveFailed { from, reason, .. }) => self.error(olo_kit::tr!("“{}” couldn't be saved. {}", file_name(&from), reason), cx),
+            DocMsg::Edit(_, EditEvent::SaveFailed { from, reason, .. }) => self.error(save_alert(&file_name(&from), &reason), cx),
             DocMsg::Edit(..) => {}
             DocMsg::CopyChanged => {
                 if let Some(id) = self.copying
@@ -2600,9 +3132,14 @@ impl View for Doc {
                             edit::CopyError::Picture(why) => olo_kit::tr!("This picture can’t be copied: {}.", why),
                         };
                         let doc = cx.view_ref();
+                        let load = self.load_id;
                         let alert = open_alert(cx, "Viewer", "warning", &message, &["OK"], move |_, cx| {
                             if close {
-                                doc.update(cx, |d, cx| d.leave(After::Close, cx));
+                                doc.update(cx, move |d, cx| {
+                                    if d.load_id == load {
+                                        d.leave(After::Close, cx);
+                                    }
+                                });
                             }
                         });
                         if alert.is_some() {
@@ -2615,14 +3152,27 @@ impl View for Doc {
                 }
             }
             DocMsg::OnDisk(paths) => self.on_disk_changed(&paths, cx),
+            DocMsg::Now(load, known, now) if load == self.load_id => self.is_now(known, now, cx),
+            DocMsg::Now(..) => {}
             DocMsg::LookAt(path) => self.leave(After::Open(path), cx),
+            DocMsg::LookOver => self.leave(After::Close, cx),
+            DocMsg::Written(load, to, result) => {
+                let written = result.map_err(|why| self.error(save_alert(&file_name(&to), &why), cx));
+                match written {
+                    _ if load != self.load_id => {}
+                    Ok(file) => self.save_finished(AS_IT_IS, to, false, Some(file), cx),
+                    Err(()) => self.save_failed(AS_IT_IS, cx),
+                }
+            }
             DocMsg::Trimmed(load, result) if load == self.load_id => {
-                self.trimming = false;
+                self.trimming = None;
                 match result {
                     // The trimmed copy shown in this window.
                     Ok(path) => self.leave(After::Open(path), cx),
+                    Err(e) if e == "cancelled" => {}
                     Err(e) => self.error(format!("The video couldn’t be trimmed.\n\n{e}"), cx),
                 }
+                self.settled(cx);
                 cx.invalidate();
             }
             DocMsg::Trimmed(..) => {}
@@ -2632,7 +3182,7 @@ impl View for Doc {
                 self.act_export_ended(id, cx);
                 self.act_export_done(id, ok);
             }
-            m @ (DocMsg::EditPicture(..) | DocMsg::EditPeaks(..) | DocMsg::ExportProgress(..)) => self.video_edit_message(m, cx),
+            m @ (DocMsg::EditPicture(..) | DocMsg::EditPicturesFailed(..) | DocMsg::EditPeaks(..) | DocMsg::ExportProgress(..)) => self.video_edit_message(m, cx),
             DocMsg::RowExported(id, end, edits) => {
                 let ok = !matches!(end, save_all::RowEnd::Failed(_));
                 self.row_exported(id, end, edits, cx);
@@ -2646,19 +3196,39 @@ impl View for Doc {
             DocMsg::Chosen(load, purpose, path, after) if load == self.load_id || purpose == Purpose::Open => self.chosen(purpose, path, after, cx),
             DocMsg::Chosen(..) => {}
             DocMsg::VideoOpened(load, opened) => self.video_opened(load, opened, cx),
-            DocMsg::EditVideo => {
+            DocMsg::EditVideo(request) => {
                 if matches!(&self.content, Content::Other(prev) if prev.read(cx).is_video()) {
-                    self.start_video_edit(cx);
+                    self.edit_video_for(request, cx);
                 } else {
-                    self.pending_edit = true;
+                    self.pending_edit = Some(request);
                 }
             }
             DocMsg::Signatures => cx.invalidate(),
+            DocMsg::DragReady(press, drag) => {
+                if press.upgrade().is_some() {
+                    self.dragging = None;
+                    if let Some(drag) = drag {
+                        olo_kit::dnd::start(cx, drag, |_| DocMsg::Dragged);
+                    }
+                    cx.invalidate();
+                }
+            }
             DocMsg::Dragged => {}
         }
     }
 
     fn command(&mut self, command: &str, cx: &mut Cx<Self>) -> bool {
+        // For a two-step shortcut app_server sends the profile command.
+        // Use the enabled item in the current video menu, as a single key does.
+        if matches!(command, "zoom-100" | "zoom-fit" | "toggle-video-edit" | "undo" | "redo" | "cut" | "crop" | "export") && matches!(&self.content, Content::Other(p) if p.read(cx).is_video()) {
+            let target = self.menus(cx).into_iter().flat_map(|menu| menu.items).find_map(|item| match item {
+                olo_kit::MenuItem::Action(a) if a.enabled && a.keyed_as == Some(command) => Some(a.command),
+                _ => None,
+            });
+            let Some(target) = target else { return false };
+            self.run(&target, cx);
+            return true;
+        }
         self.run(command, cx);
         true
     }
@@ -2673,10 +3243,10 @@ impl View for Doc {
     }
 
     fn window_closing(&mut self, cx: &mut Cx<Self>) {
+        self.dragging = None;
+        self.retire_trim();
         self.retire_video_editor(cx);
-        if let Some(question) = self.save_question.take() {
-            question.window.close(cx);
-        }
+        self.close_panels(cx);
         self.busy_said.store(false, Ordering::Relaxed);
         to_hub(ToHub::Closed(self.id));
     }
@@ -2692,6 +3262,7 @@ impl View for Doc {
             _ => self.speed,
         };
         let shown = Shown {
+            recording: self.recording.map(|id| SavedRecording { id, edit: self.pending_edit.is_some() || self.opening_video }),
             page: match &self.content {
                 Content::Pdf(v) => v.read(cx).current_page,
                 Content::Other(p) => p.read(cx).pages_shown().map_or(0, |(_, at)| at),
@@ -2718,7 +3289,8 @@ impl View for Doc {
         {
             v.update(cx, |v, cx| v.set_show(show, cx));
         }
-        self.busy_said.store(self.busy(cx), Ordering::Relaxed);
+        // (An edit undone leaves nothing unsaved either.)
+        self.settled(cx);
         // A playing video keeps the screen awake.
         let playing = matches!(&self.content, Content::Other(p) if p.read(cx).playing_video());
         if playing != self.awake {
@@ -2746,7 +3318,7 @@ impl View for Doc {
                         e.clone(),
                         style::PLAIN_SIZE,
                         style::ui_font(FontWeight::NORMAL),
-                        style::disabled_text(&p),
+                        style::failure_ink(&p, p.panel_background),
                         b.size.width - px(2.0 * m::WINDOW_INSET),
                     );
                     agent::record(g, agent::Node::label(e.clone(), at));
@@ -2765,6 +3337,15 @@ impl View for Doc {
                         }
                         area.flex().flex_col().child(video).child(timeline).child(bar)
                     }
+                    // Quick Look has its own footer. Viewer needs the same
+                    // search limit next to the rows it can actually show.
+                    None if matches!(prev.read(cx).body(), Some(Body::Table { limited: true, .. })) => {
+                        let notice = olo_kit::widgets::StringView::new(prev.read(cx).note()).wrap(true).small(true);
+                        area.flex()
+                            .flex_col()
+                            .child(div().flex_1().min_h_0().child(prev))
+                            .child(div().flex_shrink_0().bg(style::c(p.panel_background)).px(px(m::WINDOW_INSET)).py(px(m::TIGHT)).child(notice))
+                    }
                     None => {
                         let mut area = area.child(prev);
                         if let Some(overlay) = self.crop_overlay(prev, cx) {
@@ -2776,7 +3357,7 @@ impl View for Doc {
                 if let Some(bar) = self.trim_bar(prev, cx) {
                     area = area.child(bar);
                 }
-                if self.copying.is_some() || self.edit.as_ref().is_some_and(|e| e.editor.busy || e.editor.saving) {
+                if self.copying.is_some() || self.dragging.is_some() || self.edit.as_ref().is_some_and(|e| e.editor.busy || e.editor.saving) {
                     let spin = canvas(|g, b| {
                         let p = theme::palette();
                         style::spinner(g, point(b.right() - px(20.0), b.top() + px(20.0)), 9.0, style::disabled_text(&p));
@@ -2794,20 +3375,30 @@ impl View for Doc {
                 div().size_full().flex().flex_col().children(toolbar).child(div().flex_1().min_h_0().child(pages)).into_any_element()
             }
         };
-        div()
+        let root = div()
             .size_full()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d: &mut Doc, e: &KeyDownEvent, cx| d.keys(e, cx)))
+            .on_window_mouse_up(cx.listener(|d: &mut Doc, event: &MouseUpEvent, cx| {
+                if event.button == MouseButton::Left && d.dragging.take().is_some() {
+                    cx.invalidate();
+                }
+            }))
             // A look following its panel: its arrows are the panel's, before
             // what it shows (a text, a PDF) takes them to scroll.
-            .capture_key_down(cx.listener(|d: &mut Doc, e: &KeyDownEvent, cx| d.follow_keys(e, cx)))
-            .on_drop(|paths: &ExternalPaths, _| {
+            .capture_key_down(cx.listener(|d: &mut Doc, e: &KeyDownEvent, cx| d.follow_keys(e, cx)));
+        let root = if self.shared.view_only {
+            root
+        } else {
+            root.on_drop(|paths: &ExternalPaths, _| {
                 for p in paths.paths() {
                     to_hub(ToHub::Open(p.to_path_buf()));
                 }
             })
+        };
+        root
             // (Full screen and in Presentation, the bar's still there for
             // its keys, but none of it shows.)
             .child(if show { div().h(px(0.0)).overflow_hidden().child(bar) } else { div().child(bar) })
@@ -2820,6 +3411,7 @@ impl View for Doc {
 /// proportion if asked.
 struct Resize {
     doc: ViewRef<Doc>,
+    load: u64,
     size: (u32, u32),
     w: Child<TextField>,
     h: Child<TextField>,
@@ -2827,7 +3419,7 @@ struct Resize {
 }
 
 impl Resize {
-    fn new(doc: ViewRef<Doc>, size: (u32, u32), cx: &mut Cx<Self>) -> Resize {
+    fn new(doc: ViewRef<Doc>, load: u64, size: (u32, u32), cx: &mut Cx<Self>) -> Resize {
         let w = text_field(cx, |f| f.name("Width"));
         let h = text_field(cx, |f| f.name("Height"));
         w.update(cx, |f, cx| f.set_text(size.0.to_string(), cx));
@@ -2856,7 +3448,7 @@ impl Resize {
             }
             cx.invalidate();
         });
-        Resize { doc, size, w, h, keep: true }
+        Resize { doc, load, size, w, h, keep: true }
     }
 
     fn values(&self, cx: &WindowCx) -> Option<(u32, u32)> {
@@ -2868,8 +3460,11 @@ impl Resize {
 
     fn done(&mut self, apply: bool, cx: &mut Cx<Self>) {
         if apply && let Some((w, h)) = self.values(cx) {
+            let load = self.load;
             self.doc.update(cx, move |d, cx| {
-                if let Some(e) = &mut d.edit {
+                if d.load_id == load
+                    && let Some(e) = &mut d.edit
+                {
                     e.editor.push(Op::Resize { w, h });
                     d.update_title(cx);
                     cx.invalidate();
@@ -2923,18 +3518,35 @@ impl View for Resize {
 /// Dragging the document out (from a picture that fits the window): the
 /// file, and for a common picture format its bytes too, for programs that
 /// take an image rather than a file.
-fn file_drag(path: &Path) -> olo_kit::OutgoingDrag {
+fn file_drag(path: &Path, shown: Option<files::Identity>, press: &Weak<()>) -> Option<olo_kit::OutgoingDrag> {
+    use std::io::Read;
+
+    const MAX_IMAGE: u64 = 16 << 20;
+    #[cfg(test)]
+    key_tests::answers(path);
+    if press.strong_count() == 0 {
+        return None;
+    }
     let mut drag = olo_kit::dnd::files(&[path.to_path_buf()], true, false);
     let mime = olo_xdg::mime::for_path(path);
-    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= 16 << 20);
-    if matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-        && small
-        && let Ok(bytes) = std::fs::read(path)
-    {
-        // After the file: a folder takes the file, an editor the picture.
-        drag.types.push((mime, Arc::from(bytes)));
+    if matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+        let entry = files::entry::Entry::open_to_read(path).ok()??;
+        let file = entry.read_file().ok()?;
+        let source = files::Identity::of(&file.metadata().ok()?);
+        if shown.is_some_and(|shown| source != shown) || press.strong_count() == 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let read = source.size <= MAX_IMAGE && (&file).take(MAX_IMAGE + 1).read_to_end(&mut bytes).is_ok();
+        if press.strong_count() == 0 || files::Identity::of(&std::fs::metadata(path).ok()?) != source {
+            return None;
+        }
+        if read && bytes.len() as u64 <= MAX_IMAGE {
+            // A folder takes the file, an editor the picture.
+            drag.types.push((mime, Arc::from(bytes)));
+        }
     }
-    drag
+    Some(drag)
 }
 
 /// View ▸ Playback Speed: slower and faster (`<` and `>`), then each
@@ -2952,17 +3564,50 @@ fn speed_menu(rate: f64) -> Menu {
     olo_preview::kit::speed_items(menu, rate)
 }
 
+/// Asks the panel a look follows for the file before (-1) or after (1): a
+/// line on stdout, which it reads.
+fn ask_for_step(by: isize) {
+    tell_panel(format!("step {by}"));
+}
+
+/// One writer keeps the panel's steps in order even when its pipe fills.
+fn tell_panel(line: String) {
+    use std::io::Write as _;
+    use std::sync::{OnceLock, mpsc};
+    static WRITER: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+    let send = WRITER.get_or_init(|| {
+        let (send, lines) = mpsc::channel();
+        if let Err(error) = std::thread::Builder::new().name("viewer-panel".to_owned()).spawn(move || {
+            for line in lines {
+                let mut out = std::io::stdout().lock();
+                if let Err(error) = writeln!(out, "{line}").and_then(|_| out.flush()) {
+                    tracing::warn!("Viewer lost its file panel: {error}");
+                    break;
+                }
+            }
+        }) {
+            tracing::warn!("Viewer couldn’t start its file panel writer: {error}");
+        }
+        send
+    });
+    let _ = send.send(line);
+}
+
 fn main() {
     olo_crash::install();
     // A session or install from before the rename (Tabula) carries on.
     olo_xdg::legacy::adopt();
     // (Before any other thread: the few that read the text in pictures.)
     olo_preview::kit::at_start();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect::<Result<Vec<_>, _>>() else {
+        eprintln!("olo-viewer: the file name is not UTF-8");
+        std::process::exit(2);
+    };
     // (A look is its own process, which the panel that asked for it can
     // put away.)
     let look = args.iter().any(|a| a == "--look");
     let follow = look && args.iter().any(|a| a == "--follow");
+    let view_only = look && args.iter().any(|a| a == "--view-only");
     let over = args.iter().find_map(|a| a.strip_prefix("--over=")).map(str::to_owned);
     if !look && instance::forward(APP_ID, &args) {
         return;
@@ -2988,7 +3633,7 @@ fn main() {
                 }
             }
         });
-        let shared = Arc::new(Shared { look, follow, video, save_video, copies: Arc::default(), signatures: Mutex::new(signature::load()), busy: Mutex::default() });
+        let shared = Arc::new(Shared { look, follow, view_only, video, save_video, copies: Arc::default(), signatures: Mutex::new(signature::load()), busy: Mutex::default() });
         let mut hub = Hub { docs: Vec::new(), shared: shared.clone(), over, watch: None, next: 0, save_all: Default::default() };
         hub.serve(app);
         // What the panel says to show, a line at a time, on a thread.
@@ -3001,6 +3646,7 @@ fn main() {
                         to_hub(ToHub::LookAt(path));
                     }
                 }
+                to_hub(ToHub::LookOver);
             });
             if let Err(e) = read {
                 tracing::warn!("a look can't follow its panel: {e}");
@@ -3016,13 +3662,17 @@ fn main() {
             serde_json::to_string(&Saved { files: docs.iter().map(|d| d.file.clone()).collect(), speeds: docs.iter().map(|d| d.speed).collect(), shown: docs.iter().map(|d| d.shown).collect() }).ok()
         });
         // Unsaved changes, or a save under way: the new version waits.
+        let due = shared.clone();
+        olo_kit::on_upgrade_due(move || due.activity().upgrading = true);
+        let failed = shared.clone();
+        olo_kit::on_upgrade_failed(move || failed.activity().upgrading = false);
         let busy = shared.clone();
-        olo_kit::upgrade_waits_while(move || busy.busy.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|b| b.upgrade().is_some_and(|b| b.load(Ordering::Relaxed))));
+        olo_kit::upgrade_waits_while(move || busy.upgrade_waits());
         let restored = olo_kit::restored_state().filter(|_| !look).and_then(|s| serde_json::from_str::<Saved>(&s).ok());
         match restored {
             Some(saved) if !saved.files.is_empty() => {
                 for (k, f) in saved.files.into_iter().enumerate() {
-                    hub.open_file_as(f, false, saved.speeds.get(k).copied(), saved.shown.get(k).copied().unwrap_or_default());
+                    hub.open_file_as(f, None, saved.speeds.get(k).copied(), saved.shown.get(k).copied().unwrap_or_default());
                 }
             }
             _ => hub.open_from_command_line(&args),
@@ -3080,6 +3730,100 @@ mod key_tests {
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(75);
 
     #[test]
+    fn an_upgrade_waits_for_a_clean_pictures_save_as_before_the_next_draw() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-upgrade-write-");
+        let original = dir.path().join("Original.png");
+        let copy = dir.path().join("Copy.png");
+        picture_fixture(&original);
+        let window = open(original, false);
+        loaded(&window, "Original.png");
+        let (events, deliver) = hold_picture_replies(&window);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let to = copy.clone();
+        window.update(move |d, cx| {
+            d.chosen(Purpose::SaveAs, to, After::Nothing, cx);
+            tx.send(d.shared.upgrade_waits()).unwrap();
+        });
+        let held = rx.recv_timeout(HANG_GUARD).unwrap();
+        let saved = picture_save_reply(&events);
+        expect_picture_write(&saved, &copy, Some(0));
+        deliver(saved);
+        assert_eq!(shown_document(&window), ("Copy.png".into(), false));
+        window.close();
+        assert!(held, "the upgrade could end Viewer with a save in progress");
+    }
+
+    #[test]
+    fn ordinary_save_keeps_a_replacement_picture_and_pdf() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-replaced-");
+        let replace = |path: &Path| {
+            let other = path.with_extension("new");
+            std::fs::copy(path, &other).unwrap();
+            std::fs::File::open(&other).unwrap().set_modified(path.metadata().unwrap().modified().unwrap()).unwrap();
+            std::fs::rename(other, path).unwrap();
+            files::Identity::at(path).unwrap()
+        };
+        let picture = dir.path().join("Photo.png");
+        picture_fixture(&picture);
+        let window = open(picture.clone(), false);
+        loaded(&window, "Photo.png");
+        let (events, deliver) = hold_picture_replies(&window);
+        window.update(|d, cx| d.run("rotate-right", cx));
+        let shown = events.recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(shown, EditEvent::Shown { .. }));
+        deliver(shown);
+        let other = replace(&picture);
+        window.update(|d, cx| d.run("save", cx));
+        let refused = matches!(picture_save_reply(&events), EditEvent::SaveFailed { why: SaveWhy::Changed, .. });
+        let kept = files::Identity::at(&picture).unwrap() == other;
+        window.close();
+
+        let form = dir.path().join("Form.pdf");
+        std::fs::write(&form, pdfdoc::tests::sample_form()).unwrap();
+        let window = open(form.clone(), false);
+        let (events, _) = hold_pdf_replies(&window, form.clone());
+        window.update(|d, cx| edit_pdf_text(d, "A new address", cx));
+        assert!(shown_document(&window).1);
+        let other = replace(&form);
+        window.update(|d, cx| d.run("save", cx));
+        let pdf_refused = matches!(pdf_write_reply(&events), Event::SaveFailed { why: Some(SaveWhy::Changed), .. });
+        window.close();
+        assert_eq!((refused, kept, pdf_refused, files::Identity::at(&form).unwrap() == other), (true, true, true, true));
+    }
+
+    #[test]
+    fn save_as_shows_the_file_replaced_before_the_reply_in_another_folder() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-save-as-watch-");
+        let source = dir.path().join("Original.png");
+        let folder = dir.path().join("Copies");
+        std::fs::create_dir(&folder).unwrap();
+        let copy = folder.join("Copy.png");
+        picture_fixture(&source);
+        let window = open(source, false);
+        loaded(&window, "Original.png");
+        let (events, deliver) = hold_picture_replies(&window);
+        let to = copy.clone();
+        window.update(move |d, cx| d.chosen(Purpose::SaveAs, to, After::Nothing, cx));
+        let saved = picture_save_reply(&events);
+        expect_picture_write(&saved, &copy, Some(0));
+        let other = folder.join("new");
+        std::fs::copy(&copy, &other).unwrap();
+        std::fs::File::open(&other).unwrap().set_modified(copy.metadata().unwrap().modified().unwrap()).unwrap();
+        std::fs::rename(other, &copy).unwrap();
+        let replacement = files::Identity::at(&copy).unwrap();
+        deliver(saved);
+        olo_kit::lint::until_drawn(&window, "the saved picture in its new folder", move |d, cx| {
+            d.path == copy && d.looking.is_none() && !d.siblings.is_empty() && matches!(&d.content, Content::Other(p) if p.read(cx).body().is_some())
+        });
+        let shown = olo_kit::lint::drawn(&window, |cx| cx.update_main_view(|d: &mut Doc, cx| d.shown_file(cx)).unwrap());
+        window.close();
+        assert_eq!(shown, replacement);
+    }
+
+    #[test]
     fn viewer_ignores_retired_picture_save_results() {
         let _lint = olo_kit::lint::Lint::new();
         let dir = tempfile::tempdir().unwrap();
@@ -3103,6 +3847,40 @@ mod key_tests {
         assert_eq!((shown.as_str(), dirty), ("late-picture-next.png", true), "the earlier write leaves the next picture's edits alone");
         assert_eq!(image::image_dimensions(a).unwrap(), (10, 30));
         window.close();
+    }
+
+    #[test]
+    fn viewer_explains_a_failed_pdf_save_as_in_the_windows_language() {
+        if olo_kit::lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+            child.env("OLO_LANGUAGE", "de");
+        })
+        .is_some()
+        {
+            return;
+        }
+        olo_kit::words::set("de");
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-save-as-error-");
+        let original = dir.path().join("Formular.pdf");
+        std::fs::write(&original, pdfdoc::tests::sample_form()).unwrap();
+        let window = open(original.clone(), false);
+        let (events, deliver) = hold_pdf_replies(&window, original);
+        let to = dir.path().join("Ausgabe").join("Kopie.pdf");
+        window.update(move |d, cx| d.chosen(Purpose::SaveAs, to, After::Nothing, cx));
+        deliver(pdf_write_reply(&events));
+        olo_kit::lint::until_drawn(&window, "the failed save", |d, _| d.writing.is_none());
+        let alerts = olo_kit::ask_windows_with(HANG_GUARD, |cx, reply| {
+            cx.flush_then(move |cx| {
+                let words = olo_kit::agent::tree(cx).nodes.into_iter().filter_map(|n| n.name).collect::<Vec<_>>();
+                if words.iter().any(|s| s.contains("Kopie.pdf")) {
+                    let _ = reply.send(words);
+                    cx.close_window();
+                }
+            });
+        });
+        window.close();
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].iter().any(|s| s.contains("Der Ordner „Ausgabe“ wurde nicht gefunden.")), "{alerts:?}");
     }
 
     /// A save the folder can't take without the risk of replacing
@@ -3194,7 +3972,7 @@ mod key_tests {
         loaded(&window, "file-with-no-editor.txt");
         deliver(failed);
         assert_eq!(shown_document(&window), ("file-with-no-editor.txt".to_owned(), false));
-        assert_eq!(answer_alert("failed-picture-before.png” couldn't be saved.", "OK"), 1);
+        assert_eq!(answer_alert("failed-picture-before.png” couldn’t be saved.", "OK"), 1);
         window.close();
     }
 
@@ -3236,7 +4014,7 @@ mod key_tests {
     }
 
     #[test]
-    fn viewer_ignores_an_unsaved_answer_for_a_retired_file() {
+    fn viewer_closes_the_unsaved_question_for_a_retired_file() {
         let _lint = olo_kit::lint::Lint::new();
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("stale-question-first.png");
@@ -3250,11 +4028,14 @@ mod key_tests {
         window.update(move |d, cx| {
             d.run("rotate-right", cx);
             d.leave(After::Open(asked_for), cx);
-            d.finish(After::Open(current), cx);
         });
+        const QUESTION: &str = "Save changes to “stale-question-first.png” before moving on?";
+        assert_eq!(shown_document(&window), ("stale-question-first.png".into(), true));
+        assert!(crate::save_all_tests::alert_up(QUESTION));
+        window.update(move |d, cx| d.finish(After::Open(current), cx));
         loaded(&window, "stale-question-current.png");
         window.update(|d, cx| d.run("rotate-left", cx));
-        assert_eq!(answer_alert("Save changes to “stale-question-first.png” before moving on?", "Don’t Save"), 1);
+        assert!(!crate::save_all_tests::alert_up(QUESTION));
         assert_eq!(shown_document(&window), ("stale-question-current.png".into(), true));
         window.close();
     }
@@ -3330,6 +4111,36 @@ mod key_tests {
             })
             .collect();
         assert_eq!(restored, [true, true], "stepping and closing both wait to ask about the Undo");
+    }
+
+    #[test]
+    fn save_as_can_return_to_the_first_name() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.png");
+        let b = dir.path().join("B.png");
+        let moved = dir.path().join("moved.png");
+        picture_fixture(&a);
+        let window = open(a.clone(), false);
+        loaded(&window, "A.png");
+        let (events, deliver) = hold_picture_replies(&window);
+        window.update(|d, cx| d.run("rotate-right", cx));
+        for path in [&b, &a] {
+            let to = path.clone();
+            window.update(move |d, cx| d.chosen(Purpose::SaveAs, to, After::Nothing, cx));
+            let answer = picture_save_reply(&events);
+            expect_picture_write(&answer, path, Some(1));
+            deliver(answer);
+            assert_eq!(shown_document(&window), (file_name(path), false));
+            if path == &b {
+                std::fs::rename(&a, &moved).unwrap();
+            }
+        }
+        window.close();
+        assert_eq!(image::image_dimensions(moved).unwrap(), (30, 10));
+        for path in [a, b] {
+            assert_eq!(image::image_dimensions(path).unwrap(), (10, 30));
+        }
     }
 
     #[test]
@@ -3519,10 +4330,10 @@ mod key_tests {
             assert_eq!(std::fs::read(original).unwrap(), original_bytes);
             assert_eq!(image::image_dimensions(adopted).unwrap(), if case == Case::LastFails { (30, 10) } else { (10, 30) });
             if case == Case::FirstFails {
-                assert_eq!(answer_alert("“ordered-b.png” couldn't be saved.", "OK"), 1);
+                assert_eq!(answer_alert("“ordered-b.png” couldn’t be saved.", "OK"), 1);
             }
             if case == Case::LastFails {
-                assert_eq!(answer_alert("“ordered-c.png” couldn't be saved.", "OK"), 1);
+                assert_eq!(answer_alert("“ordered-c.png” couldn’t be saved.", "OK"), 1);
             }
             window.close();
         }
@@ -3572,7 +4383,7 @@ mod key_tests {
             let questions = answer_alert("Save changes to “first-copy.png” before moving on?", "Cancel");
             assert_eq!(questions, usize::from(!fails), "an earlier failure cancels the pending step");
             if fails {
-                assert_eq!(answer_alert("“first-in-place.png” couldn't be saved.", "OK"), 1);
+                assert_eq!(answer_alert("“first-in-place.png” couldn’t be saved.", "OK"), 1);
             }
             assert_eq!(image::image_dimensions(original).unwrap(), if fails { (30, 10) } else { (10, 30) });
             window.close();
@@ -3609,7 +4420,7 @@ mod key_tests {
             assert!(look_is_open(&window));
             deliver(saved);
             if fails {
-                assert_eq!(answer_alert("“pending-close.png” couldn't be saved.", "OK"), 1);
+                assert_eq!(answer_alert("“pending-close.png” couldn’t be saved.", "OK"), 1);
                 assert_eq!(answer_alert(question, "Don’t Save"), 0);
                 assert!(look_is_open(&window));
                 window.close();
@@ -3800,7 +4611,7 @@ mod key_tests {
                 }
                 Case::FailedExport => {
                     assert!(still_on_pdf());
-                    assert_eq!(answer_alert("couldn't be saved.", "OK"), 1);
+                    assert_eq!(answer_alert("“flat-one.pdf” couldn’t be saved.", "OK"), 1);
                 }
                 _ => assert_eq!(shown_document(&window), ("export-next.png".into(), false)),
             }
@@ -3904,6 +4715,18 @@ mod key_tests {
         loaded(&window, "video-cut-first.mp4");
         olo_kit::lint::until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 1.0)));
         edit_video(&window);
+        for scale in [2.0, 1.75, 1.5, 1.25, 1.0] {
+            olo_kit::lint::drawn(&window, move |cx| cx.set_headless_scale(scale));
+            olo_kit::lint::settle(&window);
+            let lines = olo_kit::lint::drawn(&window, olo_kit::review::drawn_lines);
+            let row = |label: &str| {
+                let (_, baseline, _) = lines.iter().find(|(s, _, _)| s.contains(label)).unwrap_or_else(|| panic!("Missing {label} in {lines:?}"));
+                (baseline * scale).round() as i32
+            };
+            for label in ["Cut", "Add Mark", "Crop", " kept of ", "Export", "Done"] {
+                assert_eq!(row(label), row("Mute"), "{label} and Mute at {scale}×. {lines:?}");
+            }
+        }
         window.update(|d, cx| {
             d.video_edit.as_mut().expect("video editor").selection = Some((0.3, 0.9));
             d.run("edit-cut", cx);
@@ -3926,6 +4749,379 @@ mod key_tests {
         });
         assert_eq!(shown_document(&window), ("video-cut-next.mp4".into(), true));
         assert_eq!(answer_alert("Stop editing without exporting?", "Stop Editing"), 1);
+    }
+
+    /// Pause the worker once the MP4 is complete, before it takes a name.
+    fn trim_until_sealed(folder: &Path) -> (olo_kit::WindowHandle<Doc>, std::sync::mpsc::Sender<()>) {
+        let src = folder.join("Trip.mp4");
+        video_fixture(&src);
+        let window = open(src, false);
+        loaded(&window, "Trip.mp4");
+        olo_kit::lint::until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 1.0)));
+        let (sealed, resume) = video_edit::export_hold::at_seal();
+        window.update(|d, cx| {
+            d.run("trim", cx);
+            d.run("trim-save", cx);
+        });
+        sealed.recv_timeout(HANG_GUARD).expect("the trim worker never finished writing");
+        (window, resume)
+    }
+
+    #[test]
+    fn viewer_trim_keeps_a_copy_that_arrived_during_the_save_and_ignores_the_old_part_link() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Trip (trimmed).mp4");
+        let part = first.with_extension("mp4.part");
+        let other = dir.path().join("notes");
+        std::fs::write(&other, b"notes").unwrap();
+        symlink(&other, &part).unwrap();
+        let (window, resume) = trim_until_sealed(dir.path());
+        std::fs::write(&first, b"another copy").unwrap();
+        resume.send(()).unwrap();
+        olo_kit::lint::until_drawn(&window, "Trim to finish", |d, _| d.trimming.is_none());
+        let shown = shown_document(&window).0;
+        window.close();
+        assert_eq!(shown, "Trip (trimmed) (2).mp4");
+        assert_eq!(std::fs::read(first).unwrap(), b"another copy");
+        assert_eq!(std::fs::read_link(part).unwrap(), other);
+        assert_eq!(std::fs::read(other).unwrap(), b"notes");
+        let copy = dir.path().join(shown);
+        assert_eq!(copy.symlink_metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(olo_video::read::Video::open(&copy).unwrap().seconds(), 2.0);
+    }
+
+    #[test]
+    fn viewer_trim_cancelled_after_sync_discards_only_its_own_draft() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("Trip (trimmed).mp4.part");
+        std::fs::write(&part, b"unfinished download").unwrap();
+        let (window, resume) = trim_until_sealed(dir.path());
+        window.update(|d, cx| d.run("trim-cancel", cx));
+        olo_kit::lint::settle(&window);
+        resume.send(()).unwrap();
+        olo_kit::lint::until_drawn(&window, "Trim to stop", |d, _| d.trimming.is_none());
+        assert_eq!(shown_document(&window).0, "Trip.mp4");
+        window.update(|d, cx| d.run("trim", cx));
+        let can_retry = olo_kit::lint::drawn(&window, |cx| olo_kit::agent::tree(cx).nodes.iter().any(|n| n.role == "Button" && n.name.as_deref() == Some("Trim")));
+        window.close();
+        assert!(can_retry, "cancelling a trim left the player unable to trim again");
+        assert_eq!(std::fs::read(part).unwrap(), b"unfinished download");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn viewer_trim_neither_publishes_nor_removes_a_replacement_draft() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (window, resume) = trim_until_sealed(dir.path());
+        let draft = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).find(|p| !p.ends_with("Trip.mp4")).unwrap();
+        let mode = draft.metadata().unwrap().permissions().mode() & 0o777;
+        let moved = dir.path().join("moved");
+        std::fs::rename(&draft, &moved).unwrap();
+        symlink(&moved, &draft).unwrap();
+        resume.send(()).unwrap();
+        olo_kit::lint::until_drawn(&window, "Trim to finish", |d, _| d.trimming.is_none());
+        assert_eq!(shown_document(&window).0, "Trip.mp4");
+        assert_eq!(answer_alert("The video couldn’t be trimmed.", "OK"), 1);
+        window.close();
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_link(draft).unwrap(), moved);
+        assert!(!dir.path().join("Trip (trimmed).mp4").exists());
+    }
+
+    #[test]
+    fn mp4_regression_editor_refuses_a_replacement_with_the_same_size_and_mtime() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Trip.mp4");
+        let replacement = dir.path().join("replacement");
+        video_fixture(&src);
+        std::fs::copy(&src, &replacement).unwrap();
+        let old = src.metadata().unwrap();
+        std::fs::File::open(&replacement).unwrap().set_modified(old.modified().unwrap()).unwrap();
+        let replaced = replacement.metadata().unwrap();
+        assert_eq!((old.modified().unwrap(), old.len()), (replaced.modified().unwrap(), replaced.len()));
+        assert_ne!(files::Identity::at(&src).unwrap(), files::Identity::at(&replacement).unwrap());
+        let window = open(src.clone(), false);
+        loaded(&window, "Trip.mp4");
+        olo_kit::lint::until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 1.0)));
+        window.update(move |d, cx| {
+            std::fs::rename(replacement, src).unwrap();
+            d.run("edit-video", cx);
+        });
+        olo_kit::lint::until_drawn(&window, "Edit Video to finish opening", |d, _| !d.opening_video);
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, _| tx.send(d.video_edit.is_some()).unwrap());
+        let editing = rx.recv_timeout(HANG_GUARD).unwrap();
+        let alerts = answer_alert("“Trip.mp4” changed outside this window.", "OK");
+        window.close();
+        assert!(!editing);
+        assert_eq!(alerts, 1);
+    }
+
+    #[test]
+    fn mp4_regression_late_cancel_keeps_the_published_copy_error_visible() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Trip.mp4");
+        video_fixture(&src);
+        let window = open(src, false);
+        loaded(&window, "Trip.mp4");
+        for (error, alerts) in [("cancelled", 0), ("Trip (trimmed) (2).mp4: Input/output error", 1)] {
+            window.update(move |d, cx| {
+                d.trimming = Some(Arc::new(AtomicBool::new(true)));
+                cx.send(DocMsg::Trimmed(d.load_id, Err(error.into())));
+            });
+            olo_kit::lint::until_drawn(&window, "Trim to finish", |d, _| d.trimming.is_none());
+            olo_kit::lint::settle(&window);
+            assert_eq!(answer_alert("The video couldn’t be trimmed.", "OK"), alerts);
+        }
+        window.close();
+    }
+
+    #[test]
+    fn trim_regression_uses_the_video_the_player_opened() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Trip.mp4");
+        let replacement = dir.path().join("replacement");
+        video_fixture(&src);
+        std::fs::copy(&src, &replacement).unwrap();
+        let old = src.metadata().unwrap();
+        std::fs::File::open(&replacement).unwrap().set_modified(old.modified().unwrap()).unwrap();
+        let replaced = replacement.metadata().unwrap();
+        assert_eq!((old.modified().unwrap(), old.len()), (replaced.modified().unwrap(), replaced.len()));
+        let (asked, answer) = stall(&src);
+        let window = open(src.clone(), false);
+        asked();
+        std::fs::rename(&replacement, &src).unwrap();
+        drop(answer);
+        olo_kit::lint::until_drawn(&window, "the replacement video", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).is_video()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| tx.send((d.loaded_as, d.shown_file(cx))).unwrap());
+        let (initial, shown) = rx.recv_timeout(HANG_GUARD).unwrap();
+        window.close();
+        assert_eq!(initial, Some(files::Identity::of(&old)));
+        assert_ne!(initial, shown);
+        assert_eq!(shown, files::Identity::at(&src).unwrap());
+        video_edit::trim_new(&src, shown, 0.0, 1.0, &AtomicBool::new(false)).unwrap();
+        std::fs::rename(dir.path().join("Trip (trimmed).mp4"), &src).unwrap();
+        assert!(video_edit::trim_new(&src, shown, 0.0, 1.0, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn trim_regression_upgrade_waits_for_cleanup_after_close_or_switch() {
+        let _lint = olo_kit::lint::Lint::new();
+        let mut waited = Vec::new();
+        for close in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (window, resume) = trim_until_sealed(dir.path());
+            let (tx, rx) = std::sync::mpsc::channel();
+            window.update(move |d, _| tx.send((d.shared.clone(), d.busy_said.clone(), d.trimming.clone().unwrap())).unwrap());
+            let (shared, busy, cancel) = rx.recv_timeout(HANG_GUARD).unwrap();
+            olo_kit::lint::until_drawn(&window, "the window to report the trim", |d, _| d.busy_said.load(Ordering::Relaxed));
+            if close {
+                window.close();
+            } else {
+                let next = dir.path().join("next.png");
+                picture_fixture(&next);
+                window.update(move |d, cx| d.load(next, cx));
+                loaded(&window, "next.png");
+            }
+            let deadline = std::time::Instant::now() + HANG_GUARD;
+            while busy.load(Ordering::Relaxed) || !cancel.load(Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline, "the window didn't retire the trim");
+                std::thread::park_timeout(std::time::Duration::from_millis(5));
+            }
+            waited.push(shared.upgrade_waits());
+            resume.send(()).unwrap();
+            while shared.upgrade_waits() || Arc::strong_count(&cancel) > 1 {
+                assert!(std::time::Instant::now() < deadline, "the trim didn't finish");
+                std::thread::park_timeout(std::time::Duration::from_millis(5));
+            }
+            if !close {
+                window.close();
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), if close { 1 } else { 2 });
+        }
+        assert_eq!(waited, [true, true], "upgrade should wait for each retiring worker");
+    }
+
+    fn menu_enabled(d: &Doc, cx: &WindowCx, command: &str) -> bool {
+        d.menus(cx)
+            .iter()
+            .flat_map(|m| &m.items)
+            .find_map(|item| match item {
+                olo_kit::MenuItem::Action(a) if a.command.as_ref() == command => Some(a.enabled),
+                _ => None,
+            })
+            .expect("missing menu item")
+    }
+
+    #[test]
+    fn video_menus_follow_the_keyboard_profile() {
+        use olo_protocol::{KeyboardProfile, Keys, Platform, app_keys, shortcuts};
+
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Trip.mp4");
+        video_fixture(&path);
+        let window = open(path, false);
+        loaded(&window, "Trip.mp4");
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| tx.send(d.menus(cx)).unwrap());
+        let menus = rx.recv_timeout(HANG_GUARD).unwrap();
+        window.close();
+
+        let keys = |command: &str, profile: &KeyboardProfile| {
+            let item = menus.iter().find_map(|m| m.find_action(command)).expect(command);
+            let entry = app_keys::app_key(APP_ID, item.keyed_as.unwrap_or(&item.command)).expect(command);
+            shortcuts::working_keys(entry.id, profile)
+        };
+        for (platform, modifier) in [(Platform::Mac, "Cmd"), (Platform::Windows, "Ctrl"), (Platform::Beos, "Alt")] {
+            let profile = KeyboardProfile::builtin(platform);
+            for (command, key) in [("edit-video", "E"), ("trim", "T"), ("video-actual", "0"), ("video-fit", "9"), ("video-fill", "Shift+9")] {
+                assert_eq!(keys(command, &profile), [format!("{modifier}+{key}").parse::<Keys>().unwrap()], "{platform:?} {command}");
+            }
+        }
+        let mut profile = KeyboardProfile::builtin(Platform::Windows);
+        profile.shortcuts.insert("viewer.zoom-100".into(), Vec::new());
+        profile.shortcuts.insert("viewer.zoom-fit".into(), vec!["Ctrl+F7".into()]);
+        assert!(keys("video-actual", &profile).is_empty());
+        assert_eq!(keys("video-fit", &profile), ["Ctrl+F7".parse::<Keys>().unwrap()]);
+    }
+
+    #[test]
+    fn video_menus_take_two_step_shortcuts_only_when_enabled() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Trip.mp4");
+        video_fixture(&path);
+        let window = open(path, false);
+        loaded(&window, "Trip.mp4");
+        olo_kit::lint::until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 1.0)));
+
+        // On a second press the server invokes the profile command.
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            d.run("video-fill", cx);
+            let fit = d.command("zoom-fit", cx) && matches!(&d.content, Content::Other(p) if p.read(cx).video_zoom() == VideoZoom::Fit);
+            let actual = d.command("zoom-100", cx) && matches!(&d.content, Content::Other(p) if p.read(cx).video_zoom() == VideoZoom::Actual);
+            d.run("trim", cx);
+            let blocked = !menu_enabled(d, cx, "edit-video") && !d.command("toggle-video-edit", cx) && !d.opening_video;
+            d.run("trim-cancel", cx);
+            tx.send((fit, actual, blocked)).unwrap();
+        });
+        let player = rx.recv_timeout(HANG_GUARD).unwrap();
+
+        edit_video(&window);
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let menus = d.menus(cx);
+            let blocked = !d.command("cut", cx) && !d.command("undo", cx);
+            let marked = d.command("crop", cx) && menu_enabled(d, cx, "edit-cut");
+            let cut = d.command("cut", cx) && !menu_enabled(d, cx, "edit-cut");
+            let undo = d.command("undo", cx) && menu_enabled(d, cx, "edit-redo");
+            let redo = d.command("redo", cx) && !menu_enabled(d, cx, "edit-redo");
+            d.command("undo", cx);
+            d.command("undo", cx);
+            let done = d.command("toggle-video-edit", cx) && d.video_edit.is_none();
+            tx.send((menus, [blocked, marked, cut, undo, redo, done])).unwrap();
+        });
+        let (menus, actions) = rx.recv_timeout(HANG_GUARD).unwrap();
+        window.close();
+        assert_eq!(player, (true, true, true), "Fit, Actual Size and Edit while trimming");
+        assert_eq!(actions, [true; 6], "disabled commands, Add Mark, Cut, Undo, Redo and Done Editing");
+        for (command, id) in
+            [("edit-undo", "app.undo"), ("edit-redo", "app.redo"), ("edit-cut", "app.cut"), ("edit-add-mark", "viewer.crop"), ("edit-export", "viewer.export"), ("edit-done", "viewer.edit-video")]
+        {
+            let item = menus.iter().find_map(|m| m.find_action(command)).expect(command);
+            let entry = olo_protocol::app_keys::app_key(APP_ID, item.keyed_as.unwrap_or(&item.command)).expect(command);
+            assert_eq!(entry.id, id, "{command}");
+        }
+    }
+
+    #[test]
+    fn trim_regression_menu_waits_while_the_editor_opens() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Trip.mp4");
+        video_fixture(&src);
+        let window = open(src, false);
+        loaded(&window, "Trip.mp4");
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            d.run("edit-video", cx);
+            let enabled = menu_enabled(d, cx, "trim");
+            d.run("trim", cx);
+            let began = matches!(&d.content, Content::Other(p) if p.read(cx).trimming().is_some());
+            tx.send((d.opening_video, enabled, began)).unwrap();
+        });
+        let state = rx.recv_timeout(HANG_GUARD).unwrap();
+        window.close();
+        assert_eq!(state, (true, false, false));
+    }
+
+    #[test]
+    fn trim_regression_dragging_to_the_shortest_selection_keeps_trim_available() {
+        use olo_kit::lint::{drawn, until_drawn};
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-short-trim-");
+        let src = dir.path().join("Trip.mp4");
+        let short = dir.path().join("Short.mp4");
+        video_fixture(&src);
+        olo_video::trim::trim(&src, &short, 0., 0.5).unwrap();
+        let window = open(short, false);
+        loaded(&window, "Short.mp4");
+        until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 0.0)));
+        window.update(|d, cx| d.run("trim", cx));
+        let [from, to] = drawn(&window, |cx| {
+            let tree = olo_kit::agent::tree(cx);
+            ["Trim Start", "Trim End"].map(|name| {
+                let handle = tree.nodes.iter().find(|n| n.role == "Slider" && n.name.as_deref() == Some(name)).unwrap();
+                point(px(handle.x + handle.width / 2.), px(handle.y + handle.height / 2.))
+            })
+        });
+        drawn(&window, move |cx| cx.headless_button(from, MouseButton::Left, true)).recv_timeout(HANG_GUARD).unwrap();
+        drawn(&window, move |cx| cx.headless_move(to, Some(MouseButton::Left), Default::default())).recv_timeout(HANG_GUARD).unwrap();
+        drawn(&window, move |cx| cx.headless_button(to, MouseButton::Left, false)).recv_timeout(HANG_GUARD).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let Content::Other(p) = &d.content else { panic!("no video") };
+            tx.send((p.read(cx).trimming().unwrap(), menu_enabled(d, cx, "trim-save"))).unwrap();
+        });
+        let ((start, end), enabled) = rx.recv_timeout(HANG_GUARD).unwrap();
+        window.close();
+        assert!((end - start - 0.1).abs() < 1e-9, "{start}..{end}");
+        assert!(enabled, "the handles allow {start}..{end} but Trim is disabled");
+    }
+
+    #[test]
+    fn trim_regression_short_selection_disables_menu_button_and_command() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Trip.mp4");
+        let short = dir.path().join("Short.mp4");
+        video_fixture(&src);
+        olo_video::trim::trim(&src, &short, 0.0, 0.05).unwrap();
+        let window = open(short, false);
+        loaded(&window, "Short.mp4");
+        window.update(|d, cx| d.run("trim", cx));
+        let button = olo_kit::lint::drawn(&window, |cx| olo_kit::agent::tree(cx).nodes.into_iter().find(|n| n.role == "Button" && n.name.as_deref() == Some("Trim")).map(|n| n.enabled));
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let enabled = menu_enabled(d, cx, "trim-save");
+            d.run("trim-save", cx);
+            tx.send((enabled, d.trimming.is_some())).unwrap();
+        });
+        let (enabled, began) = rx.recv_timeout(HANG_GUARD).unwrap();
+        olo_kit::lint::until_drawn(&window, "no trim running", |d, _| d.trimming.is_none());
+        window.close();
+        assert_eq!((button, enabled, began), (Some(false), false, false));
     }
 
     #[test]
@@ -4011,6 +5207,37 @@ mod key_tests {
     }
 
     #[test]
+    fn the_crop_button_applies_the_dragged_selection() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Crop.png");
+        image::RgbaImage::from_pixel(320, 200, image::Rgba([110, 50, 20, 255])).save(&path).unwrap();
+        let window = open(path.clone(), false);
+        loaded(&window, "Crop.png");
+        window.update(|d, cx| d.run("crop", cx));
+        olo_kit::lint::settle(&window);
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let Content::Other(p) = &d.content else { panic!("no picture") };
+            tx.send(p.read(cx).image_view().read(cx).picture_bounds().unwrap().0).unwrap();
+        });
+        let bounds = rx.recv_timeout(HANG_GUARD).unwrap();
+        let at = |f: f32| point(bounds.left() + bounds.size.width * f, bounds.top() + bounds.size.height * f);
+        let (start, end) = (at(0.25), at(0.75));
+        ask(&window, Box::new(move |cx| cx.headless_button(start, MouseButton::Left, true)));
+        ask(&window, Box::new(move |cx| cx.headless_move(end, Some(MouseButton::Left), Default::default())));
+        ask(&window, Box::new(move |cx| cx.headless_button(end, MouseButton::Left, false)));
+        olo_kit::lint::settle(&window);
+        assert!(olo_kit::lint::nodes(&window).iter().any(|n| n.role == "Button" && n.name.as_deref() == Some("Crop") && n.enabled));
+        click_on(&window, "Button", "Crop");
+        assert!(shown_document(&window).1, "clicking Crop left the picture unchanged");
+        window.update(|d, cx| d.run("save", cx));
+        olo_kit::lint::until_drawn(&window, "saved the cropped picture", |d, cx| !d.dirty(cx) && !d.writes_pending());
+        assert_eq!(image::image_dimensions(&path).unwrap(), (160, 100));
+        window.close();
+    }
+
+    #[test]
     fn viewer_look_escape_cancels_picture_and_video_crops() {
         let _lint = olo_kit::lint::Lint::new();
         let dir = tempfile::tempdir().unwrap();
@@ -4053,7 +5280,341 @@ mod key_tests {
         assert_eq!(cropped, [Some(false), Some(false)], "Escape cancels either crop and keeps the look open");
     }
 
-    fn look_is_open(window: &olo_kit::WindowHandle<Doc>) -> bool {
+    /// A file on a disk that doesn't answer: which, what is told as it is asked, and what lets it
+    /// answer.
+    struct Stalled {
+        path: PathBuf,
+        told: std::sync::mpsc::Sender<()>,
+        waits: std::sync::mpsc::Receiver<()>,
+    }
+    static STALLED: Mutex<Option<Stalled>> = Mutex::new(None);
+    /// Whether it is asked now.
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn answers(path: &Path) {
+        let stalled = STALLED.lock().unwrap().take_if(|stalled| stalled.path == path);
+        if let Some(Stalled { told, waits, .. }) = stalled {
+            ASKED.store(true, Ordering::Release);
+            let _ = told.send(());
+            let _ = waits.recv_timeout(HANG_GUARD);
+            ASKED.store(false, Ordering::Release);
+        }
+    }
+
+    /// The disk `path` is on doesn't answer from here on: a wait until it is asked, and what lets
+    /// it answer once dropped. (The window draws nothing as its worker asks, so
+    /// [`olo_kit::lint::until_drawn`] alone could wait for that for good.)
+    pub(super) fn stall(path: &Path) -> (impl Fn(), std::sync::mpsc::Sender<()>) {
+        let (told, asked) = std::sync::mpsc::channel();
+        let (answer, waits) = std::sync::mpsc::channel();
+        *STALLED.lock().unwrap() = Some(Stalled { path: path.to_owned(), told, waits });
+        (move || asked.recv_timeout(HANG_GUARD).expect("hit the hang guard waiting for the disk to be asked"), answer)
+    }
+
+    /// A window is there and draws while the disk its file is on doesn't answer, and shows the
+    /// file once it does: as it opens, as another program changes the file, and as a save here
+    /// ends. (Fault: the window's own thread asked what the file was at each, so Viewer stood
+    /// still for as long as a disk did.)
+    #[test]
+    fn viewer_a_disk_that_does_not_answer_holds_up_no_window() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("far-away.png");
+        picture_fixture(&path);
+        let (asked, answer) = stall(&path);
+        let window = open(path.clone(), false);
+        asked();
+        olo_kit::lint::until_drawn(&window, "the window while the disk is asked", |d, _| ASKED.load(Ordering::Acquire) && matches!(d.content, Content::Loading));
+        drop(answer);
+        loaded(&window, "far-away.png");
+
+        // Crossing the drag threshold starts a read for apps that accept
+        // image bytes. The pointer can be released before that read ends.
+        let (asked, answer) = stall(&path);
+        window.update(|d, cx| d.drag_out(cx));
+        asked();
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.with(move |cx| tx.send(cx.headless_button(cx.mouse_position(), MouseButton::Left, false)).unwrap());
+        let released = rx.recv_timeout(std::time::Duration::from_secs(3)).ok().and_then(|done| done.recv_timeout(std::time::Duration::from_secs(3)).ok());
+        drop(answer);
+        assert!(released.is_some(), "the picture read blocked the release");
+
+        let told = |path: &Path| {
+            let path = path.to_owned();
+            window.update(move |_, cx| cx.send(DocMsg::OnDisk(vec![path])));
+        };
+        let (asked, answer) = stall(&path);
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 50, 110, 255])).save(&path).unwrap();
+        told(&path);
+        asked();
+        olo_kit::lint::until_drawn(&window, "the window while the disk is asked again", |d, _| ASKED.load(Ordering::Acquire) && matches!(d.content, Content::Other(_)));
+        // (Written once more meanwhile: what is there at the end is what shows.)
+        picture_fixture(&path);
+        told(&path);
+        drop(answer);
+        let last = files::Identity::at(&path).unwrap();
+        olo_kit::lint::until_drawn(&window, "the file as it was last written", move |d, cx| d.looking.is_none() && d.shown_file(cx) == last);
+        loaded(&window, "far-away.png");
+
+        // (Saved as another file, whose disk doesn't answer from then on. Told of it, the window
+        // knows its own save and shows nothing again.)
+        let saved = dir.path().join("saved.png");
+        picture_fixture(&saved);
+        let (_, reply) = hold_picture_replies(&window);
+        let (to, target) = (saved.clone(), saved.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, _| {
+            d.writing = Some(PendingSave { id: 0, target: SaveTarget::SaveAs(target) });
+            let _ = tx.send(d.load_id);
+        });
+        let load = rx.recv_timeout(HANG_GUARD).unwrap();
+        let (asked, answer) = stall(&saved);
+        reply(EditEvent::Saved { id: 0, to, ops: Vec::new(), identity: files::Identity::at(&saved).unwrap() });
+        olo_kit::lint::until_drawn(&window, "the save to end", |d, _| !d.writes_pending() && file_name(&d.path) == "saved.png");
+        told(&saved);
+        asked();
+        olo_kit::lint::until_drawn(&window, "the window while the disk is asked of its save", |_, _| ASKED.load(Ordering::Acquire));
+        drop(answer);
+        olo_kit::lint::until_drawn(&window, "the answer", |d, _| d.looking.is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, _| {
+            let _ = tx.send(d.load_id);
+        });
+        assert_eq!(rx.recv_timeout(HANG_GUARD), Ok(load), "its own save was taken for another program’s");
+        window.close();
+    }
+
+    /// What another program writes to the file while a save here is ending is
+    /// what shows once that has ended. (Fault: told of it while it was still
+    /// saving, the window took it for its own save's and went on showing that.)
+    #[test]
+    fn viewer_shows_what_another_program_wrote_as_it_saved() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.png");
+        picture_fixture(&path);
+        let window = open(path.clone(), false);
+        loaded(&window, "shared.png");
+        let (_, reply) = hold_picture_replies(&window);
+        window.update(|d, _| d.writing = Some(PendingSave { id: 0, target: SaveTarget::InPlace }));
+        // (Its own save's file, then the other program's in its place before the save is told.)
+        image::RgbaImage::from_pixel(30, 30, image::Rgba([90, 50, 10, 255])).save(&path).unwrap();
+        let identity = files::Identity::at(&path).unwrap();
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 50, 110, 255])).save(&path).unwrap();
+        let last = files::Identity::at(&path).unwrap();
+        let (asked, answer) = stall(&path);
+        let told = path.clone();
+        window.update(move |_, cx| cx.send(DocMsg::OnDisk(vec![told])));
+        asked();
+        drop(answer);
+        olo_kit::lint::until_drawn(&window, "the answer", |d, _| d.looking.is_none());
+        reply(EditEvent::Saved { id: 0, to: path.clone(), ops: Vec::new(), identity });
+        olo_kit::lint::until_drawn(&window, "the other program’s file", move |d, cx| d.looking.is_none() && d.shown_file(cx) == last);
+        loaded(&window, "shared.png");
+        window.close();
+    }
+
+    /// And where the picture was edited again as it was saved, once that edit is undone: nothing
+    /// here is unsaved any more. (Fault: the window went on showing its own save's.)
+    #[test]
+    fn viewer_shows_what_another_program_wrote_once_an_edit_is_undone() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("undone.png");
+        picture_fixture(&path);
+        let window = open(path.clone(), false);
+        loaded(&window, "undone.png");
+        let (events, deliver) = hold_picture_replies(&window);
+        window.update(|d, cx| {
+            for command in ["rotate-right", "save", "flip-h"] {
+                d.run(command, cx);
+            }
+        });
+        let saved = picture_save_reply(&events);
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([20, 50, 110, 255])).save(&path).unwrap();
+        let last = files::Identity::at(&path).unwrap();
+        let told = path.clone();
+        window.update(move |_, cx| cx.send(DocMsg::OnDisk(vec![told])));
+        olo_kit::lint::until_drawn(&window, "the other program’s file to be passed over", |d, _| d.missed);
+        deliver(saved);
+        olo_kit::lint::until_drawn(&window, "the save to end", |d, _| !d.writes_pending() && d.looking.is_none());
+        assert_eq!(shown_document(&window), ("undone.png".into(), true));
+        window.update(|d, cx| d.run("undo", cx));
+        olo_kit::lint::until_drawn(&window, "the other program’s file", move |d, cx| d.looking.is_none() && d.shown_file(cx) == last);
+        loaded(&window, "undone.png");
+        window.close();
+    }
+
+    /// A look that only shows changes nothing: the Image menu, Trim, Edit
+    /// Video, Save, a PDF's fields and its tools leave the file and the look
+    /// as they were. Save As writes the file elsewhere as it is, and the look
+    /// goes on showing the one it was opened on. (Fault: Armada's Quick Look
+    /// opened the whole Viewer on a copy it deletes, so Save and Trim wrote
+    /// into a folder about to go, and the next file closed it with the edits
+    /// not saved.)
+    #[test]
+    fn viewer_a_look_that_only_shows_changes_nothing() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (copies, kept) = (dir.path().join("copies"), dir.path().join("kept"));
+        for folder in [&copies, &kept] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        // (What each did that a look mustn't: all of it said at once.)
+        let mut wrong: Vec<String> = Vec::new();
+        let save_as = |window: &olo_kit::WindowHandle<Doc>, from: &Path, to: PathBuf, before: &[u8]| {
+            let (chosen, name) = (to.clone(), file_name(from));
+            window.update(move |d, cx| d.chosen(Purpose::SaveAs, chosen, After::Nothing, cx));
+            olo_kit::lint::until_drawn(window, "Save As to end", |d, _| !d.writes_pending());
+            let mut wrong = Vec::new();
+            if std::fs::read(&to).unwrap() != before {
+                wrong.push(format!("Save As of {name} wrote other bytes than it has"));
+            }
+            if shown_document(window).0 != name {
+                wrong.push(format!("Save As of {name} left the look on {}", shown_document(window).0));
+            }
+            wrong
+        };
+
+        let photo = copies.join("harbour.png");
+        picture_fixture(&photo);
+        // (Bytes a picture written again wouldn't have.)
+        let mut before = std::fs::read(&photo).unwrap();
+        before.extend_from_slice(b"what a camera wrote after the picture");
+        std::fs::write(&photo, &before).unwrap();
+        let window = look_only(photo.clone());
+        loaded(&window, "harbour.png");
+        wrong.extend(save_as(&window, &photo, kept.join("pier.png"), &before));
+        // (Another file at its name since isn't the one the look shows.)
+        let (another, seen, to) = (copies.join("another.png"), photo.clone(), kept.join("quay.png"));
+        picture_fixture(&another);
+        let chosen = to.clone();
+        window.update(move |d, cx| {
+            std::fs::rename(&another, &seen).unwrap();
+            d.chosen(Purpose::SaveAs, chosen, After::Nothing, cx);
+        });
+        olo_kit::lint::until_drawn(&window, "Save As to end", |d, _| !d.writes_pending());
+        if to.exists() {
+            wrong.push("Save As wrote a file the look never showed".into());
+        }
+        std::fs::write(&photo, &before).unwrap();
+        window.close();
+        let window = look_only(photo.clone());
+        loaded(&window, "harbour.png");
+        window.update(|d, cx| {
+            for command in ["rotate-right", "flip-h", "save", "crop"] {
+                d.run(command, cx);
+            }
+        });
+        olo_kit::lint::until_drawn(&window, "no write under way", |d, _| !d.writes_pending());
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let _ = tx.send(d.dirty(cx) || d.edit.as_ref().is_some_and(|e| e.crop.is_some()));
+        });
+        if rx.recv_timeout(HANG_GUARD).unwrap() || std::fs::read(&photo).unwrap() != before {
+            wrong.push("the Image menu and Save changed a picture".into());
+        }
+        window.close();
+
+        let film = copies.join("ferry.mp4");
+        video_fixture(&film);
+        let window = look_only(film);
+        loaded(&window, "ferry.mp4");
+        olo_kit::lint::until_drawn(&window, "video duration", |d, cx| matches!(&d.content, Content::Other(p) if p.read(cx).duration().is_some_and(|n| n > 1.0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            d.run("trim", cx);
+            d.run("edit-video", cx);
+            let trimming = matches!(&d.content, Content::Other(p) if p.read(cx).trimming().is_some());
+            let _ = tx.send((trimming, d.opening_video || d.video_edit.is_some()));
+        });
+        let (trimming, editing) = rx.recv_timeout(HANG_GUARD).unwrap();
+        for (began, what) in [(trimming, "Trim…"), (editing, "Edit Video…")] {
+            if began {
+                wrong.push(format!("{what} began on a film"));
+            }
+        }
+        window.close();
+
+        let form = copies.join("mooring.pdf");
+        let before = pdfdoc::tests::sample_form();
+        std::fs::write(&form, &before).unwrap();
+        let window = look_only(form.clone());
+        olo_kit::lint::until_drawn(&window, "the form", |d, cx| matches!(&d.content, Content::Pdf(v) if v.read(cx).loaded()));
+        olo_kit::lint::settle(&window);
+        wrong.extend(save_as(&window, &form, kept.join("berth.pdf"), &before));
+        window.close();
+        let window = look_only(form.clone());
+        olo_kit::lint::until_drawn(&window, "the form", |d, cx| matches!(&d.content, Content::Pdf(v) if v.read(cx).loaded()));
+        olo_kit::lint::settle(&window);
+        click_on(&window, "TextInput", "name");
+        press(&window, "x->x");
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |d, cx| {
+            let typed = d.dirty(cx);
+            d.run("tool-draw", cx);
+            d.run("save", cx);
+            let Content::Pdf(v) = &d.content else { return };
+            let _ = tx.send((typed, v.read(cx).tool == Tool::Draw));
+        });
+        let (typed, drawing) = rx.recv_timeout(HANG_GUARD).unwrap();
+        olo_kit::lint::until_drawn(&window, "no write under way", |d, _| !d.writes_pending());
+        for (did, what) in [(typed, "a PDF’s field took what was typed"), (drawing, "a PDF’s Draw tool was taken"), (std::fs::read(&form).unwrap() != before, "Save wrote over a PDF")] {
+            if did {
+                wrong.push(what.into());
+            }
+        }
+        window.close();
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// A look put away with its Save As panel open takes the panel with it,
+    /// over a host's file and over one of this computer's. (Fault: the panel
+    /// stayed by itself, what was chosen in it went nowhere, and the Viewer
+    /// ran on with the copy it had been shown; Save As chosen twice left the
+    /// first of two there.)
+    #[test]
+    fn viewer_a_look_put_away_takes_its_panel_with_it() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("harbour.png");
+        picture_fixture(&photo);
+        for view_only in [true, false] {
+            let window = open_as(photo.clone(), true, view_only);
+            loaded(&window, "harbour.png");
+            let (tx, rx) = std::sync::mpsc::channel();
+            window.update(move |d, cx| {
+                d.run("save-as", cx);
+                let _ = tx.send(d.panels.iter().map(|(_, panel)| panel.clone()).collect::<Vec<_>>());
+            });
+            let [panel] = &rx.recv_timeout(HANG_GUARD).unwrap()[..] else { panic!("no Save As panel of the look’s") };
+            olo_kit::lint::drawn(panel, |_| ());
+            // (Asked for again: the same one.)
+            let (tx, rx) = std::sync::mpsc::channel();
+            window.update(move |d, cx| {
+                d.run("save-as", cx);
+                let _ = tx.send(d.panels.iter().map(|(_, panel)| panel.id()).collect::<Vec<_>>());
+            });
+            assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), [panel.id()], "two Save As panels");
+            if !view_only {
+                window.update(|d, cx| d.run("rotate-right", cx));
+                window.messenger().send(DocMsg::LookOver);
+                assert_eq!(shown_document(&window), ("harbour.png".into(), true));
+                assert_eq!(answer_alert("Save changes to “harbour.png” before closing?", "Cancel"), 1);
+                assert_eq!(shown_document(&window), ("harbour.png".into(), true));
+                window.update(|d, cx| d.run("undo", cx));
+            }
+            // (As the app it follows puts it away.)
+            window.messenger().send(DocMsg::LookOver);
+            let until = std::time::Instant::now() + HANG_GUARD;
+            while look_is_open(&window) || look_is_open(panel) {
+                assert!(std::time::Instant::now() < until, "still open: the look {}, its panel {}", look_is_open(&window), look_is_open(panel));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn look_is_open<V: olo_kit::View>(window: &olo_kit::WindowHandle<V>) -> bool {
         let id = window.id();
         olo_kit::ask_windows_with(HANG_GUARD, move |cx, reply| {
             let _ = reply.send(cx.window_id() == id);
@@ -4139,6 +5700,7 @@ mod key_tests {
         let tx = pdfwork::start(path, move |event| {
             let _ = events.send(event);
         });
+        assert!(matches!(rx.recv_timeout(HANG_GUARD).unwrap(), Event::Found(_)));
         let opened = rx.recv_timeout(HANG_GUARD).unwrap();
         assert!(matches!(opened, Event::Opened { editable: true, .. }));
         let (sender, op) = std::sync::mpsc::channel::<PdfReply>();
@@ -4215,7 +5777,7 @@ mod key_tests {
         // follows a panel tells the panel goes to its standard output.)
         if let Some(stdout) = olo_kit::lint::own_program(&format!("key_tests::{TEST}")) {
             let told: Vec<&str> = stdout.lines().filter(|l| l.starts_with("step ")).collect();
-            assert_eq!(told, ["step 1"], "what the look told its panel: ↓, and not ← or ↓ typed in Find");
+            assert_eq!(told, ["step 1", "step 1"], "what the looks told their panels: ↓, not ← or ↓ typed in Find, and Go ▸ Next File where the look only shows");
             return;
         }
         let _lint = olo_kit::lint::Lint::new();
@@ -4260,6 +5822,37 @@ mod key_tests {
         assert_eq!(press(&look, "left"), ("a.txt".to_owned(), under_find, None), "← in Find's field");
         assert_eq!(press(&look, "down"), ("a.txt".to_owned(), under_find, None), "↓ in Find's field");
         look.close();
+
+        // (On a copy alone in its folder, or among others that aren't its
+        // panel's: the next file is the panel's to show.)
+        let look = look_only(dir.path().join("c.txt"));
+        loaded(&look, "c.txt");
+        // A panel that stopped reading must not stop this window.
+        let output = std::io::stdout().lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        look.update(move |d, cx| {
+            d.run("next-file", cx);
+            tx.send(()).unwrap();
+        });
+        let stepped = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(output);
+        stepped.expect("the panel held the Viewer window");
+        assert_eq!(press(&look, "home").0, "c.txt", "Go ▸ Next File in a look that only shows");
+        look.close();
+    }
+
+    #[test]
+    fn viewer_tells_which_rows_can_be_searched_in_a_large_csv() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("totals.csv");
+        std::fs::write(&path, format!("Name,Count\n{}Last,2\n", "First,1\n".repeat(4999))).unwrap();
+        let window = open(path, false);
+        loaded(&window, "totals.csv");
+        let notice = olo_kit::tr!("Only the first {} of {} are shown and searched.", olo_kit::words::grouped_count(4999, "1", "{n}"), olo_kit::words::grouped_count(5000, "1 row", "{n} rows"));
+        let drawn = olo_kit::lint::nodes(&window);
+        window.close();
+        assert!(drawn.iter().any(|n| n.name.as_deref() == Some(notice.as_str()) && !n.offscreen), "no search limit on the table");
     }
 
     /// A table taller than its window: ↓ scrolls it two rows and leaves
@@ -4301,6 +5894,51 @@ mod key_tests {
         window.close();
     }
 
+    #[test]
+    fn viewer_arrows_step_from_a_missing_file_or_an_open_folder() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["A.txt", "C.txt"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let middle = dir.path().join("B.txt");
+        for folder in [false, true] {
+            if folder {
+                std::fs::create_dir(&middle).unwrap();
+            }
+            for (key, expected) in [("left", "A.txt"), ("right", "C.txt")] {
+                let window = open(middle.clone(), false);
+                olo_kit::lint::until_drawn(&window, "the file and both its neighbours", |d, _| d.siblings.len() >= 2 && !matches!(&d.content, Content::Loading));
+                assert_eq!(press(&window, key).0, expected, "{key} from B.txt, folder: {folder}");
+                window.close();
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_marks_the_edited_picture_in_the_windows_language() {
+        if olo_kit::lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+            child.env("OLO_LANGUAGE", "de");
+        })
+        .is_some()
+        {
+            return;
+        }
+        olo_kit::words::set("de");
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Hafen.png");
+        picture_fixture(&path);
+        let window = open(path, false);
+        loaded(&window, "Hafen.png");
+        let title = || olo_kit::lint::drawn(&window, |cx| cx.window_title().to_string());
+        window.update(|d, cx| d.run("rotate-right", cx));
+        assert_eq!(title(), "Hafen.png · Bearbeitet");
+        window.update(|d, cx| d.run("undo", cx));
+        assert_eq!(title(), "Hafen.png");
+        window.close();
+    }
+
     /// A late answer from the worker of the PDF shown before (opened, a
     /// page drawn, a failure) is not taken for the one shown now: it
     /// keeps its own pages, name and save state. (It took the other's:
@@ -4337,7 +5975,8 @@ mod key_tests {
         });
         let worker = rx.recv_timeout(HANG_GUARD).unwrap();
         // A Save As as b.pdf, adopted: the document is b.pdf now.
-        worker(Event::Saved { id: 0, to: b, adopted: Some(pdfdoc::Model::default()), identity: None });
+        let identity = files::Identity::at(&b).unwrap();
+        worker(Event::Saved { id: 0, to: b, adopted: Some(pdfdoc::Model::default()), identity });
         assert_eq!(pages(&window, "b.pdf"), 1, "a.pdf saved as b.pdf");
         let c = dir.path().join("c.pdf");
         window.update(move |d, cx| d.load(c, cx));
@@ -4359,7 +5998,7 @@ mod key_tests {
         assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), "c.pdf, 3 pages, saving false, edited false", "c.pdf after a late answer from the last PDF's worker");
         // (In the catalog's words, in the language the test runs in; and
         // its own, as the tests of this program run side by side.)
-        let said = |name: &str| olo_kit::tr!("“{}” couldn't be saved. {}", name, "the disk is full");
+        let said = |name: &str| olo_kit::tr!("“{}” couldn’t be saved.", name);
         let (adopted, first) = (said("b.pdf"), said("a.pdf"));
         let holding = olo_kit::ask_windows_with(HANG_GUARD, move |cx, reply| {
             let (adopted, first) = (adopted.clone(), first.clone());
@@ -4409,10 +6048,20 @@ mod key_tests {
 
     /// A Viewer window on `path` (`follow`: a look that follows a file
     /// panel).
-    fn open(path: PathBuf, follow: bool) -> olo_kit::WindowHandle<Doc> {
+    pub(super) fn open(path: PathBuf, follow: bool) -> olo_kit::WindowHandle<Doc> {
+        open_as(path, follow, false)
+    }
+
+    fn open_as(path: PathBuf, follow: bool, view_only: bool) -> olo_kit::WindowHandle<Doc> {
         let (save_video, _) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared { look: follow, follow, copies: Arc::default(), signatures: Mutex::default(), video: Arc::default(), save_video, busy: Mutex::default() });
-        olo_kit::open_window(olo_kit::WindowOptions::new("Viewer", 480.0, 320.0), move |cx| Doc::new(1, shared, path, false, 1.0, Shown::default(), cx))
+        let shared = Arc::new(Shared { look: follow, follow, view_only, copies: Arc::default(), signatures: Mutex::default(), video: Arc::default(), save_video, busy: Mutex::default() });
+        olo_kit::open_window(olo_kit::WindowOptions::new("Viewer", 480.0, 320.0), move |cx| Doc::new(1, shared, path, None, 1.0, Shown::default(), cx))
+    }
+
+    /// A look that only shows, on a copy its app deletes (Olo Agent
+    /// Armada's Quick Look: `--look --follow --view-only`).
+    fn look_only(path: PathBuf) -> olo_kit::WindowHandle<Doc> {
+        open_as(path, true, true)
     }
 
     /// A key or a button handed to the window, which answers once it has
@@ -4443,7 +6092,11 @@ mod key_tests {
     /// The left button pressed and let go in the middle of the row whose
     /// name starts `name`.
     fn click(window: &olo_kit::WindowHandle<Doc>, name: &'static str) {
-        let named = move |n: &olo_kit::commands::UiNode| n.role == "Row" && n.name.as_deref().is_some_and(|t| t.starts_with(name));
+        click_on(window, "Row", name);
+    }
+
+    fn click_on(window: &olo_kit::WindowHandle<Doc>, role: &'static str, name: &'static str) {
+        let named = move |n: &olo_kit::commands::UiNode| n.role == role && n.name.as_deref().is_some_and(|t| t.starts_with(name));
         olo_kit::lint::until_drawn(window, name, move |_, cx| olo_kit::agent::tree(cx).nodes.iter().any(named));
         let node = olo_kit::lint::nodes(window).into_iter().find(|n| named(n)).unwrap_or_else(|| panic!("nothing drawn named {name}"));
         let middle = olo_kit::point(olo_kit::px(node.x + node.width / 2.0), olo_kit::px(node.y + node.height / 2.0));

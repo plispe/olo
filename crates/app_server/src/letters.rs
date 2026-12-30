@@ -104,6 +104,15 @@ mod tests {
                     assert!(letters.read(pressed).all().any(|name| name == named), "{layout} {variant}: {stored} pressed is {:?}", letters.read(pressed));
                 }
             }
+            // The Hyper key's ✦ is for its modifiers as they are pressed
+            // there: a German keyboard types / with Shift.
+            set_current(letters("de", ""));
+            let mut hyper = KeyboardProfile::builtin(Platform::Mac);
+            hyper.hyper.key = olo_protocol::shortcuts::HyperKey::CapsLock;
+            let said = |p: &KeyboardProfile| ["Ctrl+Alt+Cmd+Slash", "Ctrl+Alt+Cmd+BracketLeft"].map(|k| k.parse::<Keys>().unwrap().label_in(p));
+            assert_eq!(said(&hyper), ["✦⇧7", "✦Ö"]);
+            hyper.hyper.shift = true;
+            assert_eq!(said(&hyper), ["✦7", "⌃⌥⌘Ö"]);
             // Menus and lists say no keys that do something else, or that
             // nobody can press.
             let said = |id| working_keys(id, &KeyboardProfile::builtin(Platform::Mac)).len();
@@ -149,6 +158,9 @@ mod tests {
             // Recorded on a German keyboard's key left of Z, which is \ on
             // a British one.
             assert_eq!(runs("gb", "", &[("overview", "Cmd+Key86")], &[], &[&[cmd, beside_z]]), [Shortcut::Overview]);
+            // Release's keys are an app's by another name of theirs, and go
+            // to the app while no window has captured the keyboard.
+            assert_eq!(runs("de", "", &[("release-keyboard-capture", "Shift+Cmd+7"), ("app.copy", "Cmd+Slash")], &[], &[&[cmd, shift, seven]]), []);
             // Two groups that a US keyboard begins on two keys.
             let groups = [("overview", "Ctrl+Alt+Slash X"), ("app-overview", "Ctrl+Alt+Shift+7 Y")];
             let begun: &[u32] = &[ctrl, alt, shift, seven];

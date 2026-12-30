@@ -8,6 +8,12 @@
 #[cfg(test)]
 #[path = "../../../tools/dev/test_dir.rs"]
 mod test_dir;
+#[cfg(test)]
+#[path = "../../../tools/dev/test_faillock.rs"]
+mod test_faillock;
+#[cfg(test)]
+#[path = "../../../tools/dev/test_isolated.rs"]
+mod test_isolated;
 
 pub mod accounts;
 pub mod airpods;
@@ -58,6 +64,7 @@ pub mod power;
 pub mod power_profile;
 pub mod presence;
 pub mod priority;
+pub mod process;
 pub mod procs;
 pub mod realtime;
 pub mod recording;
@@ -72,6 +79,7 @@ pub mod splash;
 pub mod systemd;
 pub mod tilt;
 pub mod time;
+pub mod unanswered;
 pub mod xkb_registry;
 
 mod bus;

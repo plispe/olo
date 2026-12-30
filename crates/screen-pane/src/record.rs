@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use olo_protocol::{Client, Event, EventKind, ImageFormat, Reply, Request};
+use olo_protocol::{Client, ClientError, Event, EventKind, ImageFormat, Reply, Request};
 
 pub use olo_screen_codec::olof::{Entry, Frame, Player, Segment, Writer, frame_at, index_dir, last_size, prune};
 
@@ -53,6 +53,26 @@ pub(crate) const LAUNCH_ENV: &str = "OLO_RECORDER_LAUNCH";
 pub(crate) const WAIT_ENV: &str = "OLO_RECORDER_WAIT";
 /// How long after an action it is looked at often.
 const BUSY_FOR: Duration = Duration::from_secs(5);
+
+// Only the recorder in the history test's private process uses this clock.
+// The fixture advances it to the late paint, then lets the recorder spend
+// the remaining wait without sleeping.
+#[cfg(test)]
+pub(crate) struct LimitsClock {
+    pub now: Instant,
+    pub advance_on_wait: bool,
+}
+
+#[cfg(test)]
+pub(crate) static LIMITS_CLOCK: std::sync::OnceLock<Mutex<LimitsClock>> = std::sync::OnceLock::new();
+
+fn limits_now() -> Instant {
+    #[cfg(test)]
+    if let Some(clock) = LIMITS_CLOCK.get() {
+        return clock.lock().unwrap().now;
+    }
+    Instant::now()
+}
 
 /// Screen `name`'s frames, segment by segment, oldest first (read from
 /// the records' heads: their pixels are left on disk).
@@ -115,41 +135,50 @@ struct Said {
     gone: bool,
 }
 
-struct PaintSubscription(UnixStream);
+enum PaintSubscription {
+    Listening(UnixStream),
+    Legacy,
+    RetryAt(Instant),
+}
 
 impl Drop for PaintSubscription {
     fn drop(&mut self) {
-        let _ = self.0.shutdown(Shutdown::Both);
+        if let Self::Listening(socket) = self {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
 /// Listen for Paint events while the recorder owns the subscription.
-fn follow_paints(screen: &screens::Screen, said: &Arc<(Mutex<Said>, Condvar)>) -> Option<PaintSubscription> {
-    let deadline = Instant::now() + SUBSCRIBE_TIMEOUT;
-    let stream = crate::rex_sock::connect_compositor_verified(&screen.olo_socket, deadline).ok()?;
-    let mut client = Client::from_connected_until(stream, deadline).ok()?;
-    if !matches!(client.request(&Request::SubscribeTo { events: vec![EventKind::Painted] }), Ok(Reply::Ok)) {
-        return None;
+fn follow_paints(screen: &screens::Screen, said: &Arc<(Mutex<Said>, Condvar)>) -> Result<PaintSubscription, ClientError> {
+    let timeout = SUBSCRIBE_TIMEOUT;
+    #[cfg(test)]
+    let timeout = if LIMITS_CLOCK.get().is_some() { crate::test_wait::HANG_GUARD } else { timeout };
+    let deadline = Instant::now() + timeout;
+    let stream = crate::rex_sock::connect_compositor_verified(&screen.olo_socket, deadline)?;
+    let mut client = Client::from_connected_until(stream, deadline)?;
+    match client.request(&Request::SubscribeTo { events: vec![EventKind::Painted] }) {
+        Ok(Reply::Ok) => {}
+        // Older compositors can send pictures but don't report paints.
+        Ok(_) | Err(ClientError::Server(_)) => return Ok(PaintSubscription::Legacy),
+        Err(error) => return Err(error),
     }
-    client.clear_deadline().ok()?;
-    let closer = client.closer().ok()?;
+    client.clear_deadline()?;
+    let closer = client.closer()?;
     let said = said.clone();
     let tell = move |f: &dyn Fn(&mut Said)| {
         f(&mut said.0.lock().unwrap_or_else(|e| e.into_inner()));
         said.1.notify_all();
     };
-    std::thread::Builder::new()
-        .name("screen-events".into())
-        .spawn(move || {
-            while let Ok(reply) = client.read() {
-                if let Reply::Event { event: Event::Painted { .. } } = reply {
-                    tell(&|s| s.painted = true);
-                }
+    std::thread::Builder::new().name("screen-events".into()).spawn(move || {
+        while let Ok(reply) = client.read() {
+            if let Reply::Event { event: Event::Painted { .. } } = reply {
+                tell(&|s| s.painted = true);
             }
-            tell(&|s| s.gone = true);
-        })
-        .ok()?;
-    Some(PaintSubscription(closer))
+        }
+        tell(&|s| s.gone = true);
+    })?;
+    Ok(PaintSubscription::Listening(closer))
 }
 
 /// Record screen `name` until it is gone.
@@ -190,20 +219,21 @@ pub(crate) fn run_for_launch(name: &str, launch: Option<LaunchIdentity>, wait: b
         history::prune(max_age, name, None);
     }
     let mut w = Writer::new(history::dir(name), limits.map_or(u64::MAX, |(max_bytes, _)| max_bytes));
-    let mut limits_due = Instant::now() + WAKE;
+    let mut limits_due = limits_now() + WAKE;
     let mut failures = 0;
     // What it has drawn since the last look (the first look is due at
     // once: what the screen shows as recording begins).
     let said = Arc::new((Mutex::new(Said { painted: true, gone: false }), Condvar::new()));
-    let subscription = follow_paints(screen, &said);
+    let subscribe = || follow_paints(screen, &said).unwrap_or_else(|_| PaintSubscription::RetryAt(Instant::now() + IDLE));
+    let mut subscription = subscribe();
     let mut looked: Option<Instant> = None;
     loop {
         if !wait_for_verified_session(&binding, &mut check_upgrade) {
             break;
         }
-        if limits.is_none() && Instant::now() >= limits_due {
+        if limits.is_none() && limits_now() >= limits_due {
             limits = history::limits(Some(screen));
-            limits_due = Instant::now() + WAKE;
+            limits_due = limits_now() + WAKE;
             if !wait_for_verified_session(&binding, &mut check_upgrade) {
                 break;
             }
@@ -212,16 +242,29 @@ pub(crate) fn run_for_launch(name: &str, launch: Option<LaunchIdentity>, wait: b
                 w.set_max_bytes(max_bytes);
             }
         }
-        if subscription.is_some() {
+        if matches!(subscription, PaintSubscription::Listening(_)) {
             // Until it draws something new; and now and then all the
             // same, for the two things looked at above.
             let mut s = said.0.lock().unwrap_or_else(|e| e.into_inner());
             if !s.painted && !s.gone {
-                let wait = if limits.is_none() { WAKE.min(limits_due.saturating_duration_since(Instant::now())) } else { WAKE };
+                let wait = if limits.is_none() { WAKE.min(limits_due.saturating_duration_since(limits_now())) } else { WAKE };
+                #[cfg(test)]
+                if limits.is_none() && let Some(clock) = LIMITS_CLOCK.get() {
+                    let mut clock = clock.lock().unwrap();
+                    if std::mem::take(&mut clock.advance_on_wait) {
+                        clock.now += wait;
+                        continue;
+                    }
+                }
                 s = said.1.wait_timeout(s, wait).unwrap_or_else(|e| e.into_inner()).0;
             }
             if s.gone {
-                break;
+                // A compositor can restart while its screen stays open. Check
+                // the launch again and pace retries even if each connection
+                // closes as soon as it subscribes.
+                drop(s);
+                subscription = PaintSubscription::RetryAt(looked.map_or_else(Instant::now, |last| last + IDLE));
+                continue;
             }
             if !std::mem::take(&mut s.painted) {
                 continue;
@@ -238,6 +281,15 @@ pub(crate) fn run_for_launch(name: &str, launch: Option<LaunchIdentity>, wait: b
         }
         if !wait_for_verified_session(&binding, &mut check_upgrade) {
             break;
+        }
+        // Retry a lost handshake at the next idle interval, even during
+        // a burst of actions. This picture covers the time without events.
+        if matches!(subscription, PaintSubscription::RetryAt(at) if Instant::now() >= at) {
+            *said.0.lock().unwrap_or_else(|e| e.into_inner()) = Said::default();
+            subscription = subscribe();
+            if !wait_for_verified_session(&binding, &mut check_upgrade) {
+                break;
+            }
         }
         looked = Some(Instant::now());
         let frame = picture(screen, &views);
@@ -298,7 +350,7 @@ pub(crate) fn private_picture(views: &Path, prefix: &str) -> std::io::Result<(te
 
 fn picture(screen: &screens::Screen, views: &Path) -> Result<Frame, String> {
     let (_folder, path) = private_picture(views, &format!("record-{}.", screen.name)).map_err(|error| error.to_string())?;
-    let request = Request::Screenshot { path: path.display().to_string(), output: None, window: None, border: true, pointer: true, format: ImageFormat::Rgba, as_shown: false };
+    let request = screens::picture_request(&path, None, true, ImageFormat::Rgba);
     match screen.request_timeout(&request, PICTURE_TIMEOUT)? {
         Reply::Ok => read_rgba_frame_bounded(&path),
         _ => Err(format!("unexpected picture reply for screen {}", screen.name)),

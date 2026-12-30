@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use olo_armada_proto::files::{self as f, FileAnswer, FileAsk, PastedFile, size_said};
-use olo_armada_proto::{AgentView, Request, ResponseData};
+use olo_armada_proto::files::{self as f, FileAnswer, FileAsk, PastedFile};
+use olo_armada_proto::{AgentView, Request, ResponseData, RpcReply};
 use olo_kit::{Cx, Element, IntoElement as _, ParentElement as _, Styled as _, clipboard, div, px};
+use olo_kit_base::files::format_size;
 use olo_kit_base::{clipboard::FILES, metrics as m};
 
-use crate::transport::ArmadaConn;
 use crate::terminal_view::{PASTE_QUEUE_BYTES, Ticket};
+use crate::transport::ArmadaConn;
 use crate::{ArmadaApp, Msg};
 
 /// What the clipboard holds, as a paste takes it.
@@ -59,6 +60,17 @@ const FILE_LIST_MOST: usize = 2 << 20;
 // CRLF takes twice the space of LF in the terminal's queue.
 const TEXT_MOST: usize = 2 * PASTE_QUEUE_BYTES;
 
+fn text_offer(types: &[String]) -> Option<(String, usize)> {
+    let mime = clipboard::TEXT_TYPES.into_iter().find_map(|mime| types.iter().find(|t| t.as_str() == mime))?;
+    Some((mime.clone(), TEXT_MOST))
+}
+
+/// Text-only terminals use the same limit and line endings as a paste
+/// that also offers files. They never ask the owner to send a picture.
+pub(crate) fn read_terminal_text(then: impl FnOnce(Clipboard) + Send + 'static) {
+    read_clipboard(|types| text_offer(types).into_iter().collect(), then, clipboard::paste_bounded_first);
+}
+
 /// Local files take precedence, then terminal text, then a picture.
 fn wanted(types: &[String], include_text: bool) -> Vec<(String, usize)> {
     let offered = |mime: &str| types.iter().find(|t| t.as_str() == mime);
@@ -66,8 +78,8 @@ fn wanted(types: &[String], include_text: bool) -> Vec<(String, usize)> {
     if let Some(mime) = FILES.into_iter().find_map(offered) {
         wanted.push((mime.clone(), FILE_LIST_MOST));
     }
-    if include_text && let Some(mime) = clipboard::TEXT_TYPES.into_iter().find_map(offered) {
-        wanted.push((mime.clone(), TEXT_MOST));
+    if include_text {
+        wanted.extend(text_offer(types));
     }
     if let Some(mime) = offered("image/png").or_else(|| types.iter().find(|t| t.starts_with("image/"))) {
         wanted.push((mime.clone(), clipboard::OFFERED_MOST));
@@ -91,7 +103,7 @@ fn clipboard_value(mime: String, data: clipboard::Transfer) -> Option<Clipboard>
         let text = String::from_utf8(bytes).ok().filter(|t| !t.is_empty())?;
         Some(Clipboard::Text(text.replace("\r\n", "\n")))
     } else {
-        Some(Clipboard::Picture { mime, bytes })
+        (!bytes.is_empty()).then_some(Clipboard::Picture { mime, bytes })
     }
 }
 
@@ -110,6 +122,9 @@ pub struct Target {
     pub host: String,
     pub tree_id: String,
     pub handle: String,
+    /// The agent's id, as another can have its name later: none where the host doesn't read
+    /// it ([`ArmadaApp::id_for_files`]).
+    pub agent_id: Option<String>,
     pub pty_id: Option<String>,
     pub into: Dest,
 }
@@ -180,7 +195,7 @@ pub enum FilesMsg {
     /// What the clipboard held, pasted into `Dest`.
     Pasted(Box<Offer>, Clipboard),
     Progress(Progress),
-    Done(Target, Uploaded),
+    Done(Ticket, Target, Uploaded),
     Stop,
     /// The Agent menu's Remove Pasted Files…: what is there read, then asked about.
     RemovePasted,
@@ -201,6 +216,8 @@ pub struct PastedHere {
     pub host: String,
     pub tree_id: String,
     pub handle: String,
+    /// As [`Target::agent_id`].
+    pub agent_id: Option<String>,
     pub files: Vec<PastedFile>,
 }
 
@@ -238,7 +255,11 @@ pub(crate) const TAKE_AWAY_WITHIN: Duration = Duration::from_secs(10);
 /// The files an alert named (`here`, as read when it was asked for) taken away: those
 /// alone, never what was pasted since; one already gone doesn't refuse the rest.
 fn remove_named(conn: &Arc<ArmadaConn>, here: &PastedHere) -> Result<(), String> {
-    take_away(conn, &here.tree_id, &here.handle, here.files.iter().map(|p| p.name.clone()).collect(), TAKE_AWAY_WITHIN)
+    let left = remove_files(conn, &here.tree_id, &here.handle, here.agent_id.clone(), here.files.iter().map(|p| p.name.clone()).collect()).map_err(|(_, why)| why)?;
+    match left_said(&here.handle, &left) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 /// The files of `sources` put in `target`'s agent's folder on the host (up to 6 parallel
@@ -256,9 +277,7 @@ fn upload_with_progress_interval(conn: &Arc<ArmadaConn>, target: &Target, source
     // (The one under way the host takes away itself; and where the paste failed, the one
     // whose end the host never said, which it may have kept.)
     let going: Vec<String> = if out.stopped { std::mem::take(&mut out.paths).iter().chain(out.unsure.iter()).filter_map(name).collect() } else { out.unsure.iter().filter_map(name).collect() };
-    if take_away(conn, &target.tree_id, &target.handle, going.clone(), TAKE_AWAY_WITHIN).is_err() {
-        out.left = going;
-    }
+    out.left = take_away(conn, &target.tree_id, &target.handle, target.agent_id.as_deref(), going);
     out
 }
 
@@ -267,59 +286,109 @@ fn upload_with_progress_interval(conn: &Arc<ArmadaConn>, target: &Target, source
 /// puts them (up to 6 parallel streams over QUIC, serial over SSH and local Unix, with
 /// returned `paths` preserving input order), each read as it is now, `progress` told as
 /// they go; what arrived of one that failed taken away. The paths on the host of those put.
-/// (Nothing is typed: what goes with them names them.)
-pub(crate) fn put_for_message(conn: &Arc<ArmadaConn>, tree_id: &str, handle: &str, files: Vec<crate::attachments::Attached>, stop: &AtomicBool, progress: &(dyn Fn(Progress) + Sync)) -> Uploaded {
-    let target = Target { host: String::new(), tree_id: tree_id.to_owned(), handle: handle.to_owned(), pty_id: None, into: Dest::Terminal };
+/// (Nothing is typed: what goes with them names them.) `agent_id`: in that agent's alone,
+/// refused where another has its name by now.
+pub(crate) fn put_for_message(
+    conn: &Arc<ArmadaConn>,
+    tree_id: &str,
+    handle: &str,
+    agent_id: Option<&str>,
+    files: Vec<crate::attachments::Attached>,
+    stop: &AtomicBool,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Uploaded {
+    let target = Target { host: String::new(), tree_id: tree_id.to_owned(), handle: handle.to_owned(), agent_id: agent_id.map(str::to_owned), pty_id: None, into: Dest::Terminal };
     let mut out = upload(conn, &target, files.into_iter().map(crate::attachments::Attached::into_source).collect(), stop, progress);
     // (A message's files are all or none: those put before one failed, taken away.)
     if out.failed.is_some() {
         let put: Vec<String> = std::mem::take(&mut out.paths).iter().filter_map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-        if take_away(conn, tree_id, handle, put.clone(), TAKE_AWAY_WITHIN).is_err() {
-            out.left.extend(put);
-        }
+        out.left.extend(take_away(conn, tree_id, handle, agent_id, put));
     }
     out
 }
 
-/// Files `names` of agent `handle`'s folder of pasted files taken away: those of them still
-/// there (one already gone doesn't refuse the rest), all within `within`, or why not (a
-/// host that says nothing is not waited on past it).
-pub(crate) fn take_away(conn: &Arc<ArmadaConn>, tree_id: &str, handle: &str, names: Vec<String>, within: Duration) -> Result<(), String> {
+/// Files `names`, put in agent `agent_id`'s folder for what then didn't go, taken away again:
+/// those that may still be there, for [`left_said`]. They are left where it has no id
+/// ([`ArmadaApp::id_for_files`]): another agent can have its name by now, and files of those
+/// names of its own.
+#[must_use]
+pub(crate) fn take_away(conn: &Arc<ArmadaConn>, tree_id: &str, handle: &str, agent_id: Option<&str>, names: Vec<String>) -> Vec<String> {
     if names.is_empty() {
-        return Ok(());
+        return names;
     }
+    let Some(id) = agent_id else { return names };
+    match remove_files(conn, tree_id, handle, Some(id.to_owned()), names.clone()) {
+        Ok(there) => there,
+        // (Gone with the agent's folder, as it left the project.)
+        Err((Some(code), _)) if matches!(code.as_str(), "agent_left" | "no_agent") => Vec::new(),
+        Err(_) => names,
+    }
+}
+
+/// How many files [`left_said`] names before it says how many more.
+const LEFT_NAMED: usize = 3;
+
+fn remove_pasted_menu() -> String {
+    olo_kit::words::menu_path(&["Agent", "Remove Pasted Files…"])
+}
+
+/// What is said beside why a message or a press wasn't sent, where files `names` of it may
+/// still be in agent `handle`'s folder: which, and how to empty it (the menu takes all that was
+/// pasted into the agent shown). None where there are none.
+pub(crate) fn left_said(handle: &str, names: &[String]) -> Option<String> {
+    let menu = remove_pasted_menu();
+    let quoted: Vec<String> = names.iter().take(LEFT_NAMED).map(|name| olo_kit::tr!("“{}”", name).to_owned()).collect();
+    match names {
+        [] => None,
+        [name] => Some(olo_kit::tr!("“{}” may still be in {}’s folder. To remove all files pasted there, open {} and choose {}.", name, handle, handle, menu)),
+        _ => {
+            let listed = match names.len() - quoted.len() {
+                0 => quoted.join(", "),
+                more => olo_kit::tr!("{} and {} more", quoted.join(", "), more),
+            };
+            Some(olo_kit::tr!("{} may still be in {}’s folder. To remove all files pasted there, open {} and choose {}.", listed, handle, handle, menu))
+        }
+    }
+}
+
+/// Why files weren't removed: the host's code, where it gave one, and why in words.
+type NotRemoved = (Option<String>, String);
+
+/// Files `names` of agent `handle`'s folder of pasted files removed (`agent_id`: from that
+/// one's alone): those of them still there (one already gone doesn't refuse the rest), all
+/// within [`TAKE_AWAY_WITHIN`], or why not (a host that says nothing is not waited on past it).
+/// Those the host still lists after it: an older one says that a removal went well which failed.
+fn remove_files(conn: &Arc<ArmadaConn>, tree_id: &str, handle: &str, agent_id: Option<String>, names: Vec<String>) -> Result<Vec<String>, NotRemoved> {
     let (said, heard) = std::sync::mpsc::channel();
     let (conn, tree_id, handle) = (conn.clone(), tree_id.to_owned(), handle.to_owned());
     let asked = std::thread::Builder::new().name("armada-take-away".into()).spawn(move || {
-        let remove = |names: Vec<String>| match conn.call_reply(Request::PastedRemove { tree_id: tree_id.clone(), handle: handle.clone(), names, all: false }) {
-            Ok(reply) if reply.ok => Ok(None),
-            Ok(reply) => Ok(Some(reply)),
-            Err(e) => Err(e),
+        let there = |names: Vec<String>, files: &[PastedFile]| names.into_iter().filter(|n| files.iter().any(|p| &p.name == n)).collect::<Vec<_>>();
+        let remove = |names: Vec<String>| {
+            let request = Request::PastedRemove { tree_id: tree_id.clone(), handle: handle.clone(), agent_id: agent_id.clone(), names: names.clone(), all: false };
+            match conn.call_reply(request).map_err(|e| (None, e))? {
+                reply if !reply.ok => Err((reply.error_code, reply.error.unwrap_or_default())),
+                RpcReply { data: Some(ResponseData::Pasted { files, .. }), .. } => Ok(there(names, &files)),
+                _ => Ok(Vec::new()),
+            }
         };
         let done = match remove(names.clone()) {
-            Ok(None) => Ok(()),
             // (One of them already gone: those still there.)
-            Ok(Some(refused)) if refused.error_code.as_deref() == Some("no_file") => match conn.call(Request::PastedList { tree_id: tree_id.clone(), handle: handle.clone() }) {
-                Ok(ResponseData::Pasted { files, .. }) => {
-                    let there: Vec<String> = names.into_iter().filter(|n| files.iter().any(|p| &p.name == n)).collect();
-                    match if there.is_empty() { Ok(None) } else { remove(there) } {
-                        Ok(None) => Ok(()),
-                        Ok(Some(refused)) => Err(refused.error.unwrap_or_default()),
-                        Err(e) => Err(e),
-                    }
-                }
-                Ok(_) => Err(olo_kit::tr!("the host’s answer wasn’t understood ({})", "pasted_list")),
-                Err(e) => Err(e),
+            Err((Some(code), _)) if code == "no_file" => match conn.call(Request::PastedList { tree_id: tree_id.clone(), handle: handle.clone() }) {
+                Ok(ResponseData::Pasted { files, .. }) => match there(names, &files) {
+                    there if there.is_empty() => Ok(there),
+                    there => remove(there),
+                },
+                Ok(_) => Err((None, olo_kit::tr!("the host’s answer wasn’t understood ({})", "pasted_list"))),
+                Err(e) => Err((None, e)),
             },
-            Ok(Some(refused)) => Err(refused.error.unwrap_or_default()),
-            Err(e) => Err(e),
+            done => done,
         };
         let _ = said.send(done);
     });
     if let Err(e) = asked {
-        return Err(e.to_string());
+        return Err((None, e.to_string()));
     }
-    heard.recv_timeout(within).unwrap_or_else(|_| Err(olo_kit::tr!("the host said nothing for {} seconds", within.as_secs())))
+    heard.recv_timeout(TAKE_AWAY_WITHIN).unwrap_or_else(|_| Err((None, olo_kit::tr!("the host said nothing for {} seconds", TAKE_AWAY_WITHIN.as_secs()))))
 }
 
 /// Small files (`<= 64 KiB`) pipeline their payload immediately after the `Put` header,
@@ -398,7 +467,7 @@ fn put_one(conn: &ArmadaConn, target: &Target, file: PutFile, cancel: Cancel<'_>
     }
     let PutFile { name, size, mut bytes } = file;
     let failed = |why: String| olo_kit::tr!("Couldn’t upload “{}”: {}.", name, olo_kit_base::words::of_said(why.trim_end_matches('.')));
-    let put = FileAsk::Put { tree_id: target.tree_id.clone(), handle: target.handle.clone(), name: name.clone(), size, confirms: true };
+    let put = FileAsk::Put { tree_id: target.tree_id.clone(), handle: target.handle.clone(), agent_id: target.agent_id.clone(), name: name.clone(), size, confirms: true };
     let (stream, quic_cancel) = match conn.open_files_cancellable(put) {
         Ok(opened) => opened,
         Err(e) => return PutOutcome::Failed { why: failed(e), unsure: None },
@@ -784,7 +853,7 @@ fn send_bytes_cancel(
         }
     }
     if sent < size {
-        return Err(olo_kit::tr!("it changed as it was read ({} of {})", size_said(sent), size_said(size)));
+        return Err(olo_kit::tr!("it changed as it was read ({} of {})", format_size(sent), format_size(size)));
     }
     Ok(true)
 }
@@ -961,14 +1030,23 @@ impl ArmadaApp {
         self.current_agent_ref().filter(|a| a.tree_id == target.tree_id)
     }
 
+    /// Agent `agent_id`'s id as the connected host is asked by it to put files in that agent's
+    /// folder and to remove them: none where it is an older one, which reads the name alone.
+    pub(crate) fn id_for_files(&self, agent_id: &str) -> Option<String> {
+        self.replies_kept().then(|| agent_id.to_owned())
+    }
+
     pub(crate) fn file_reply(&self, ticket: Ticket, cx: &mut Cx<Self>) -> Option<impl FnOnce(Clipboard) + Send + use<>> {
-        if !self.terminal.update(cx, |t, _| t.awaits_paste(ticket)) {
+        if !self.terminal.update(cx, |t, cx| t.awaits_paste(ticket, cx)) {
             return None;
         }
-        let agent = self.current_agent_ref()?;
+        let Some(agent) = self.current_agent_ref() else {
+            self.terminal.update(cx, |t, cx| t.interrupt_paste(cx));
+            return None;
+        };
         let target = Target {
             host: self.host_key(), tree_id: agent.tree_id.clone(), handle: agent.handle.clone(),
-            pty_id: agent.pty_id.clone(), into: self.terminal_files(),
+            agent_id: self.id_for_files(&agent.agent_id), pty_id: agent.pty_id.clone(), into: self.terminal_files(),
         };
         let offer = Box::new(Offer {
             ticket, target, from: self.conn.as_ref().map(Arc::downgrade),
@@ -990,7 +1068,7 @@ impl ArmadaApp {
             }
             FilesMsg::Pasted(offer, got) => {
                 let ticket = offer.ticket;
-                if !self.terminal.update(cx, |t, _| t.awaits_paste(ticket)) {
+                if !self.terminal.update(cx, |t, cx| t.awaits_paste(ticket, cx)) {
                     return;
                 }
                 let connected = match &offer.from {
@@ -998,18 +1076,20 @@ impl ArmadaApp {
                     None => self.conn.is_none(),
                 };
                 if !connected || self.paste_agent(&offer.target).is_none_or(|a| a.pty_id != offer.target.pty_id) {
-                    self.terminal.update(cx, |t, _| t.end_visit());
+                    self.terminal.update(cx, |t, cx| t.interrupt_paste(cx));
                     return;
                 }
                 let sources = match got {
                     Clipboard::Text(text) => return self.terminal.update(cx, |t, cx| t.paste_answer(ticket, Some(text), cx)),
-                    Clipboard::TextTooLarge => return self.terminal.update(cx, |t, _| t.expire_paste()),
+                    Clipboard::TextTooLarge => return self.terminal.update(cx, |t, cx| t.expire_paste(cx)),
                     Clipboard::Nothing => vec![],
                     Clipboard::Files(paths) => paths.into_iter().map(Source::Path).collect(),
                     Clipboard::Picture { mime, bytes } => vec![Source::Bytes { name: picture_name(&mime), bytes: bytes.into() }],
                 };
-                self.terminal.update(cx, |t, cx| t.paste_answer(ticket, None, cx));
-                if !sources.is_empty() {
+                if sources.is_empty() {
+                    self.terminal.update(cx, |t, cx| t.paste_answer(ticket, None, cx));
+                } else {
+                    self.terminal.update(cx, |t, _| t.uploading(ticket));
                     self.start_upload(*offer, sources, cx);
                 }
             }
@@ -1027,19 +1107,20 @@ impl ArmadaApp {
                     cx.invalidate();
                 }
             }
-            FilesMsg::Done(target, uploaded) => {
+            FilesMsg::Done(ticket, target, uploaded) => {
                 self.upload = None;
-                self.uploaded(target, uploaded, cx);
+                self.uploaded(ticket, target, uploaded, cx);
                 cx.invalidate();
             }
             FilesMsg::RemovePasted => {
                 let (Some(agent), Some(conn)) = (self.current_agent(), self.conn.clone()) else { return };
                 let (host, tree_id, handle) = (self.host_key(), agent.tree_id.clone(), agent.handle.clone());
+                let agent_id = self.id_for_files(&agent.agent_id);
                 cx.work(
                     move || {
                         let read = match conn.call(Request::PastedList { tree_id: tree_id.clone(), handle: handle.clone() }) {
-                            Ok(ResponseData::Pasted { files, .. }) => Ok(PastedHere { host: host.clone(), tree_id, handle, files }),
-                            Ok(_) => Ok(PastedHere { host: host.clone(), tree_id, handle, files: Vec::new() }),
+                            Ok(ResponseData::Pasted { files, .. }) => Ok(PastedHere { host: host.clone(), tree_id, handle, agent_id, files }),
+                            Ok(_) => Ok(PastedHere { host: host.clone(), tree_id, handle, agent_id, files: Vec::new() }),
                             Err(e) => Err(olo_kit::tr!("Couldn’t read the files pasted into {}: {}.", handle, olo_kit_base::words::of_said(e.trim_end_matches('.')))),
                         };
                         (host, read)
@@ -1066,7 +1147,7 @@ impl ArmadaApp {
                     olo_kit::tr!(
                         "{}, {} in all, in {}’s folder on the host. Once they’re gone, {} can’t read them; nothing else of the agent’s is touched.",
                         olo_kit::words::count(here.files.len() as u64, "1 file", "{n} files"),
-                        size_said(bytes),
+                        format_size(bytes),
                         here.handle,
                         here.handle
                     )
@@ -1119,11 +1200,12 @@ impl ArmadaApp {
     }
 
     fn start_upload(&mut self, offer: Offer, sources: Vec<Source>, cx: &mut Cx<Self>) {
+        let Offer { ticket, target, from, fork, running: was_running } = offer;
         let say = |this: &mut Self, said: &str, cx: &mut Cx<Self>| {
+            this.terminal.update(cx, |t, _| t.cancel_upload(ticket));
             this.toast = Some((said.to_owned(), true));
             cx.invalidate();
         };
-        let Offer { target, from, fork, running: was_running, .. } = offer;
         if fork {
             return say(self, &olo_kit::tr!("{} is a read-only fork: nothing is pasted into it.", target.handle), cx);
         }
@@ -1133,7 +1215,7 @@ impl ArmadaApp {
         }
         let Some(conn) = from.and_then(|c| c.upgrade()) else { return say(self, olo_kit::tr!("Not connected to olo-armadad."), cx) };
         if !self.status.as_ref().is_some_and(|s| s.files) {
-            return say(self, olo_kit::tr!("This host’s olo-armadad is older, and takes no files: update it (Hosts…, Update…) to paste files."), cx);
+            return say(self, &olo_kit::tr!("Choose {} to update Armada before pasting files on this host.", olo_kit::words::menu_path(&["Armada", "Set Up This Host Again…"])), cx);
         }
         if self.upload.is_some() {
             return say(self, olo_kit::tr!("Files are being uploaded: wait for them, or stop them, before pasting more."), cx);
@@ -1150,61 +1232,92 @@ impl ArmadaApp {
         self.upload = Some(Upload { target: target.clone(), stop: stop.clone(), progress: Progress { name: first, index: 1, count: sources.len(), done: 0, total: 0 } , stopping: false });
         self.toast = None;
         let to = cx.messenger();
-        let _ = std::thread::Builder::new().name("armada-upload".into()).spawn(move || {
+        if let Err(error) = std::thread::Builder::new().name("armada-upload".into()).spawn(move || {
             let told = to.clone();
             let uploaded = upload(&conn, &target, sources, &stop, &move |p| {
                 told.send(Msg::Files(FilesMsg::Progress(p)));
             });
-            to.send(Msg::Files(FilesMsg::Done(target, uploaded)));
-        });
+            to.send(Msg::Files(FilesMsg::Done(ticket, target, uploaded)));
+        }) {
+            self.upload = None;
+            return say(self, &olo_kit::tr!("Upload failed. {}", error), cx);
+        }
         cx.invalidate();
     }
 
     /// What arrived typed where it was pasted, if that is still there to type into; what
     /// didn't, said once.
-    fn uploaded(&mut self, target: Target, uploaded: Uploaded, cx: &mut Cx<Self>) {
+    fn uploaded(&mut self, ticket: Ticket, target: Target, uploaded: Uploaded, cx: &mut Cx<Self>) {
+        let paths = if uploaded.stopped || uploaded.paths.is_empty() { None } else { self.give_paths(ticket, &target, &uploaded.paths, uploaded.failed.is_none(), cx) };
+        if uploaded.stopped || uploaded.paths.is_empty() || paths.is_some() {
+            self.terminal.update(cx, |t, _| t.cancel_upload(ticket));
+        }
         if uploaded.stopped {
             let left = uploaded.left.len();
             let said = if left == 0 {
                 olo_kit::tr!("Upload stopped: nothing of it is left on the host.").to_owned()
+            } else if left == 1 {
+                format!(
+                    "{} {}",
+                    olo_kit::tr!("Upload stopped."),
+                    olo_kit::tr!("One file may still be in {}’s folder. If you choose {} for that agent, Armada asks whether to remove all files pasted there.", target.handle, remove_pasted_menu())
+                )
             } else {
                 // (Those that had arrived are taken away as it stops: these couldn't be.)
                 olo_kit::tr!(
-                    "Upload stopped, but {} already in {}’s folder couldn’t be taken away: Agent ▸ Remove Pasted Files… removes them.",
+                    "Upload stopped. {} may still be in {}’s folder. If you choose {} for that agent, Armada asks whether to remove all files pasted there.",
                     olo_kit::words::count(left as u64, "1 file", "{n} files"),
-                    target.handle
+                    target.handle,
+                    remove_pasted_menu()
                 )
             };
-            self.toast = Some((said, false));
+            self.say(said, false, cx);
             return;
         }
-        let paths = if uploaded.paths.is_empty() { None } else { self.give_paths(&target, &uploaded.paths, cx) };
         if let Some(why) = uploaded.failed {
             // (The one(s) whose end the host never said, which couldn't be taken away either.)
             let left = uploaded.left.len();
             let said = match left {
                 0 => why,
-                1 => format!("{why} {}", olo_kit::tr!("One file may still be in {}’s folder: Agent ▸ Remove Pasted Files… removes it.", target.handle)),
+                1 => format!(
+                    "{why} {}",
+                    olo_kit::tr!("One file may still be in {}’s folder. If you choose {} for that agent, Armada asks whether to remove all files pasted there.", target.handle, remove_pasted_menu())
+                ),
                 n => format!(
                     "{why} {}",
                     olo_kit::tr!(
-                        "{} may still be in {}’s folder: Agent ▸ Remove Pasted Files… removes them.",
+                        "{} may still be in {}’s folder. If you choose {} for that agent, Armada asks whether to remove all files pasted there.",
                         olo_kit::words::count(n as u64, "1 file", "{n} files"),
-                        target.handle
+                        target.handle,
+                        remove_pasted_menu()
                     )
                 ),
             };
-            let said = match paths {
-                Some(paths) => format!("{said} {paths}"),
-                None => said,
-            };
-            self.say(said, true, cx);
+            match paths {
+                Some(paths) => self.untyped_paths(&target, format!("{said} {paths}"), true, cx),
+                None => self.say(said, true, cx),
+            }
         } else if let Some(paths) = paths {
-            self.say_for(paths, false, crate::FAILED_FOR, cx);
+            self.untyped_paths(&target, paths, false, cx);
         }
     }
 
-    fn give_paths(&mut self, target: &Target, paths: &[String], cx: &mut Cx<Self>) -> Option<String> {
+    /// Keep a long list where the person can read every path, even if
+    /// they switched agents. Never interrupt work on another project.
+    fn untyped_paths(&mut self, target: &Target, notice: String, failed: bool, cx: &mut Cx<Self>) {
+        if !self.leaving_host()
+            && !self.helm.active
+            && self.active_tree.as_deref() == Some(target.tree_id.as_str())
+            && self.host_key() == target.host
+            && olo_kit::tip::would_clip(&notice)
+            && olo_kit::widgets::open_alert(cx, "Olo Agent Armada", "warning", &notice, &["OK"], |_, _| {}).is_some()
+        {
+            return;
+        }
+        self.say_for(notice, failed, crate::FAILED_FOR, cx);
+    }
+
+    fn give_paths(&mut self, ticket: Ticket, target: &Target, paths: &[String], complete: bool, cx: &mut Cx<Self>) -> Option<String> {
         let quoted = typed(paths);
         let at = quoted.trim_end();
         let Some(agent) = self.paste_agent(target) else {
@@ -1214,11 +1327,12 @@ impl ArmadaApp {
             return Some(olo_kit::tr!("Uploaded, nothing typed: that terminal ended. In {}’s folder: {}", target.handle, at));
         }
         let attached = self.conn.is_some() && self.agent_terminal_target().is_some_and(|(_, _, pty)| Some(pty) == target.pty_id.as_deref());
-        if self.term_sync.denied() || !self.terminal.read(cx).takes_paths(attached) {
+        let typed = !self.term_sync.denied()
+            && match target.into {
+                Dest::Terminal => self.terminal.update(cx, |t, cx| t.paste_paths(ticket, attached, &quoted, complete, cx)),
+            };
+        if !typed {
             return Some(olo_kit::tr!("Uploaded, nothing typed: the terminal isn’t taking text now. In {}’s folder: {}", target.handle, at));
-        }
-        match target.into {
-            Dest::Terminal => self.terminal.update(cx, |t, cx| t.paste_text(quoted, cx)),
         }
         None
     }
@@ -1233,7 +1347,7 @@ impl ArmadaApp {
         }
         let p = &upload.progress;
         let label = if upload.stopping { olo_kit::tr!("Stopping…").to_owned() } else { p.upload_label() };
-        let trailing = if p.total > 0 && !upload.stopping { olo_kit::tr!("{} of {}", size_said(p.done), size_said(p.total)) } else { String::new() };
+        let trailing = if p.total > 0 && !upload.stopping { olo_kit_base::files::format_progress(p.done, p.total) } else { String::new() };
         let fraction = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
         let bar_h = if compact { 6.0 } else { 8.0 };
         let bar = olo_kit::widgets::StatusBar::new(fraction).label(label).trailing(trailing).color(olo_kit::style::neutral_bar(&olo_kit::theme::palette())).bar_height(bar_h);
@@ -1265,9 +1379,15 @@ impl ArmadaApp {
 }
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_socket.rs"]
+mod socket;
+
+#[cfg(test)]
 mod tests {
+    use super::socket::{accept, readable};
     use super::*;
     use std::collections::VecDeque;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
     type ClipboardOffer = Vec<(String, clipboard::Transfer)>;
 
@@ -1354,6 +1474,12 @@ mod tests {
         let item = clipboard.paste(|types| wanted(types, true));
         let Clipboard::Picture { mime, bytes } = item else { panic!("expected a picture, got {item:?}") };
         assert_eq!((mime.as_str(), bytes.as_slice(), clipboard.reads), ("image/png", original.as_slice(), 1));
+
+        // The owner can close the pipe without writing a picture. Neither
+        // a terminal nor a pin should get an empty attachment.
+        let mut cancelled = TestClipboard::new([vec![offered("image/png", Vec::new())], vec![offered("image/png", Vec::new())]]);
+        assert!(matches!(cancelled.paste(|types| wanted(types, true)), Clipboard::Nothing));
+        assert!(matches!(cancelled.paste(|types| wanted(types, false)), Clipboard::Nothing));
     }
 
     #[test]
@@ -1417,113 +1543,123 @@ mod tests {
         assert!(matches!(clipboard.paste(|types| wanted(types, false)), Clipboard::Picture { mime, bytes } if mime == "image/png" && bytes == b"PNG bytes"));
     }
 
-    /// A host that goes quiet (paused, or its network stalled) after the put's header, after
-    /// its yes, or after every byte: Stop still ends the upload within two seconds, said as
-    /// stopped, not as a failure.
-    #[test]
-    fn stop_is_heard_whenever_the_host_goes_quiet() {
-        let dir = crate::test_dir::TestDir::new("upload-test");
-        type Host = fn(&mut std::os::unix::net::UnixStream);
-        let quiet_after: [(&str, Host); 3] = [
-            ("the header", |_| {}),
-            ("its yes", |stream| say(stream, &olo_armada_proto::files::FileAnswer { ok: true, ..Default::default() })),
-            ("every byte", |stream| {
-                say(stream, &olo_armada_proto::files::FileAnswer { ok: true, ..Default::default() });
-                let mut all = vec![0u8; 4096];
-                stream.read_exact(&mut all).unwrap();
-            }),
-        ];
-        for (n, (when, host)) in quiet_after.into_iter().enumerate() {
-            let sock = dir.join(format!("{n}.sock"));
-            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-            let host = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                header(&mut stream);
-                host(&mut stream);
-                std::thread::sleep(Duration::from_secs(4));
-            });
-            let stop = stop_soon();
-            let began = Instant::now();
-            let done = upload(&conn(sock), &target(), vec![Source::Bytes { name: "big.bin".into(), bytes: vec![0; 4096].into() }], &stop, &|_| {});
-            assert!(done.stopped && done.failed.is_none(), "quiet after {when}: {done:?}");
-            assert!(began.elapsed() < Duration::from_secs(2), "quiet after {when}: Stop was heard only after {:?}", began.elapsed());
-            host.join().unwrap();
-        }
-    }
-
-    /// A paste of two files stopped on the second: the first, already in the agent's folder,
-    /// is taken away by name too, so nothing of the paste is left that nobody was told of.
-    #[test]
-    fn a_stopped_paste_takes_away_what_had_arrived() {
-        let dir = crate::test_dir::TestDir::new("upload-stop");
-        let sock = dir.join("d.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let host = std::thread::spawn(move || {
-            let (mut first, _) = listener.accept().unwrap();
-            header(&mut first);
-            say(&mut first, &olo_armada_proto::files::FileAnswer { ok: true, ..Default::default() });
-            first.read_exact(&mut [0u8; 3]).unwrap();
-            say(&mut first, &olo_armada_proto::files::FileAnswer { ok: true, path: Some("/state/agents/a1/files/a.txt".into()), ..Default::default() });
-            let (mut second, _) = listener.accept().unwrap();
-            header(&mut second);
-            // (Quiet till Stop: then the app asks again, on a connection of its own.)
-            let (mut asked, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&asked).read_line(&mut line).unwrap();
-            let env: olo_armada_proto::RpcEnvelope = serde_json::from_str(&line).unwrap();
-            let reply = olo_armada_proto::RpcReply::ok(env.id, ResponseData::Pasted { files: Vec::new(), retention_days: 30 });
-            asked.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).unwrap();
-            drop(second);
-            env.request
-        });
-        let stop = stop_soon();
-        let sources = vec![Source::Bytes { name: "a.txt".into(), bytes: b"abc".to_vec().into() }, Source::Bytes { name: "b.bin".into(), bytes: vec![0; 4096].into() }];
-        let done = upload(&conn(sock), &target(), sources, &stop, &|_| {});
-        assert!(done.stopped && done.paths.is_empty(), "{done:?}");
-        match host.join().unwrap() {
-            Request::PastedRemove { tree_id, handle, names, all } => assert_eq!((tree_id.as_str(), handle.as_str(), names, all), ("t", "a", vec!["a.txt".to_owned()], false)),
-            other => panic!("the host was asked {other:?}"),
-        }
-    }
-
     fn conn(sock: PathBuf) -> Arc<ArmadaConn> {
         let user = olo_armada_proto::UserIdentity { handle: "zoe".into(), email: String::new(), display_name: String::new(), auth_level: olo_armada_proto::AuthLevel::LocalPeer { uid: 0 } };
         Arc::new(ArmadaConn::LocalUnix { sock_path: sock, user, next_id: Arc::default(), wait: crate::transport::ANSWER_WAIT })
     }
 
-    /// A paste stopped on its second file while the host, having kept the first, says
-    /// nothing more (paused, or its network gone): the upload still ends within
-    /// [`TAKE_AWAY_WITHIN`] of the press, said as stopped, the first file named as left.
-    #[test]
-    fn a_stop_ends_in_time_while_the_host_keeps_what_arrived_and_goes_quiet() {
-        let dir = crate::test_dir::TestDir::new("upload-quiet");
+    const HOST_WAIT: Duration = Duration::from_secs(5);
+
+    fn request(listener: &UnixListener) -> (UnixStream, olo_armada_proto::RpcEnvelope) {
+        let stream = accept(listener, "the pasted files request");
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).expect("reading the pasted files request");
+        (stream, serde_json::from_str(&line).unwrap())
+    }
+
+    // Keep the host sockets open until upload returns. Closing a socket would wake
+    // the client even if it missed Stop.
+    fn during_upload<T>(sources: Vec<Source>, host: impl FnOnce(&UnixListener, &AtomicBool, std::sync::mpsc::Receiver<Uploaded>) -> T) -> T {
+        let dir = crate::test_dir::TestDir::new("upload-test");
         let sock = dir.join("d.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        std::thread::spawn(move || {
-            let (mut first, _) = listener.accept().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let listener = UnixListener::bind(&sock).unwrap();
+            let (sent, done) = std::sync::mpsc::channel();
+            let stop = &stop;
+            scope.spawn(move || {
+                let _ = sent.send(upload(&conn(sock), &target(), sources, stop, &|_| {}));
+            });
+            host(&listener, stop, done)
+        })
+    }
+
+    /// Stop must end a stalled upload within two seconds at each step of the file transfer.
+    #[test]
+    fn stop_is_heard_whenever_the_host_goes_quiet() {
+        // A large file waits for the host's first answer before sending any bytes.
+        const SIZE: usize = 512 * 1024;
+        type Host = fn(&mut UnixStream);
+        let quiet_after: [(&str, Host); 3] = [
+            ("the header", |_| {}),
+            ("the first answer", |stream| {
+                say(stream, &FileAnswer { ok: true, ..Default::default() });
+                readable(stream, HOST_WAIT, "the upload to start sending bytes");
+            }),
+            ("every byte", |stream| {
+                say(stream, &FileAnswer { ok: true, ..Default::default() });
+                stream.read_exact(&mut vec![0; SIZE]).expect("waiting for the whole file");
+            }),
+        ];
+        for (when, host) in quiet_after {
+            let sources = vec![Source::Bytes { name: "big.bin".into(), bytes: vec![0; SIZE].into() }];
+            during_upload(sources, |listener, stop, done| {
+                let mut stream = accept(listener, "the upload");
+                header(&mut stream);
+                host(&mut stream);
+                stop.store(true, Ordering::Relaxed);
+                let done = done.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| panic!("quiet after {when}, waiting for Stop: {e}"));
+                assert!(done.stopped && done.failed.is_none(), "quiet after {when}: {done:?}");
+            });
+        }
+    }
+
+    fn stop_on_second_file(confirm: bool, remove: impl FnOnce(&mut UnixStream, u64)) -> (Uploaded, Duration) {
+        let sources = vec![Source::Bytes { name: "a.txt".into(), bytes: b"abc".to_vec().into() }, Source::Bytes { name: "b.bin".into(), bytes: vec![0; 4096].into() }];
+        during_upload(sources, |listener, stop, done| {
+            let mut first = accept(listener, "the first upload");
             header(&mut first);
-            say(&mut first, &olo_armada_proto::files::FileAnswer { ok: true, ..Default::default() });
+            say(&mut first, &FileAnswer { ok: true, ..Default::default() });
             first.read_exact(&mut [0u8; 3]).unwrap();
             let path = Some("/state/agents/a1/files/a.txt".to_owned());
-            say(&mut first, &olo_armada_proto::files::FileAnswer { ok: true, path: path.clone(), confirm: true, ..Default::default() });
-            let mut taken = String::new();
-            BufReader::new(&first).read_line(&mut taken).unwrap();
-            assert_eq!(taken.trim(), f::TAKEN);
-            say(&mut first, &olo_armada_proto::files::FileAnswer { ok: true, path, ..Default::default() });
-            let (mut second, _) = listener.accept().unwrap();
+            if confirm {
+                say(&mut first, &FileAnswer { ok: true, path: path.clone(), confirm: true, ..Default::default() });
+                let mut taken = String::new();
+                BufReader::new(&first).read_line(&mut taken).expect("waiting for the upload confirmation");
+                assert_eq!(taken.trim(), f::TAKEN);
+            }
+            say(&mut first, &FileAnswer { ok: true, path, ..Default::default() });
+            let mut second = accept(listener, "the second upload");
             header(&mut second);
-            // (Quiet from here on: the clean-up's connection is never even taken.)
-            std::thread::sleep(Duration::from_secs(TAKE_AWAY_WITHIN.as_secs() + 5));
+            let pressed = Instant::now();
+            stop.store(true, Ordering::Relaxed);
+
+            let (mut asked, env) = request(listener);
+            match env.request {
+                Request::PastedRemove { tree_id, handle, agent_id, names, all } => {
+                    assert_eq!((tree_id.as_str(), handle.as_str(), agent_id.as_deref(), names, all), ("t", "a", Some("id-a"), vec!["a.txt".to_owned()], false))
+                }
+                other => panic!("the host was asked {other:?}"),
+            }
+            remove(&mut asked, env.id);
+            let within = TAKE_AWAY_WITHIN + Duration::from_secs(2);
+            let done = done.recv_timeout(within.saturating_sub(pressed.elapsed())).expect("waiting for the stopped paste to finish cleanup");
+            let after_press = pressed.elapsed();
+            if !done.left.is_empty() {
+                // Release the cleanup worker still waiting for the silent host.
+                asked.shutdown(std::net::Shutdown::Write).unwrap();
+                assert_eq!(asked.read(&mut [0]).expect("waiting for the cleanup connection to close"), 0);
+            }
+            assert!(done.stopped && done.failed.is_none() && done.paths.is_empty(), "{done:?}");
+            (done, after_press)
+        })
+    }
+
+    #[test]
+    fn a_stopped_paste_takes_away_what_had_arrived() {
+        let (done, _) = stop_on_second_file(false, |asked, id| {
+            let reply = RpcReply::ok(id, ResponseData::Pasted { files: Vec::new(), retention_days: 30 });
+            writeln!(asked, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
         });
-        let stop = stop_soon();
-        let sources = vec![Source::Bytes { name: "a.txt".into(), bytes: b"abc".to_vec().into() }, Source::Bytes { name: "b.bin".into(), bytes: vec![0; 4096].into() }];
-        let began = Instant::now();
-        let done = upload(&conn(sock), &target(), sources, &stop, &|_| {});
-        // (Stop is pressed 400 ms in.)
-        let after_press = began.elapsed().saturating_sub(Duration::from_millis(400));
-        assert!(done.stopped && done.failed.is_none() && done.paths.is_empty(), "{done:?}");
+        assert!(done.left.is_empty(), "{done:?}");
+    }
+
+    /// The host confirms the first file, then never answers the request to remove it.
+    #[test]
+    fn a_stop_ends_in_time_while_the_host_keeps_what_arrived_and_goes_quiet() {
+        let (done, after_press) = stop_on_second_file(true, |_, _| {});
         assert_eq!(done.left, ["a.txt"]);
-        assert!(after_press < TAKE_AWAY_WITHIN + Duration::from_secs(2), "the upload ended {after_press:?} after Stop");
+        assert!((TAKE_AWAY_WITHIN..TAKE_AWAY_WITHIN + Duration::from_secs(2)).contains(&after_press), "the upload ended {after_press:?} after Stop");
     }
 
     /// Remove takes the files its alert named, read when it was asked for: one pasted since
@@ -1533,58 +1669,66 @@ mod tests {
     fn remove_takes_what_the_alert_named_and_nothing_pasted_since() {
         let dir = crate::test_dir::TestDir::new("remove-named");
         let sock = dir.join("d.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let file = |name: &str| PastedFile { name: name.into(), size: 1, at_ms: 0 };
         // (Read for the alert: a.txt and c.txt. Since then c.txt went and b.txt came.)
-        let alert = PastedHere { host: String::new(), tree_id: "t".into(), handle: "a".into(), files: vec![file("a.txt"), file("c.txt")] };
-        let folder = Arc::new(std::sync::Mutex::new(vec![file("a.txt"), file("b.txt")]));
-        let kept = folder.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let env: olo_armada_proto::RpcEnvelope = serde_json::from_str(&line).unwrap();
-                let mut files = kept.lock().unwrap();
+        let alert = PastedHere { host: String::new(), tree_id: "t".into(), handle: "a".into(), agent_id: None, files: vec![file("a.txt"), file("c.txt")] };
+        let earlier = alert.clone();
+        let mut files = vec![file("a.txt"), file("b.txt")];
+        std::thread::scope(|scope| {
+            let listener = UnixListener::bind(&sock).unwrap();
+            scope.spawn(move || assert_eq!(remove_named(&conn(sock), &alert), Ok(())));
+            loop {
+                let (mut stream, env) = request(&listener);
+                let removing = matches!(env.request, Request::PastedRemove { .. });
                 let reply = match env.request {
-                    Request::PastedList { .. } => olo_armada_proto::RpcReply::ok(env.id, ResponseData::Pasted { files: files.clone(), retention_days: 30 }),
+                    Request::PastedList { .. } => RpcReply::ok(env.id, ResponseData::Pasted { files: files.clone(), retention_days: 30 }),
                     Request::PastedRemove { all: true, .. } => {
                         files.clear();
-                        olo_armada_proto::RpcReply::ok(env.id, ResponseData::Pasted { files: Vec::new(), retention_days: 30 })
+                        RpcReply::ok(env.id, ResponseData::Pasted { files: Vec::new(), retention_days: 30 })
                     }
                     Request::PastedRemove { names, .. } if names.iter().all(|n| files.iter().any(|p| &p.name == n)) => {
                         files.retain(|p| !names.contains(&p.name));
-                        olo_armada_proto::RpcReply::ok(env.id, ResponseData::Pasted { files: files.clone(), retention_days: 30 })
+                        RpcReply::ok(env.id, ResponseData::Pasted { files: files.clone(), retention_days: 30 })
                     }
-                    Request::PastedRemove { .. } => olo_armada_proto::RpcReply::err(env.id, "no_file", "not a file pasted into a"),
+                    Request::PastedRemove { .. } => RpcReply::err(env.id, "no_file", "not a file pasted into a"),
                     other => panic!("asked {other:?}"),
                 };
-                stream.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).unwrap();
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                if removing && reply.ok {
+                    break;
+                }
             }
         });
-        assert_eq!(remove_named(&conn(sock), &alert), Ok(()));
-        assert_eq!(*folder.lock().unwrap(), [file("b.txt")]);
+        assert_eq!(files, [file("b.txt")]);
+        // An older host can report success but list a file it could not
+        // remove. The warning should name only survivors from the alert.
+        let sock = dir.join("older.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let warning = std::thread::scope(|scope| {
+            let removed = scope.spawn(move || remove_named(&conn(sock), &earlier));
+            let (mut stream, env) = request(&listener);
+            assert!(matches!(env.request, Request::PastedRemove { all: false, .. }));
+            let reply = RpcReply::ok(env.id, ResponseData::Pasted { files: vec![file("b.txt"), file("a.txt")], retention_days: 30 });
+            writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            removed.join().unwrap().expect_err("the host left a.txt in the agent’s folder")
+        });
+        assert!(warning.contains("a.txt") && !warning.contains("b.txt") && !warning.contains("c.txt"), "{warning}");
     }
 
     fn target() -> Target {
-        Target { host: "local".into(), tree_id: "t".into(), handle: "a".into(), pty_id: None, into: Dest::Terminal }
+        Target { host: "local".into(), tree_id: "t".into(), handle: "a".into(), agent_id: Some("id-a".into()), pty_id: None, into: Dest::Terminal }
     }
 
-    /// Stop, pressed 400 ms from now.
-    fn stop_soon() -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let pressed = stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            pressed.store(true, Ordering::Relaxed);
-        });
-        stop
-    }
-
-    /// The put's header read, byte by byte (so nothing after it is taken).
-    fn header(stream: &mut std::os::unix::net::UnixStream) {
+    /// Read only the header. A small upload can already have sent its payload.
+    fn header(stream: &mut UnixStream) {
         let mut byte = [0u8; 1];
-        while stream.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {}
+        for _ in 0..f::MAX_FILES_HEADER {
+            stream.read_exact(&mut byte).expect("waiting for the upload header");
+            if byte[0] == b'\n' {
+                return;
+            }
+        }
+        panic!("the upload header exceeded the size limit");
     }
 
     fn say(stream: &mut std::os::unix::net::UnixStream, answer: &olo_armada_proto::files::FileAnswer) {
@@ -1603,7 +1747,7 @@ mod tests {
         let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             // Connection 1: barrier-synchronized deterministic EPIPE mid-write.
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept(&listener, "the first pipelined upload");
             header(&mut stream);
             say(&mut stream, &olo_armada_proto::files::FileAnswer::refused("full", "agent folder quota reached"));
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1611,7 +1755,7 @@ mod tests {
             let _ = closed_tx.send(());
 
             // Connection 2: end-to-end `upload` with 48 KiB small file refused before draining.
-            let (mut stream2, _) = listener.accept().unwrap();
+            let mut stream2 = accept(&listener, "the second pipelined upload");
             header(&mut stream2);
             say(&mut stream2, &olo_armada_proto::files::FileAnswer::refused("disk_full", "not enough free disk space"));
             let _ = stream2.shutdown(std::net::Shutdown::Both);
@@ -1730,7 +1874,6 @@ mod tests {
         if !crate::projects::test_host::alone_in("de", "transfers::tests::pipelined_put_eof_without_answer_surfaces_write_error_in_german_locale") {
             return;
         }
-        use std::io::BufRead as _;
         olo_kit_base::words::start("");
         assert_eq!(olo_kit::words::current().code, "de");
         assert_eq!(olo_kit::words::tr("the host ended the upload"), "der Host hat das Hochladen beendet");
@@ -1749,12 +1892,10 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
+            let mut stream = accept(&listener, "the pipelined upload");
+            header(&mut stream);
             // Close immediately without writing a FileAnswer.
-            drop(reader);
+            drop(stream);
             let _ = closed_tx.send(());
         });
 
@@ -1804,12 +1945,13 @@ mod tests {
     fn quic_parallel_put_failure_cancels_stalled_sibling_without_marking_stopped() {
         use tokio::io::AsyncBufReadExt as _;
         let (rel_tx, rel_rx) = tokio::sync::watch::channel(false);
-        let (stalled_ready_tx, stalled_ready_rx) = tokio::sync::watch::channel(false);
-        let (refuse_tx, refuse_rx) = tokio::sync::watch::channel(false);
+        let (stalled_tx, stalled_rx) = tokio::sync::watch::channel(false);
+        let (refused_tx, refused_rx) = std::sync::mpsc::channel();
         let qconn = crate::transport::test_rpc::quic_files_conn(move |mut send, recv| {
             let mut rel_rx = rel_rx.clone();
-            let stalled_ready_tx = stalled_ready_tx.clone();
-            let mut refuse_rx = refuse_rx.clone();
+            let stalled_tx = stalled_tx.clone();
+            let mut stalled_rx = stalled_rx.clone();
+            let refused_tx = refused_tx.clone();
             async move {
                 let mut reader = tokio::io::BufReader::new(recv);
                 let mut auth = String::new();
@@ -1819,15 +1961,17 @@ mod tests {
                     if let FileAsk::Put { name, .. } = hdr.ask {
                         if name == "fail.bin" {
                             // Refuse only after `stalled.bin` is actively waiting on its first answer.
-                            let _ = tokio::time::timeout(Duration::from_secs(5), refuse_rx.wait_for(|v| *v)).await;
+                            tokio::time::timeout(HOST_WAIT, stalled_rx.wait_for(|v| *v)).await.expect("the stalled upload never started").unwrap();
                             let ans = FileAnswer::refused("quota", "quota exceeded");
-                            let _ = send.write_all(format!("{}\n", serde_json::to_string(&ans).unwrap()).as_bytes()).await;
-                            let _ = send.finish();
+                            send.write_all(format!("{}\n", serde_json::to_string(&ans).unwrap()).as_bytes()).await.unwrap();
+                            send.finish().unwrap();
+                            let _ = refused_tx.send(());
                             return;
                         }
                         // Stalled sibling: signal active wait, then never send first FileAnswer until released.
-                        let _ = stalled_ready_tx.send(true);
-                        let _ = tokio::time::timeout(Duration::from_secs(10), rel_rx.changed()).await;
+                        assert_eq!(name, "stalled.bin");
+                        stalled_tx.send(true).unwrap();
+                        let _ = tokio::time::timeout(HOST_WAIT * 2, rel_rx.changed()).await;
                     }
                 }
                 let _ = send.finish();
@@ -1837,24 +1981,17 @@ mod tests {
             Source::Bytes { name: "fail.bin".into(), bytes: vec![1u8; 1024].into() },
             Source::Bytes { name: "stalled.bin".into(), bytes: vec![2u8; 128 * 1024].into() },
         ];
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = stop.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let res = upload(&qconn, &target(), sources, &stop_t, &|_| {});
+            let res = upload(&qconn, &target(), sources, &AtomicBool::new(false), &|_| {});
             let _ = done_tx.send(res);
         });
-        // Wait until stalled sibling is genuinely active before releasing the refusal and starting the deadline.
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
-        while !*stalled_ready_rx.borrow() {
-            assert!(Instant::now() < wait_deadline, "stalled sibling never reached host");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = refuse_tx.send(true);
+        // Start the cancellation deadline after both requests reached the host.
+        refused_rx.recv_timeout(HOST_WAIT).expect("the host never refused fail.bin");
         let res = done_rx.recv_timeout(Duration::from_secs(2));
         let _ = rel_tx.send(true);
-        let _ = worker.join();
         let done = res.expect("stalled sibling must cancel promptly when file 0 fails");
+        worker.join().unwrap();
         assert!(!done.stopped, "error abort must not mark user stopped");
         assert!(done.failed.as_deref().is_some_and(|w| w.contains("quota exceeded")), "{done:?}");
     }

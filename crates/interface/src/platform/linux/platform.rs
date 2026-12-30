@@ -4,7 +4,6 @@ use std::{
     fs::File,
     io::Read as _,
     os::fd::{AsRawFd, FromRawFd},
-    time::Duration,
 };
 
 use async_task::Runnable;
@@ -12,15 +11,16 @@ use calloop::{LoopSignal, channel::Channel};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::{
-    BackgroundExecutor, ClipboardItem, CursorStyle, DisplayId, ForegroundExecutor, LinuxDispatcher, Pixels, PlatformDisplay, PlatformTextSystem, PlatformWindow, Point, Result, WindowAppearance,
-    WindowId, WindowParams, px,
+    BackgroundExecutor, CursorStyle, DisplayId, ForegroundExecutor, LinuxDispatcher, Pixels, PlatformDisplay, PlatformTextSystem, PlatformWindow, Point, Result, WindowAppearance, WindowId,
+    WindowParams,
+    clipboard::{Withdrawal, Written},
+    px,
 };
 
 pub(crate) const SCROLL_LINES: f32 = 3.0;
 
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
-pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 
 pub trait LinuxClient {
@@ -31,9 +31,12 @@ pub trait LinuxClient {
 
     fn open_window(&self, handle: WindowId, options: WindowParams) -> anyhow::Result<Box<dyn PlatformWindow>>;
     fn set_cursor_style(&self, style: CursorStyle);
-    fn write_to_clipboard(&self, item: ClipboardItem);
-    /// takes `item` off the clipboard if it's still ours.
-    fn withdraw_clipboard(&self, _item: &ClipboardItem) {}
+    /// asks the compositor to put `copy` on the clipboard, which it does
+    /// while the keyboard is in a window of ours: `then` is told, later,
+    /// whether it did.
+    fn write_to_clipboard(&self, copy: Written, then: Box<dyn FnOnce(bool)>);
+    /// Removes a matching selection if this client still owns it.
+    fn withdraw_clipboard(&self, _which: &Withdrawal) {}
     /// quitting: whether what's on the clipboard is ours, in which
     /// case it runs on until that's gone (`withdraw_clipboard`, or
     /// something else copied) so what was copied can still be pasted.
@@ -43,18 +46,6 @@ pub trait LinuxClient {
     /// as `crate::external_layouts`.
     fn external_layouts(&self, _fourcc: u32) -> crate::ExternalLayouts {
         crate::ExternalLayouts::default()
-    }
-    /// what's on the clipboard if it's ours.
-    fn own_clipboard(&self) -> Option<ClipboardItem> {
-        None
-    }
-    /// the types on the clipboard now.
-    fn clipboard_types(&self) -> Vec<String> {
-        Vec::new()
-    }
-    /// asks for the clipboard as `mime`.
-    fn receive_clipboard(&self, _mime: &str, _max_bytes: usize) -> Option<crate::ClipboardReceipt> {
-        None
     }
     fn run(&self);
 }
@@ -166,7 +157,7 @@ pub(crate) fn util_floor() {
 }
 
 #[allow(unused)]
-pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+pub(crate) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     let diff = a - b;
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
 }
@@ -286,9 +277,9 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
         (57, _) => 'n',
         (58, _) => 'm',
         (59, false) => ',',
-        (59, true) => '>',
+        (59, true) => '<',
         (60, false) => '.',
-        (60, true) => '<',
+        (60, true) => '>',
         (61, false) => '/',
         (61, true) => '?',
 
@@ -492,6 +483,20 @@ impl crate::Capslock {
 mod tests {
     use super::*;
     use crate::{Point, px};
+
+    #[test]
+    fn shifted_comma_and_period_keep_their_shortcuts_on_a_cyrillic_layout() {
+        xkbcommon::loaded().unwrap();
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(&context, "", "", "ru", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).unwrap();
+        let mut state = State::new(&map);
+        state.update_key(Keycode::new(50), xkb::KeyDirection::Down);
+        let key = |code| {
+            let event = crate::Keystroke::from_xkb(&state, crate::Modifiers::from_xkb(&state), Keycode::new(code));
+            (event.key, event.key_char)
+        };
+        assert_eq!([key(59), key(60)], [("<".into(), Some("Б".into())), (">".into(), Some("Ю".into()))]);
+    }
 
     #[test]
     fn test_is_within_click_distance() {

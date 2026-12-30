@@ -9,6 +9,12 @@
 //! sleep of the computer, and a clock set), and is woken when the
 //! accounts, the person's choices or what's kept change. With no
 //! account it waits for one, asking nothing.
+//!
+//! Upgraded (olo-session's SIGURG), it becomes the new version in place
+//! before it sleeps again (`olo_kit::restore::Upgrade`). An account being
+//! brought in step is finished first. The accounts after it, and the
+//! reminders due by then, are left to the new version, which starts by
+//! asking every server.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -20,16 +26,15 @@ use olo_calendar::event;
 use olo_kit::{
     clock::Alarm,
     notify::{Note, NoteEvent, NoteId, NoteKind, Notifier},
+    restore::Upgrade,
 };
 
 use crate::{
-    Settings,
+    SYNC_EVERY, Settings,
     model::{Book, Choices},
-    sync, words,
+    sync, sync_due, words,
 };
 
-/// How often the servers are asked what changed (seconds).
-const SYNC_EVERY: i64 = 15 * 60;
 /// How far ahead reminders are worked out (they're worked out again at
 /// every waking: this only bounds one look).
 const AHEAD_DAYS: i64 = 2;
@@ -45,6 +50,9 @@ pub struct Reminder {
     /// What tells it from every other (its event, which occurrence,
     /// how long before): shown once.
     pub key: String,
+    old_key: String,
+    account: String,
+    shared: bool,
     /// Its event's address.
     pub href: String,
     pub title: String,
@@ -67,9 +75,10 @@ pub fn reminders(book: &Book, choices: &Choices, me: &[(String, String)], from: 
     let (first, last) = (from.timestamp().as_second(), to.timestamp().as_second());
     let mut out = Vec::new();
     for (i, cal) in book.cals.iter().enumerate() {
-        if choices.hidden.contains(&cal.kept.href) {
+        if !choices.shows(&cal.id) {
             continue;
         }
+        let shared = book.shared(&cal.id);
         let address = me.iter().find(|(account, _)| account == &cal.kept.account).map(|(_, address)| address.as_str());
         for stored in &cal.events {
             // (A reminder can be days before its event: looked for that much further on.)
@@ -100,9 +109,14 @@ pub fn reminders(book: &Book, choices: &Choices, me: &[(String, String)], from: 
                     if at > last || end <= first || first - start > STALE {
                         continue;
                     }
+                    let old_key = format!("{}|{start}|{before}", stored.href);
+                    let account = cal.kept.account.clone();
                     out.push(Reminder {
                         at,
-                        key: format!("{}|{start}|{before}", stored.href),
+                        key: format!("{}:{account}:{old_key}", account.len()),
+                        old_key,
+                        account,
+                        shared,
                         href: stored.href.clone(),
                         title: if e.summary.trim().is_empty() { olo_kit::words::tr("(No title)").to_owned() } else { e.summary.trim().to_owned() },
                         calendar: cal.kept.name.clone(),
@@ -139,16 +153,17 @@ pub fn coming(book: &Book, choices: &Choices, me: &[(String, String)], now: &Zon
     let mut shown: Vec<crate::model::Shown> = book.shown(today, last, zone, me, choices).into_iter().filter(|s| s.end > at && s.going != Some(event::Answer::No)).collect();
     shown.sort_by(|a, b| (a.start.date().max(today), !a.all_day, a.start, &a.title).cmp(&(b.start.date().max(today), !b.all_day, b.start, &b.title)));
     shown.truncate(MOST);
-    // When each is reminded of here (by event and start).
-    let mut reminds: HashMap<(String, i64), Vec<i64>> = HashMap::new();
+    // One account's alarms belong to its own copy of the occurrence.
+    let mut reminds: HashMap<(&str, &str, i64), Vec<i64>> = HashMap::new();
     for r in reminders {
-        reminds.entry((r.href.clone(), r.start)).or_default().push(r.at);
+        reminds.entry((&r.account, &r.href, r.start)).or_default().push(r.at);
     }
     let events = shown
-        .into_iter()
+        .iter()
         .map(|s| Event {
             href: s.href.to_string(),
             starts: s.start.to_string(),
+            account: book.shared(&s.calendar).then(|| s.calendar.account.clone()),
             title: s.title.to_string(),
             location: s.location.to_string(),
             calendar: book.cals.get(s.cal).map(|c| c.kept.name.clone()).unwrap_or_default(),
@@ -156,7 +171,7 @@ pub fn coming(book: &Book, choices: &Choices, me: &[(String, String)], now: &Zon
             start: unix(s.start),
             end: unix(s.end),
             all_day: s.all_day,
-            reminds: reminds.remove(&(s.href.to_string(), unix(s.start))).unwrap_or_default(),
+            reminds: reminds.remove(&(s.calendar.account.as_str(), &*s.href, unix(s.start))).unwrap_or_default(),
         })
         .collect();
     Coming { set_up, until: unix(last.at(0, 0, 0, 0)), events }
@@ -218,6 +233,10 @@ pub fn run() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    let upgrade = Upgrade::listen(Vec::new(), {
+        let waker = alarm.waker();
+        move || waker.wake()
+    });
     // Woken when the accounts, the person's choices or what's kept change.
     let waker = alarm.waker();
     let mut followed = olo_calendar::account::watched();
@@ -231,8 +250,7 @@ pub fn run() -> std::process::ExitCode {
         Notifier::with_events("Calendar", "olo-calendar", move |e| match e {
             NoteEvent::Action { id, key, token } if key == "default" || key == "show" => {
                 let Some(which) = showing.lock().unwrap().get(&id).cloned() else { return };
-                let Ok(exe) = std::env::current_exe() else { return };
-                let exe = std::path::PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"));
+                let Ok(exe) = olo_kit::restore::program() else { return };
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(&which).stdin(std::process::Stdio::null());
                 if let Some(token) = token {
@@ -263,9 +281,14 @@ pub fn run() -> std::process::ExitCode {
         let (sources, kept) = sync::load(now.date());
         let order: Vec<String> = sources.iter().map(|s| s.account.id()).collect();
         let mut book = if demo { std::mem::take(&mut held) } else { Book::new(kept.into_iter().map(Arc::new).collect(), &order) };
-        if !sources.is_empty() && unix - last_sync >= SYNC_EVERY {
+        let mut passed_over = false;
+        if !sources.is_empty() && sync_due(last_sync, unix) {
             last_sync = unix;
             for source in &sources {
+                if upgrade.asked() {
+                    passed_over = true;
+                    break;
+                }
                 let id = source.account.id();
                 let known = book.cals.iter().filter(|c| c.kept.account == id).map(|c| c.kept.clone()).collect();
                 let (cals, result) = sync::sync(source, known);
@@ -277,6 +300,15 @@ pub fn run() -> std::process::ExitCode {
                 }
             }
         }
+        if passed_over || upgrade.asked() {
+            // Nothing is reminded of here: an account passed over may have
+            // an event kept that its server has cancelled. The new version
+            // asks every server first, and so does this one if it goes on.
+            last_sync = 0;
+            upgrade.deliver(&notes);
+            upgrade.become_new_version();
+            continue;
+        }
         let settings: Settings = if demo { Settings::default() } else { olo_kit::store::load(&crate::settings_path()).unwrap_or_default() };
         // Read the language and clock together before showing any reminders.
         olo_kit::words::choose();
@@ -284,14 +316,16 @@ pub fn run() -> std::process::ExitCode {
         let list = reminders(&book, &settings.choices, &me, &now, &zone);
         // What's to come, for the clock's menu (written when it changes).
         keep_coming(&coming(&book, &settings.choices, &me, &now, &zone, !sources.is_empty(), &list));
-        let before = fired.len();
+        let mut changed = false;
         for r in list.iter().filter(|r| r.at <= unix && unix < r.end) {
-            if fired.contains_key(&r.key) {
+            // A reminder shown by an older release has no account in its key.
+            if fired.contains_key(&r.key) || fired.contains_key(&r.old_key) {
                 continue;
             }
             fired.insert(r.key.clone(), r.end);
+            changed = true;
             let fill = olo_kit::theme::palette().hue(r.hue);
-            let which = vec!["--show".to_owned(), r.href.clone(), r.starts.to_string()];
+            let which = olo_protocol::calendar::show_args(&r.href, &r.starts.to_string(), r.shared.then_some(r.account.as_str()));
             let mut note = Note::new(r.title.clone())
                 .body(said(r, unix, olo_kit::when::twenty_four_hour()))
                 .icon("calendar")
@@ -305,8 +339,9 @@ pub fn run() -> std::process::ExitCode {
             showing.lock().unwrap().insert(id, which);
         }
         // (Those long over are forgotten.)
+        let all = fired.len();
         fired.retain(|_, end| *end > unix - 86_400);
-        if fired.len() != before && !demo {
+        if (changed || fired.len() != all) && !demo {
             olo_kit::store::save(fired_path(), &fired);
         }
         let next = list.iter().filter(|r| r.at > unix).map(|r| r.at).min();
@@ -350,6 +385,9 @@ mod tests {
     /// for an event with no reminder, a hidden calendar's, or what's past.
     #[test]
     fn what_falls_due() {
+        if !crate::tests::own_home() {
+            return;
+        }
         let zone = TimeZone::get("Europe/Amsterdam").unwrap();
         let now = jiff::civil::date(2026, 11, 18).at(10, 30, 0, 0).to_zoned(zone.clone()).unwrap();
         let book = book_of(&[

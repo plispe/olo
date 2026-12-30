@@ -478,6 +478,9 @@ impl<B: Backend + 'static> AnvilState<B> {
         if self.swipe_hand.as_ref() != Some(&hand) {
             return;
         }
+        if (dx, dy) != (0.0, 0.0) {
+            self.held_keys_used();
+        }
         if self.swipe_taken() {
             self.swipe_gives_way();
         }
@@ -793,7 +796,12 @@ impl<B: Backend + 'static> AnvilState<B> {
     /// Before each frame: a slide that has settled ends, and the windows
     /// on its display take the pointer again.
     pub fn slide_tick(&mut self) {
-        let done = SLIDE.with(|s| s.borrow().as_ref().filter(|s| s.settled(Instant::now())).map(|s| s.output.clone()));
+        let done = SLIDE.with(|s| {
+            let slide = s.borrow();
+            let slide = slide.as_ref()?;
+            slide.settling?;
+            (self.settings.appearance.reduce_motion() || slide.settled(Instant::now())).then(|| slide.output.clone())
+        });
         if let Some(output) = done {
             end_slide(&output);
             self.repoint_soon();

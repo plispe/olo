@@ -20,10 +20,11 @@
 use olo_sync::Mutex;
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Arc,
 };
 
+use olo_system::process::Id;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -35,17 +36,33 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToHelper {
     Wants(Wants),
-    Inspect { pid: i32 },
-    Act { id: u64, action: Action },
+    Inspect {
+        #[serde(flatten)]
+        process: Id,
+    },
+    Act {
+        id: u64,
+        action: Action,
+    },
 }
+
+/// A request the helper couldn't read, with no action ID to answer.
+pub const NO_ID: u64 = u64::MAX;
 
 #[derive(Serialize, Deserialize)]
 pub enum FromHelper {
     Ready,
     Sources(Vec<Source>),
     Sample(Box<Sample>),
-    Details { pid: i32, details: Result<Box<Details>, String> },
-    Done { id: u64, result: Result<(), Refusal> },
+    Details {
+        #[serde(flatten)]
+        process: Id,
+        details: Result<Box<Details>, String>,
+    },
+    Done {
+        id: u64,
+        result: Result<(), Refusal>,
+    },
 }
 
 /// How the helper is reached.
@@ -87,19 +104,32 @@ pub fn serve() -> ! {
     let control = Control::new(1000);
     let (s1, s2) = (say.clone(), say.clone());
     sample::start(control.clone(), move |sources| s1(&FromHelper::Sources(sources)), move |sample| s2(&FromHelper::Sample(Box::new(sample))));
-    for line in BufReader::new(std::io::stdin()).lines() {
+    serve_on(BufReader::new(std::io::stdin()), control, say);
+    std::process::exit(0)
+}
+
+fn serve_on(input: impl BufRead, control: Control, say: impl Fn(&FromHelper) + Clone + Send + 'static) {
+    for line in input.split(b'\n') {
         let Ok(line) = line else { break };
-        let Ok(msg) = serde_json::from_str::<ToHelper>(&line) else { continue };
+        let Ok(msg) = serde_json::from_slice::<ToHelper>(&line) else {
+            let id = serde_json::from_slice::<serde_json::Value>(&line).ok().and_then(|v| v["Act"]["id"].as_u64()).unwrap_or(NO_ID);
+            let refusal = Refusal { message: olo_kit::words::tr("the request failed").to_owned(), needs_access: false };
+            say(&FromHelper::Done { id, result: Err(refusal) });
+            continue;
+        };
         match msg {
             ToHelper::Wants(w) => control.set(w),
-            ToHelper::Inspect { pid } => {
+            ToHelper::Inspect { process } => {
                 let say = say.clone();
-                std::thread::spawn(move || say(&FromHelper::Details { pid, details: crate::details::read_details(pid).map(Box::new) }));
+                // (An Activity Monitor from before an upgrade asks by the
+                // number alone, and is told of the process that has it. One
+                // from after never does.)
+                let read = if process.start.is_none() { Id::now(process.pid) } else { process };
+                std::thread::spawn(move || say(&FromHelper::Details { process, details: crate::details::read_details(read).map(Box::new) }));
             }
             ToHelper::Act { id, action } => say(&FromHelper::Done { id, result: action.run() }),
         }
     }
-    std::process::exit(0)
 }
 
 /// The app's end of a running helper.
@@ -113,32 +143,52 @@ impl Helper {
     /// schedule, while this returns at once); `heard` gets what it says,
     /// then None once it has gone (refused, or quit).
     pub fn start(way: Way, heard: impl Fn(Option<FromHelper>) + Send + 'static) -> std::io::Result<Helper> {
+        let (child, stdout) = Self::open(way, None)?;
+        std::thread::Builder::new().name("activity-helper".into()).spawn(move || Self::read(stdout, heard))?;
+        Ok(child)
+    }
+
+    pub(super) fn open(way: Way, stop: Option<&std::sync::atomic::AtomicBool>) -> std::io::Result<(Helper, ChildStdout)> {
+        let hosted = stop.is_some();
         let exe = std::env::current_exe()?;
         // An upgrade replaced the program under us: its new self is at
         // the same path.
-        let exe = std::path::PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"));
+        let exe = if hosted {
+            if way != Way::Pkexec || !olo_system::env::at_the_computer() {
+                return Err(std::io::Error::other("Full access needs a desktop session."));
+            }
+            let sibling = exe.with_file_name("olo-activity");
+            validate_sibling(&exe, &sibling)?;
+            sibling
+        } else {
+            std::path::PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"))
+        };
         let mut cmd = match way {
             Way::Pkexec => {
-                let mut c = Command::new("pkexec");
+                let mut c = Command::new(if hosted { "/usr/bin/pkexec" } else { "pkexec" });
                 c.arg("--disable-internal-agent").arg(&exe);
                 c
             }
             Way::Direct => Command::new(&exe),
             Way::Off => return Err(std::io::Error::other("full access is turned off")),
         };
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(std::io::Error::other("Activity closed."));
+        }
         let mut child = cmd.arg("--helper").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let stdout = child.stdout.take().expect("piped");
         let input = Arc::new(Mutex::new(child.stdin.take().expect("piped")));
-        std::thread::Builder::new().name("activity-helper".into()).spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(m) = serde_json::from_str::<FromHelper>(&line) {
-                    heard(Some(m));
-                }
+        Ok((Helper { child: Some(child), input }, stdout))
+    }
+
+    pub(super) fn read(stdout: ChildStdout, heard: impl Fn(Option<FromHelper>)) {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(m) = serde_json::from_str::<FromHelper>(&line) {
+                heard(Some(m));
             }
-            heard(None);
-        })?;
-        Ok(Helper { child: Some(child), input })
+        }
+        heard(None);
     }
 
     pub fn send(&self, m: &ToHelper) {
@@ -150,6 +200,43 @@ impl Helper {
             let mut i = input.lock().unwrap();
             let _ = i.write_all(line.as_bytes()).and_then(|_| i.flush());
         });
+    }
+}
+
+/// Only the Activity helper installed beside the host can receive these
+/// requests. A package has no say in the executable or its arguments.
+fn validate_sibling(host: &std::path::Path, sibling: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let owner = std::fs::metadata(host)?.uid();
+    let dir = std::fs::metadata(host.parent().ok_or_else(|| std::io::Error::other("Activity has no installation folder."))?)?;
+    let m = std::fs::symlink_metadata(sibling)?;
+    if sibling != host.with_file_name("olo-activity") || (dir.uid() != owner && dir.uid() != 0) || !m.is_file() || m.uid() != owner || (dir.mode() | m.mode()) & 0o022 != 0 || m.mode() & 0o111 == 0 {
+        return Err(std::io::Error::other("Reinstall Activity to use its full access helper."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod hosted {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt as _, symlink},
+    };
+
+    #[test]
+    fn the_sibling_must_be_a_protected_regular_executable() {
+        let temp = crate::test_dir::new("activity-sibling-");
+        let host = temp.path().join("otalk");
+        let sibling = temp.path().join("olo-activity");
+        fs::write(&host, []).unwrap();
+        fs::write(&sibling, []).unwrap();
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::validate_sibling(&host, &sibling).is_ok());
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(super::validate_sibling(&host, &sibling).is_err());
+        fs::remove_file(&sibling).unwrap();
+        symlink(&host, &sibling).unwrap();
+        assert!(super::validate_sibling(&host, &sibling).is_err());
     }
 }
 
@@ -169,10 +256,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unreadable_action_gets_an_error_and_the_next_request_is_answered() {
+        let (send, replies) = std::sync::mpsc::channel();
+        let input = b"{\n\xff\n{\"Act\":{\"id\":17,\"action\":{\"Unknown\":{}}}}\n{\"Inspect\":{\"pid\":2147483647,\"start\":1}}\n";
+        serve_on(&input[..], Control::new(1000), move |m| send.send(serde_json::to_value(m).unwrap()).unwrap());
+        let next = || replies.recv_timeout(olo_kit::lint::HANG_GUARD).unwrap();
+        for id in [NO_ID, NO_ID, 17] {
+            let reply = next();
+            assert_eq!(reply["Done"]["id"], id);
+            assert_eq!(reply["Done"]["result"]["Err"]["needs_access"], false);
+        }
+        assert_eq!(next()["Details"]["pid"], i32::MAX);
+        assert!(matches!(replies.recv_timeout(olo_kit::lint::HANG_GUARD), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+    }
+
+    #[test]
     fn messages_round_trip() {
-        let m = ToHelper::Act { id: 3, action: Action::Signal { pid: 5, signal: 15 } };
+        let m = ToHelper::Act { id: 3, action: Action::Signal { process: Id::new(5, 8812), signal: 15 } };
         let back: ToHelper = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
-        assert!(matches!(back, ToHelper::Act { id: 3, action: Action::Signal { pid: 5, signal: 15 } }));
+        assert!(matches!(back, ToHelper::Act { id: 3, action: Action::Signal { process, signal: 15 } } if process == Id::new(5, 8812)));
         let s = FromHelper::Done { id: 1, result: Err(Refusal { message: "x".into(), needs_access: true }) };
         let back: FromHelper = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert!(matches!(back, FromHelper::Done { id: 1, result: Err(_) }));

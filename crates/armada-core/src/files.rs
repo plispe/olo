@@ -25,6 +25,7 @@ use sha2::Digest as _;
 use super::ArmadaEngine;
 use super::access::Who;
 use super::runs::HeldDir;
+use crate::db::StoredAgent;
 
 #[path = "pin_files.rs"]
 pub(crate) mod pin_files;
@@ -207,7 +208,7 @@ pub fn serve(engine: &ArmadaEngine, said: &str, mut reader: BufReader<UnixStream
     let last = match serde_json::from_str::<FileHeader>(said) {
         Err(e) => Some(FileAnswer::refused("bad_header", format!("not a file's header: {e}"))),
         Ok(header) => match (header.ask, principal) {
-            (FileAsk::Put { tree_id, handle, name, size, confirms }, Principal::Operator) if people => put(engine, &tree_id, &handle, &name, size, confirms, header.user.as_ref(), &mut reader, &mut out),
+            (FileAsk::Put { tree_id, handle, agent_id, name, size, confirms }, Principal::Operator) if people => put(engine, &tree_id, &handle, agent_id.as_deref(), &name, size, confirms, header.user.as_ref(), &mut reader, &mut out),
             (FileAsk::Get { tree_id, item_id }, Principal::Operator) if people => get(engine, &tree_id, &item_id, &mut out),
             // (An agent's: a file on a pin of its own, or its project's where it is the lead.)
             (FileAsk::Get { tree_id, item_id }, Principal::Agent { .. }) => pin_files::get(engine, principal, &tree_id, &item_id, &mut out),
@@ -217,6 +218,10 @@ pub fn serve(engine: &ArmadaEngine, said: &str, mut reader: BufReader<UnixStream
             },
             (FileAsk::HomePut { dir }, _) => match super::access::may_use_home_files(engine, principal, people) {
                 Ok(()) => super::home_files::upload::serve(engine, &dir, &mut reader, &mut out),
+                Err((code, why)) => Some(FileAnswer::refused(code, why)),
+            },
+            (FileAsk::HomeTake {}, _) => match super::access::may_use_home_files(engine, principal, people) {
+                Ok(()) => super::home_files::take::serve(engine, &mut reader, &mut out),
                 Err((code, why)) => Some(FileAnswer::refused(code, why)),
             },
             (FileAsk::Send { name, size, note, pin, file }, Principal::Agent { .. }) => Some(send(engine, principal, &name, size, &note, pin.as_deref(), file, &mut reader, &mut out)),
@@ -245,13 +250,17 @@ fn say(out: &mut UnixStream, answer: &FileAnswer) {
     }
 }
 
-/// A person's file put in agent `handle`'s own folder: the last answer; none where the app,
-/// which `confirms`, ended the stream before saying it had the path (the file taken away).
+/// A person's file put in agent `handle`'s own folder (`agent_id`: that one's alone, not one
+/// made in its name since): the last answer; none where the app, which `confirms`, ended the
+/// stream before saying it had the path (the file taken away).
 #[allow(clippy::too_many_arguments)]
-fn put(engine: &ArmadaEngine, tree_id: &str, handle: &str, name: &str, size: u64, confirms: bool, user: Option<&UserIdentity>, reader: &mut BufReader<UnixStream>, out: &mut UnixStream) -> Option<FileAnswer> {
+fn put(engine: &ArmadaEngine, tree_id: &str, handle: &str, agent_id: Option<&str>, name: &str, size: u64, confirms: bool, user: Option<&UserIdentity>, reader: &mut BufReader<UnixStream>, out: &mut UnixStream) -> Option<FileAnswer> {
     let Ok(agent) = engine.db.get_agent(tree_id, handle) else {
         return Some(FileAnswer::refused("no_agent", format!("`{handle}` isn’t an agent of `{tree_id}`")));
     };
+    if let Err((code, why)) = still_it(&agent, agent_id) {
+        return Some(FileAnswer::refused(&code, why));
+    }
     if agent.lineage.read_only_fork {
         return Some(FileAnswer::refused("fork_read_only", format!("{handle} is a read-only fork: nothing is pasted into it")));
     }
@@ -277,7 +286,10 @@ fn put(engine: &ArmadaEngine, tree_id: &str, handle: &str, name: &str, size: u64
         Err(e) => return Some(FileAnswer::refused("files_folder", format!("{handle}’s folder of files: {e}"))),
     };
     sweep_folder(&folder, retention_days(engine, tree_id), PART_LEFT);
-    let there: u64 = folder.names().iter().filter_map(|n| stat_at(&folder, n)).filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG).map(|st| st.st_size as u64).sum();
+    let mut there = 0u64;
+    if let Err(e) = scan_files(&folder, |_, st| there = there.saturating_add(st.st_size as u64)) {
+        return Some(FileAnswer::refused("files_folder", format!("{handle}’s folder of files: {e}")));
+    }
     let _held = match engine.files.hold(format!("agent:{}", agent.agent_id), there, size, f::AGENT_FILES_MAX) {
         Ok(held) => held,
         Err(used) => {
@@ -631,36 +643,42 @@ pub(crate) fn request(engine: &ArmadaEngine, caller: &CallerContext, req: Reques
         }
         Request::PastedList { tree_id, handle } => {
             person(&who)?;
-            let folder = pasted_folder(engine, &tree_id, &handle)?;
-            Ok(pasted_list(engine, &tree_id, folder.as_ref()))
+            let folder = pasted_folder(engine, &tree_id, &handle, None)?;
+            pasted_list(engine, &tree_id, &handle, folder.as_ref())
         }
-        Request::PastedRemove { tree_id, handle, names, all } => {
+        Request::PastedRemove { tree_id, handle, agent_id, names, all } => {
             person(&who)?;
-            let folder = pasted_folder(engine, &tree_id, &handle)?;
+            let folder = pasted_folder(engine, &tree_id, &handle, agent_id.as_deref())?;
             let going: Vec<String> = match &folder {
                 None if all || names.is_empty() => Vec::new(),
                 None => return Err(("no_file".into(), format!("nothing was pasted into {handle}"))),
-                Some(folder) if all => pasted_names(folder),
+                Some(folder) if all => pasted_files(folder, &handle)?.into_iter().map(|file| file.name).collect(),
                 Some(folder) => {
                     // (Names of the folder alone, every one there, or none goes.)
-                    let there = pasted_names(folder);
+                    let there = pasted_files(folder, &handle)?;
                     for name in &names {
-                        if !there.contains(name) {
+                        if !there.iter().any(|file| file.name == *name) {
                             return Err(("no_file".into(), format!("“{}” isn’t a file pasted into {handle}", f::shown_name(name))));
                         }
                     }
                     names
                 }
             };
-            if let Some(folder) = &folder {
-                for name in &going {
-                    unlink(folder, name);
+            let (mut gone, mut stay) = (Vec::new(), Vec::new());
+            for name in going {
+                match folder.as_ref().map_or(Ok(()), |folder| remove_at(folder, &name, 0)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => stay.push((name, e)),
+                    _ => gone.push(name),
                 }
             }
-            if !going.is_empty() {
-                let _ = engine.db.record_audit(caller.user.as_ref(), "pasted_remove", &format!("{tree_id}/{handle}"), serde_json::json!({ "names": going }));
+            if !gone.is_empty() {
+                let _ = engine.db.record_audit(caller.user.as_ref(), "pasted_remove", &format!("{tree_id}/{handle}"), serde_json::json!({ "names": gone }));
             }
-            Ok(pasted_list(engine, &tree_id, folder.as_ref()))
+            if let [(name, why), more @ ..] = &stay[..] {
+                let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
+                return Err(("not_removed".into(), format!("couldn’t remove “{}”{more} from {handle}’s folder of files: {why}", f::shown_name(name))));
+            }
+            pasted_list(engine, &tree_id, &handle, folder.as_ref())
         }
         _ => Err(("bad_request".into(), "not a request of what was sent".into())),
     }
@@ -674,20 +692,66 @@ fn person(who: &Who) -> Result<(), (String, String)> {
     }
 }
 
-/// Agent `handle`'s folder of what people pasted, held (none where nothing was ever pasted,
-/// or its run began before the daemon took files); or why not.
-fn pasted_folder(engine: &ArmadaEngine, tree_id: &str, handle: &str) -> Result<Option<HeldDir>, (String, String)> {
-    let agent = engine.db.get_agent(tree_id, handle).map_err(|_| ("no_agent".to_owned(), format!("`{handle}` isn’t an agent of `{tree_id}`")))?;
-    match agent_files_dir(engine, &agent.agent_id).filter(|d| d.is_dir()) {
-        None => Ok(None),
-        Some(dir) => HeldDir::open(&dir).map(Some).map_err(|e| ("files_folder".to_owned(), format!("{handle}’s folder of files: {e}"))),
+/// Refused where `agent_id` is given and `agent`, which has the name now, is another.
+fn still_it(agent: &StoredAgent, agent_id: Option<&str>) -> Result<(), (String, String)> {
+    if agent_id.is_some_and(|id| id != agent.agent_id) { Err(crate::db::DbError::AgentLeft.refusal()) } else { Ok(()) }
+}
+
+/// Agent `handle`'s folder of what people pasted (`agent_id`: that one's alone, not one made
+/// in its name since), held (none where nothing was ever pasted, or its run began before the
+/// daemon took files); or why not.
+fn pasted_folder(engine: &ArmadaEngine, tree_id: &str, handle: &str, agent_id: Option<&str>) -> Result<Option<HeldDir>, (String, String)> {
+    // (`no_agent` where there is none, never where it can't be read: whoever asked for a file to
+    // be taken away has it as gone with its agent.)
+    let agent = engine.db.agent_there(tree_id, handle).map_err(|e| e.refusal())?.ok_or_else(|| ("no_agent".to_owned(), format!("`{handle}` isn’t an agent of `{tree_id}`")))?;
+    still_it(&agent, agent_id)?;
+    let dir = agent_files_dir(engine, &agent.agent_id).ok_or_else(|| ("files_folder".to_owned(), format!("Invalid agent ID for {handle}")))?;
+    match HeldDir::open(&dir) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(("files_folder".to_owned(), format!("{handle}’s folder of files: {e}"))),
     }
 }
 
-/// The files of a folder of pasted files: what has arrived, not what is arriving, nor a
-/// message's whole text the daemon put there for its agent.
-fn pasted_names(folder: &HeldDir) -> Vec<String> {
-    folder.names().into_iter().filter(|n| !n.starts_with(PART) && !n.starts_with(MESSAGE_FILE) && stat_at(folder, n).is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)).collect()
+/// Handover and account changes leave transcripts beside the person's files.
+/// Account stops use a UUID and mode changes use a 64-bit operation number.
+fn transcript(name: &str) -> bool {
+    if let Some(id) = name.strip_prefix("handover-").and_then(|n| n.strip_suffix(".txt")) {
+        return olo_armada_proto::is_full_id(id);
+    }
+    name.strip_prefix("account-")
+        .and_then(|n| n.strip_suffix(".jsonl").or_else(|| n.strip_suffix(".txt")))
+        .is_some_and(|id| olo_armada_proto::is_full_id(id) || id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn scan_files(folder: &HeldDir, mut see: impl FnMut(&str, libc::stat)) -> std::io::Result<()> {
+    folder.try_each(|entry| {
+        let st = match checked_stat_at(folder, entry) {
+            Ok(st) => st,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+            see(entry.to_str().map_err(std::io::Error::other)?, st);
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn reserved_prefix(name: &str) -> bool {
+    name.starts_with(PART) || name.starts_with(MESSAGE_FILE)
+}
+
+fn pasted_files(folder: &HeldDir, handle: &str) -> Result<Vec<PastedFile>, (String, String)> {
+    let mut files = Vec::new();
+    scan_files(folder, |name, st| {
+        if !reserved_prefix(name) && !transcript(name) {
+            files.push(PastedFile { name: name.to_owned(), size: st.st_size as u64, at_ms: st.st_mtime * 1000 });
+        }
+    })
+    .map_err(|e| ("files_folder".to_owned(), format!("{handle}’s folder of files: {e}")))?;
+    Ok(files)
 }
 
 /// The path of message `id`'s whole text in agent `agent_id`'s folder ([`write_message`]),
@@ -731,8 +795,14 @@ pub(super) fn write_handover_copy(
     let folder = HeldDir::open(&dir)?;
     let name = format!("handover-{}.txt", new_id());
     let bytes = publish_text(&folder, &name, |file| {
+        use std::io::Seek as _;
         let mut out = std::io::BufWriter::new(file);
         let bytes = super::handover_copy::write(cli, source, stamp, &mut out)?;
+        // A verified Codex rollout can contain only its session header.
+        // The handover reports the native length even when no rows printed.
+        if cli == olo_armada_proto::CliKind::Codex && stamp.is_some() && out.stream_position()? == 0 {
+            writeln!(out, "Armada found no messages or tool activity to include in this copy.")?;
+        }
         out.flush()?;
         Ok(bytes)
     })?;
@@ -781,17 +851,10 @@ fn publish_text<T>(folder: &HeldDir, name: &str, write: impl FnOnce(&mut std::fs
     result
 }
 
-fn pasted_list(engine: &ArmadaEngine, tree_id: &str, folder: Option<&HeldDir>) -> ResponseData {
-    let mut files: Vec<PastedFile> = folder
-        .map(|folder| {
-            pasted_names(folder)
-                .into_iter()
-                .filter_map(|name| stat_at(folder, &name).map(|st| PastedFile { name, size: st.st_size as u64, at_ms: st.st_mtime * 1000 }))
-                .collect()
-        })
-        .unwrap_or_default();
+fn pasted_list(engine: &ArmadaEngine, tree_id: &str, handle: &str, folder: Option<&HeldDir>) -> Result<ResponseData, (String, String)> {
+    let mut files = folder.map(|folder| pasted_files(folder, handle)).transpose()?.unwrap_or_default();
     files.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| a.name.cmp(&b.name)));
-    ResponseData::Pasted { files, retention_days: retention_days(engine, tree_id).unwrap_or(0) }
+    Ok(ResponseData::Pasted { files, retention_days: retention_days(engine, tree_id).unwrap_or(0) })
 }
 
 
@@ -1028,8 +1091,13 @@ pub(super) fn receive_bytes(reader: &mut impl std::io::Read, file: &mut impl std
 /// Part `part` of `folder` given the first free name of `name`'s ("name 2.ext", …): never
 /// over one there. Its name.
 fn place(folder: &HeldDir, part: &str, name: &str) -> std::io::Result<String> {
+    // Numbering alone would keep a reserved prefix and hide the paste from its owner.
+    let name = if reserved_prefix(name) { name.trim_start_matches('.') } else { name };
     for n in 1..=10_000 {
         let want = f::numbered(name, n);
+        if transcript(&want) {
+            continue;
+        }
         match rename_at(folder, part, &want, true) {
             Ok(()) => return Ok(want),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1064,6 +1132,10 @@ pub(super) fn unlink(folder: &HeldDir, name: &str) {
 
 /// `name` taken out of `folder`: a file or a link, or with `AT_REMOVEDIR` an empty folder.
 pub(super) fn remove_at(folder: &HeldDir, name: &str, flags: libc::c_int) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::DENY_UNLINK.get() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
     let name = HeldDir::name(name)?;
     // SAFETY: a descriptor we hold, a name of ours.
     let done = unsafe { libc::unlinkat(folder.0.as_raw_fd(), name.as_ptr(), flags) };
@@ -1072,10 +1144,13 @@ pub(super) fn remove_at(folder: &HeldDir, name: &str, flags: libc::c_int) -> std
 
 /// What `name` in `folder` is, never through a link.
 fn stat_at(folder: &HeldDir, name: &str) -> Option<libc::stat> {
-    let c = HeldDir::name(name).ok()?;
+    checked_stat_at(folder, &HeldDir::name(name).ok()?).ok()
+}
+
+fn checked_stat_at(folder: &HeldDir, c: &std::ffi::CStr) -> std::io::Result<libc::stat> {
     // SAFETY: a descriptor we hold, a name of ours, a buffer of the size asked.
     let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-    (unsafe { libc::fstatat(folder.0.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0).then_some(st)
+    if unsafe { libc::fstatat(folder.0.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 { Ok(st) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Why `size` more bytes don't fit on the disk of `dir` (keeping [`f::DISK_RESERVE`] free).
@@ -1106,6 +1181,7 @@ pub(super) mod tests {
         let run = dir.join("run");
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&run).unwrap();
         let eng = ArmadaEngine::open_in(dir.join("state"), dir.join("armadad.sock"), dir.join("home"), "olo-agent-armada".into(), run).unwrap();
+        eng.keep_test_dir(&dir);
         // (Every agent is in a project: these tests' are `t`'s.)
         eng.db.upsert_tree(&serde_json::from_value(serde_json::json!({ "tree_id": "t", "name": "t", "root_cwd": "/srv/t" })).unwrap()).unwrap();
         (eng, dir)
@@ -1152,7 +1228,7 @@ pub(super) mod tests {
 
     /// `bytes` put in agent `handle`'s folder as `name`, by a person: the last answer.
     fn put(eng: &Arc<ArmadaEngine>, handle: &str, name: &str, bytes: &[u8]) -> FileAnswer {
-        let (mut out, mut answers, first) = ask(eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: handle.into(), name: name.into(), size: bytes.len() as u64, confirms: false });
+        let (mut out, mut answers, first) = ask(eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: handle.into(), agent_id: None, name: name.into(), size: bytes.len() as u64, confirms: false });
         if !first.ok {
             return first;
         }
@@ -1170,7 +1246,7 @@ pub(super) mod tests {
     /// it, never over a file there, never runnable, nothing left of one that ended early.
     #[test]
     fn a_pasted_file_lands_in_its_agents_own_folder_under_a_safe_free_name() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "w", None);
         let folder = eng.agent_dir(&id, AGENT_FILES).unwrap();
 
@@ -1189,7 +1265,7 @@ pub(super) mod tests {
         assert_eq!(put(&eng, "w", persian, b"x").path, Some(folder.join(persian).to_string_lossy().into_owned()));
 
         // (One that ends early: refused, and nothing of it left.)
-        let (mut out, mut answers, first) = ask(&eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: "w".into(), name: "cut.bin".into(), size: 10, confirms: false });
+        let (mut out, mut answers, first) = ask(&eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: "w".into(), agent_id: None, name: "cut.bin".into(), size: 10, confirms: false });
         assert!(first.ok, "{first:?}");
         out.write_all(b"abc").unwrap();
         out.shutdown(std::net::Shutdown::Write).unwrap();
@@ -1197,17 +1273,17 @@ pub(super) mod tests {
         assert_eq!(cut.code.as_deref(), Some("short"), "{cut:?}");
         assert_eq!(names(&folder), ["escape 2.txt", "escape.txt", "file", "گزارش\u{200c}ها.pdf"]);
         assert_eq!(names(&folder.parent().unwrap().join("..")).len(), 1, "something was put beside the agent's folder");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Nothing is put for a read-only fork, nor for a run that can't see its folder (one
     /// started before the daemon took files: it says to restart it), nor by an agent, nor
-    /// past the folder's room; nor sent by a read-only fork. Each says why, before a byte.
+    /// past the folder's room, nor for another agent of the name than the one it is meant for;
+    /// nor sent by a read-only fork. Each says why, before a byte.
     /// An agent never started is put its file, in a folder made for its first run (it was
     /// told to restart, so a message with files to it was never sent).
     #[test]
     fn files_are_refused_to_a_fork_an_old_run_an_agent_and_past_the_room() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "w", None);
         let old = add(&eng, "old", Some("w"));
         eng.db.update_agent("t", "old", |a| a.state = olo_armada_proto::AgentState::Working).unwrap();
@@ -1227,21 +1303,23 @@ pub(super) mod tests {
         refused(put(&eng, "w-fork", "a.txt", b"x"), "fork_read_only");
         assert!(refused(put(&eng, "old", "a.txt", b"x"), "restart_to_paste").contains("restart it"));
         assert!(super::agent_files_dir(&eng, &old).is_some_and(|d| !d.exists()), "the folder of a run that can't see it was made");
-        let by_agent = ask(&eng, agent(&eng, "w"), FileAsk::Put { tree_id: "t".into(), handle: "w".into(), name: "a.txt".into(), size: 1, confirms: false }).2;
+        let by_agent = ask(&eng, agent(&eng, "w"), FileAsk::Put { tree_id: "t".into(), handle: "w".into(), agent_id: None, name: "a.txt".into(), size: 1, confirms: false }).2;
         refused(by_agent, "forbidden");
-        let past = ask(&eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: "w".into(), name: "big".into(), size: f::AGENT_FILES_MAX + 1, confirms: false }).2;
+        // (Meant for the agent that had the name before.)
+        let meant = ask(&eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: "w".into(), agent_id: Some("removed".into()), name: "a.txt".into(), size: 1, confirms: false }).2;
+        refused(meant, "agent_left");
+        let past = ask(&eng, Principal::Operator, FileAsk::Put { tree_id: "t".into(), handle: "w".into(), agent_id: Some(id.clone()), name: "big".into(), size: f::AGENT_FILES_MAX + 1, confirms: false }).2;
         assert!(refused(past, "full").contains("doesn’t fit"));
         let fork_send = ask(&eng, agent(&eng, "w-fork"), FileAsk::Send { name: "a.txt".into(), size: 1, note: String::new(), pin: None, file: false }).2;
         refused(fork_send, "fork_read_only");
         assert!(eng.db.list_deliveries(Some("t")).unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// What an agent sends is kept as an item for its tree's people, told in the tree's events
     /// and to every app, and given back whole; another agent sees and removes only its own.
     #[test]
     fn an_agents_file_is_kept_told_and_given_back_whole() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         add(&eng, "b", Some("lead"));
         add(&eng, "c", Some("lead"));
@@ -1288,14 +1366,13 @@ pub(super) mod tests {
         assert!(remove(agent(&eng, "b")).ok);
         assert!(eng.db.list_deliveries(Some("t")).unwrap().is_empty());
         assert!(names(&eng.state_dir.join("deliveries")).is_empty(), "its bytes were left");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A file over a file's most, or more than the tree's store has room for, is refused
     /// before a byte is sent, saying how much there is; nothing is kept.
     #[test]
     fn a_send_past_the_limits_is_refused_before_any_byte() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         let big = ask(&eng, agent(&eng, "lead"), FileAsk::Send { name: "huge.iso".into(), size: f::DELIVERY_FILE_MAX + 1, note: String::new(), pin: None, file: false }).2;
         assert_eq!(big.code.as_deref(), Some("too_big"), "{big:?}");
@@ -1321,7 +1398,6 @@ pub(super) mod tests {
         assert_eq!(full.code.as_deref(), Some("files_full"), "{full:?}");
         assert!(full.why().contains("oa file rm"), "{full:?}");
         assert_eq!(eng.db.list_deliveries(Some("t")).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A paste from an app that confirms is kept only once the app says it has the file's
@@ -1329,7 +1405,7 @@ pub(super) mod tests {
     /// over a network or from a host that paused) leaves nothing in the agent's folder.
     #[test]
     fn a_paste_is_kept_only_once_the_app_has_its_path() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "w", None);
         let folder = eng.agent_dir(&id, AGENT_FILES).unwrap();
         let paste = |name: &str, taken: bool| {
@@ -1341,7 +1417,7 @@ pub(super) mod tests {
                 let _ = ended.send(());
             });
             let mut out = ours.try_clone().unwrap();
-            let put = FileAsk::Put { tree_id: "t".into(), handle: "w".into(), name: name.into(), size: 3, confirms: true };
+            let put = FileAsk::Put { tree_id: "t".into(), handle: "w".into(), agent_id: None, name: name.into(), size: 3, confirms: true };
             let header = serde_json::to_string(&FileHeader { ask: put, user: None }).unwrap();
             out.write_all(format!("{} {header}\n", f::FILES_HEADER).as_bytes()).unwrap();
             let mut answers = BufReader::new(ours);
@@ -1361,7 +1437,6 @@ pub(super) mod tests {
         assert!(names(&folder).is_empty(), "a paste stopped before its answer left {:?}", names(&folder));
         paste("kept.txt", true);
         assert_eq!(names(&folder), ["kept.txt"]);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `path` made with `bytes`, last written `ago` before now.
@@ -1399,7 +1474,7 @@ pub(super) mod tests {
     /// agent pruned) goes.
     #[test]
     fn the_sweep_takes_only_what_was_left_over() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "w", None);
         let pasted = eng.agent_dir(&id, AGENT_FILES).unwrap();
         let pruned = eng.agent_dir("01a20000-0000-7000-8000-00000000dead", AGENT_FILES).unwrap();
@@ -1430,14 +1505,13 @@ pub(super) mod tests {
         assert!(!eng.db.delivery_kept(&lost).unwrap(), "a row whose bytes are gone was kept");
         assert_eq!(names(&pasted), [".olo-part-going", "notes.txt"]);
         assert!(!pruned.exists(), "a pruned agent's folder was kept");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A database that can't be read (damaged, or of a build this one doesn't read) is no
     /// empty one: the sweep takes nothing, of the items' bytes or of the agents' folders.
     #[test]
     fn a_store_that_cant_be_read_is_swept_of_nothing() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "w", None);
         let pasted = eng.agent_dir(&id, AGENT_FILES).unwrap();
         super::deliveries(&eng).unwrap();
@@ -1454,14 +1528,13 @@ pub(super) mod tests {
 
         assert_eq!(names(&sent), [".olo-part-left".to_owned(), item]);
         assert_eq!(names(&pasted), [".olo-part-left", "notes.txt"]);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// What people pasted into an agent is listed and removed by a person alone (never by the
     /// agent, nor its lead), by names of its folder only, or all of it.
     #[test]
     fn what_was_pasted_is_listed_and_removed_by_a_person_alone() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         let id = add(&eng, "lead", None);
         let b = add(&eng, "b", Some("lead"));
         let folder = eng.agent_dir(&b, AGENT_FILES).unwrap();
@@ -1478,7 +1551,7 @@ pub(super) mod tests {
         let mut got = listed(asked(Principal::Operator, list()));
         got.sort();
         assert_eq!(got, [("a.txt".to_owned(), 3), ("b.txt".to_owned(), 2)]);
-        let rm = |names: &[&str], all: bool| Request::PastedRemove { tree_id: "t".into(), handle: "b".into(), names: names.iter().map(|n| n.to_string()).collect(), all };
+        let rm = |names: &[&str], all: bool| Request::PastedRemove { tree_id: "t".into(), handle: "b".into(), agent_id: None, names: names.iter().map(|n| n.to_string()).collect(), all };
         for who in [agent(&eng, "b"), agent(&eng, "lead")] {
             assert_eq!(asked(who.clone(), list()).error_code.as_deref(), Some("forbidden"));
             assert_eq!(asked(who, rm(&[], true)).error_code.as_deref(), Some("forbidden"));
@@ -1490,7 +1563,145 @@ pub(super) mod tests {
         assert!(listed(asked(Principal::Operator, rm(&[], true))).is_empty());
         assert!(names(&folder).is_empty());
         assert!(folder.parent().unwrap().join("beside.txt").exists());
-        let _ = std::fs::remove_dir_all(dir);
+
+        // A paste can share a name with a staged file or a long message. Keep
+        // both originals and return the names the person can list and remove.
+        for name in [".olo-part-draft", ".olo-message-id.txt", "olo-message-id.txt"] {
+            std::fs::write(folder.join(name), b"kept").unwrap();
+        }
+        let mut pasted = Vec::new();
+        for name in ["./.olo-part-draft", ".olo-message-id.txt", ".env"] {
+            let put = put(&eng, "b", name, b"new");
+            let path = std::path::PathBuf::from(put.path.expect("the path returned for a paste"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            pasted.push(path.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+        let files = listed(asked(Principal::Operator, list()));
+        assert!(pasted.iter().all(|name| files.iter().any(|(file, _)| file == name)), "{pasted:?} missing from {files:?}");
+        assert_eq!(pasted, ["olo-part-draft", "olo-message-id 2.txt", ".env"]);
+        let names: Vec<_> = pasted.iter().map(String::as_str).collect();
+        assert_eq!(listed(asked(Principal::Operator, rm(&names, false))), [("olo-message-id.txt".to_owned(), 4)]);
+        for name in [".olo-part-draft", ".olo-message-id.txt", "olo-message-id.txt"] {
+            assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"kept");
+        }
+    }
+
+    #[test]
+    fn pasted_cleanup_keeps_the_handover_and_both_account_transcripts() {
+        let (eng, _dir) = test_engine();
+        let id = add(&eng, "lead", None);
+        let folder = eng.agent_dir(&id, AGENT_FILES).unwrap();
+        let mut transcripts = vec![format!("handover-{}.txt", new_id())];
+        for change in [new_id(), "0123456789abcdef".to_owned()] {
+            for ext in ["jsonl", "txt"] {
+                transcripts.push(format!("account-{change}.{ext}"));
+            }
+        }
+        for name in &transcripts {
+            std::fs::write(folder.join(name), b"history").unwrap();
+        }
+        for name in ["handover-notes.txt", "account-test.jsonl"] {
+            assert!(put(&eng, "lead", name, b"pasted").ok);
+        }
+        let ask = |request| eng.handle(RpcEnvelope { id: 1, caller: CallerContext::operator(), request });
+        let list = ask(Request::PastedList { tree_id: "t".into(), handle: "lead".into() });
+        let remove = |names: Vec<String>, all| ask(Request::PastedRemove { tree_id: "t".into(), handle: "lead".into(), agent_id: Some(id.clone()), names, all });
+        let named = remove(vec![transcripts[0].clone()], false);
+        assert!(remove(Vec::new(), true).ok);
+        transcripts.sort();
+        assert_eq!(names(&folder), transcripts);
+        assert_eq!(named.error_code.as_deref(), Some("no_file"));
+        assert!(matches!(list.data, Some(ResponseData::Pasted { files, .. }) if files.len() == 2));
+    }
+
+    #[test]
+    fn pasted_cleanup_refuses_an_incomplete_list_before_removing_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (eng, _dir) = test_engine();
+        let id = add(&eng, "lead", None);
+        assert!(put(&eng, "lead", "receipt.txt", b"pasted").ok);
+        let folder = super::agent_files_dir(&eng, &id).unwrap();
+        let ask = |request| eng.handle(RpcEnvelope { id: 1, caller: CallerContext::operator(), request });
+        let remove = |all| Request::PastedRemove { tree_id: "t".into(), handle: "lead".into(), agent_id: Some(id.clone()), names: vec!["receipt.txt".into()], all };
+        // With read permission alone the host can list the names but cannot inspect a file.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let replies = [ask(Request::PastedList { tree_id: "t".into(), handle: "lead".into() }), ask(remove(false)), ask(remove(true))];
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(folder.join("receipt.txt")).unwrap(), b"pasted");
+        assert!(replies.iter().all(|r| !r.ok && r.error_code.as_deref() == Some("files_folder")), "{replies:?}");
+    }
+
+    thread_local! {
+        pub(super) static DENY_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A pasted file that can't be removed is said to be there still, and what couldn't be asked
+    /// is never said to be an agent that isn't there: whoever is told that has the file as gone.
+    /// (Fault: files left on the host, the person told that nothing of theirs is.)
+    #[test]
+    fn a_pasted_file_that_stays_is_said_to() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (eng, _dir) = test_engine();
+        add(&eng, "lead", None);
+        let id = add(&eng, "b", Some("lead"));
+        assert!(put(&eng, "b", "a.txt", b"aaa").ok && put(&eng, "b", "b.txt", b"bb").ok);
+        let folder = super::agent_files_dir(&eng, &id).unwrap();
+        let remove = |names: &[&str]| {
+            let request = Request::PastedRemove { tree_id: "t".into(), handle: "b".into(), agent_id: Some(id.clone()), names: names.iter().map(|n| n.to_string()).collect(), all: names.is_empty() };
+            eng.handle(RpcEnvelope { id: 5, caller: CallerContext::operator(), request })
+        };
+        {
+            struct Restore<'a>(&'a std::path::Path);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    DENY_UNLINK.set(false);
+                    let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _restore = Restore(&folder);
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+            // Some test runners can write even here. Only then supply the
+            // refusal at the same boundary where unlinkat normally fails.
+            let probe = folder.join(".write-probe");
+            match std::fs::File::create_new(&probe) {
+                Ok(_) => {
+                    std::fs::remove_file(probe).unwrap();
+                    DENY_UNLINK.set(true);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => panic!("checking write access: {e}"),
+            }
+            for (asked, said) in [(&["a.txt"][..], "“a.txt” from b’s"), (&[], " and 1 more from b’s")] {
+                let reply = remove(asked);
+                assert!(!reply.ok && reply.error_code.as_deref() == Some("not_removed") && reply.error.as_deref().is_some_and(|why| why.contains(said)), "{reply:?}");
+            }
+        }
+        assert_eq!(names(&folder), ["a.txt", "b.txt"]);
+        crate::db::AGENT_READS_FAIL.set(1);
+        let reply = remove(&["a.txt"]);
+        crate::db::AGENT_READS_FAIL.set(0);
+        assert_eq!(reply.error_code.as_deref(), Some("busy"), "{reply:?}");
+        assert!(remove(&["a.txt"]).ok && names(&folder) == ["b.txt"]);
+    }
+
+    /// A file taken away from an agent by its id is never one of another made in its name,
+    /// which can have one of the same name: that one's goes by its own. (Fault: a person's file
+    /// for the new agent deleted as a message to the old one is given up.)
+    #[test]
+    fn an_agents_file_is_never_taken_from_the_next_of_its_name() {
+        let (eng, _dir) = test_engine();
+        add(&eng, "lead", None);
+        let was = add(&eng, "b", Some("lead"));
+        assert!(put(&eng, "b", "report.txt", b"the old one's").ok);
+        let asked = |request: Request| eng.handle(RpcEnvelope { id: 5, caller: CallerContext::operator(), request });
+        assert!(asked(Request::AgentPrune { tree_id: "t".into(), handle: "b".into(), agent_id: None }).ok);
+        let now = add(&eng, "b", Some("lead"));
+        assert!(put(&eng, "b", "report.txt", b"the new one's").ok);
+        let folder = super::agent_files_dir(&eng, &now).unwrap();
+        let take = |id: &str| asked(Request::PastedRemove { tree_id: "t".into(), handle: "b".into(), agent_id: Some(id.into()), names: vec!["report.txt".into()], all: false });
+        assert_eq!(take(&was).error_code.as_deref(), Some("agent_left"));
+        assert_eq!(std::fs::read(folder.join("report.txt")).unwrap(), b"the new one's");
+        assert!(take(&now).ok && names(&folder).is_empty());
     }
 
     /// A reader from before the wire had levels (an `oa` a run started with, an app not yet
@@ -1498,7 +1709,7 @@ pub(super) mod tests {
     /// them. A reader that says it reads them is sent every one.
     #[test]
     fn an_older_reader_is_never_sent_a_kind_it_cant_read() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         let (mut out, mut answers, first) = ask(&eng, agent(&eng, "lead"), FileAsk::Send { name: "r.txt".into(), size: 2, note: String::new(), pin: None, file: false });
         assert!(first.ok, "{first:?}");
@@ -1526,7 +1737,6 @@ pub(super) mod tests {
         assert!(!old.iter().any(|k| k == "file_sent"), "an older reader was sent a kind it fails on: {old:?}");
         assert_eq!(old.len() + 1, new.len());
         assert_eq!(old_cursor, new_cursor, "the older reader would be sent it again");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A PNG's first bytes: its signature and its header, of `w` × `h` (its checksum right,
@@ -1583,7 +1793,7 @@ pub(super) mod tests {
     /// the 120 KB of metadata a camera puts before it).
     #[test]
     fn a_pins_picture_is_read_by_its_header_alone_and_refused_in_words() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         add(&eng, "w", Some("lead"));
         let refused: [(&str, Vec<u8>, &str); 8] = [
@@ -1645,14 +1855,13 @@ pub(super) mod tests {
         // (A person's, at the host: refused in words that say what to do.)
         let person = ask(&eng, Principal::Operator, FileAsk::Send { name: "p.png".into(), size: 8, note: String::new(), pin: Some("shots".into()), file: false }).2;
         assert!(!person.ok && person.why().contains("a pin’s pictures are sent by an agent"), "{person:?}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A pin's pictures take none of the room of what was sent to the people, which `oa file
     /// list` shows: a send that fits beside those is taken, however many pictures there are.
     #[test]
     fn a_pins_pictures_take_none_of_the_room_of_the_files_sent() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         // (What was sent, 50 bytes short of the tree's room.)
         eng.db
@@ -1686,7 +1895,6 @@ pub(super) mod tests {
         assert!(fits.ok, "a send was refused for the pins' pictures: {fits:?}");
         let over = send("over.txt", &[b'x'; 20]);
         assert_eq!(over.code.as_deref(), Some("files_full"), "{over:?}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A pin's pictures are its own: kept as it names them, never in what was sent to the
@@ -1696,7 +1904,7 @@ pub(super) mod tests {
     /// agent's.
     #[test]
     fn a_pins_pictures_go_with_it_and_a_persons_place_for_it_stands() {
-        let (eng, dir) = test_engine();
+        let (eng, _dir) = test_engine();
         add(&eng, "lead", None);
         let sent = eng.state_dir.join("deliveries");
         let send = |name: &str, w: u32| {
@@ -1781,6 +1989,5 @@ pub(super) mod tests {
         set(Some(both), Some(vec![("after", &d)]), None).unwrap();
         pin_request(&eng, Some("lead"), Request::PinRemove { tree_id: "t".into(), name: "shots".into() }).unwrap();
         assert_eq!(names(&sent), [other], "a removed pin's picture was left");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

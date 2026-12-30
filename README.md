@@ -33,8 +33,69 @@ Olo is a Wayland window server and more than two dozen native Rust apps built on
 The last five releases, newest first. See [GitHub Releases](https://github.com/benmyles/olo/releases) for full notes and older builds.
 
 <!-- visual-changelog:start -->
+<!-- release:start {"tag": "v2026.12.29", "date": "2026-12-29", "title": "Edit a running OTalk app"} -->
+### `v2026.12.29` (2026-12-29)
+
+Turn on OTalk in Preferences ▸ Experimental to try the new Rex client and apps alongside the originals. Right-click an OTalk window’s title tab and choose Change App ▸ Ask for a Change… to preview an edit while the app runs.
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.29/find-a-waiting-pane.webp" alt="Find a waiting pane"><br>
+<sub><b>Find a waiting pane</b><br>In Olo Rex Client (otalk), the Activity tab shows which task needs you and where it stopped.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.29/watch-a-build-in-rex.webp" alt="Watch a build in Rex"><br>
+<sub><b>Watch a build in Rex</b><br>A program can update a native checklist and show its latest screenshot. The header tells you which program receives your reply.</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.29/browse-in-columns.webp" alt="Browse in columns"><br>
+<sub><b>Browse in columns</b><br>The OTalk file manager remembers the selected file and shows its details beside the folder.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.29/sam-and-the-o-rings.webp" alt="Sam and the O Rings"><br>
+<sub><b>Sam and the O Rings</b><br>Help Sam past the flying toasters in Sunset Run. Choose Change Game to make a course of your own.</sub>
+</td>
+</tr>
+</table>
+<!-- release:end v2026.12.29 -->
+
+<!-- release:start {"tag": "v2026.12.25", "date": "2026-12-25", "title": "Armada File Manager, Pins v2, Activity search, Remote Desktop and xkb layouts"} -->
+### `v2026.12.25` (2026-12-25)
+
+Olo Agent Armada gains full host file operations, Quick Look, Find, whole-history Activity search, Copy Reference, multi-item Activity actions, Agent Pins v2 with bands and comments, and fixes the busy remote terminal disconnect loop. The desktop adds built-in Remote Desktop over RDP, full xkb keyboard layouts with shortcuts by letter, opt-in background work CPU core limits, edge-snap window placement, a Deskbar Bluetooth tray icon, local HTML browsing and hybrid GPU fixes.
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.25/deskbar-bluetooth-in-the-tray.webp" alt="Deskbar: Bluetooth in the tray"><br>
+<sub><b>Deskbar: Bluetooth in the tray</b>: Bluetooth has an icon in Deskbar's tray, dim while it's off, with a dot at each side while a device is connected. Its menu turns Bluetooth on or off and connects or disconnects the paired devices, and shows the charge of each connected one, AirPods included. A device says “Connecting…” there until it has connected. If it can't, a notification names it. The icon shows only on the person's own desktop, because an agent's screen has the same Bluetooth adapter.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.25/browser-html-files-from-this-computer.webp" alt="Browser: HTML files from this computer"><br>
+<sub><b>Browser: HTML files from this computer</b>: Type the path of an HTML file in the address bar and Return opens it. The panel shows the path from the home folder. For any other local file it says which files Browser opens, and offers no search, so the path is never sent to the search provider. Open Page… in the File menu is now Open File…, and it is in the ⋮ menu too.</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.25/preferences-performance-background-programs-limi.webp" alt="Preferences ▸ Performance: background programs limited to some cores"><br>
+<sub><b>Preferences ▸ Performance: background programs limited to some cores</b>: The Supervisor tab can limit background programs to some of the cores, with a slider for each kind of core the computer has. “Background programs give up their memory first” now covers the whole Background list, where it covered only compilers and linkers. The Scheduler tab names the kept core as Activity Monitor does (CPU 3).</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="docs/readme/changelog/v2026.12.25/activity-monitor-background-in-a-process-s-menu.webp" alt="Activity Monitor: Background in a process’s menu"><br>
+<sub><b>Activity Monitor: Background in a process’s menu</b>: A program’s menu, and the Process menu, have Background under Priority. It is checked when the program is on the Background list of Preferences ▸ Performance, and choosing it adds the program there or takes it off. While background work isn’t being lowered, adding one offers to turn that on. For a script it names the script, and for a program that a listed one started it says which. A shell and Olo’s own programs can’t be added.</sub>
+</td>
+</tr>
+</table>
+<!-- release:end v2026.12.25 -->
+
 <!-- release:start {"tag": "v2026.12.23", "date": "2026-12-23", "title": "Save All expands to Viewer, Mail and Screenshot, and session end asks first"} -->
-### `v2026.12.23` (2026-12-23)
+<details>
+<summary><strong><code>v2026.12.23</code></strong> (2026-12-23): Save All expands to Viewer, Mail and Screenshot, and session end asks first</summary>
+
+<br>
 
 Save All expands to Viewer, Mail and Screenshot, and session end asks first. Log Out, Restart and Shut Down now ask every open app about unsaved work, while Olo Agent Armada raises terminal scrollback to 10,000 lines by default (up to 50,000 per host), fixes reconnect loops after network changes, stabilizes its Agents sidebar and Helm colours, speeds up daemon and remote bridge traffic and makes Agent Screens more reliable. Voice recovers automatically from PipeWire restarts and Bluetooth headset profile switches, alongside reliability and security fixes across Backup, Passwords, StyledEdit, Viewer, Tracker and the desktop.
 
@@ -60,10 +121,15 @@ Save All expands to Viewer, Mail and Screenshot, and session end asks first. Log
 </td>
 </tr>
 </table>
+
+</details>
 <!-- release:end v2026.12.23 -->
 
 <!-- release:start {"tag": "v2026.12.20", "date": "2026-12-20", "title": "Armada sidebar, project colours and StyledEdit Save All"} -->
-### `v2026.12.20` (2026-12-20)
+<details>
+<summary><strong><code>v2026.12.20</code></strong> (2026-12-20): Armada sidebar, project colours and StyledEdit Save All</summary>
+
+<br>
 
 In this release, Olo Agent Armada rebuilds its sidebar under a location field with per-project accent colours, faster switching and full keyboard shortcuts, and StyledEdit makes Markdown its default format while keeping styles of any length and asking once about every unsaved document on Quit or Close All. Olo Browser follows dark mode and gives pages more memory to load. Counts, sizes and file kinds now follow your language across Tracker, the file panels and system tools.
 
@@ -89,6 +155,8 @@ In this release, Olo Agent Armada rebuilds its sidebar under a location field wi
 </td>
 </tr>
 </table>
+
+</details>
 <!-- release:end v2026.12.20 -->
 
 <!-- release:start {"tag": "v2026.12.17", "date": "2026-12-17", "title": "Olo Browser, built on the Ladybird engine"} -->
@@ -124,74 +192,6 @@ This release adds Olo Browser, a web browser built on the Ladybird engine that f
 
 </details>
 <!-- release:end v2026.12.17 -->
-
-<!-- release:start {"tag": "v2026.12.16.2", "date": "2026-12-16", "title": "Approve Without Asking works again with Put the Desktop First"} -->
-<details>
-<summary><strong><code>v2026.12.16.2</code></strong> (2026-12-16): Approve Without Asking works again with Put the Desktop First</summary>
-
-<br>
-
-Approve Without Asking works again with Put the Desktop First. You can keep GPU priority on and upgrade without restarting or logging out. This update also brings three screen savers, an optional clock and full terminal previews in Armada.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16.2/a-clock-for-every-screen-saver.webp" alt="A clock for every screen saver"><br>
-<sub><b>A clock for every screen saver</b>: Turn on Show the time in Screen Saver preferences. Try another module and the clock stays on. Test shows the same picture full screen.</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16.2/night-shift-takes-flight.webp" alt="Night Shift takes flight"><br>
-<sub><b>Night Shift takes flight</b>: Three winged windows weave through Olo’s ring. Night Shift is the default on a new desktop. An upgrade keeps your choice.</sub>
-</td>
-</tr>
-<tr>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16.2/wind-over-the-dunes-in-slipstream.webp" alt="Wind over the dunes in Slipstream"><br>
-<sub><b>Wind over the dunes in Slipstream</b>: A gust lifts a broken O of sand above the ridges. The screen saver draws the dunes and grains at the size of your display.</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16.2/show-the-time-on-orrery.webp" alt="Show the time on Orrery"><br>
-<sub><b>Show the time on Orrery</b>: The main ring floats lower to make room for the date and time. The clock follows your choice of screen saver.</sub>
-</td>
-</tr>
-</table>
-
-</details>
-<!-- release:end v2026.12.16.2 -->
-
-<!-- release:start {"tag": "v2026.12.16", "date": "2026-12-16", "title": "Armada’s Helm shows requests and live terminals across all your hosts"} -->
-<details>
-<summary><strong><code>v2026.12.16</code></strong> (2026-12-16): Armada’s Helm shows requests and live terminals across all your hosts</summary>
-
-<br>
-
-Armada’s Helm shows requests and live terminals across all your hosts. This release also adds Camera, IMAP and SMTP accounts in Mail, and new ways to switch between windows and workspaces. It fixes disappearing Deskbars, terminal flashes and several sources of audio distortion.
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16/live-terminal-previews-in-armada-s-helm.webp" alt="Live terminal previews in Armada’s Helm"><br>
-<sub><b>Live terminal previews in Armada’s Helm</b>: Choose Tiles to see each project’s lead terminal. Open a tile to work with the lead, then use Back to return to the same tile.</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16/when-deskbar-keeps-stopping.webp" alt="When Deskbar keeps stopping"><br>
-<sub><b>When Deskbar keeps stopping</b>: Olo restarts Deskbar up to five times in a minute. If Deskbar still fails, Olo Doctor offers to open Services, where you can read the log or start Deskbar again.</sub>
-</td>
-</tr>
-<tr>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16/deskbar-returns-to-its-display.webp" alt="Deskbar returns to its display"><br>
-<sub><b>Deskbar returns to its display</b>: Each row shows the top right corners of D−1 on the left and D0 on the right. At the top, both bars opened on D0 when D−1 reconnected. At the bottom, each display has its own bar after reconnecting. StyledEdit stays on D0.</sub>
-</td>
-<td width="50%" align="center" valign="top">
-<img src="docs/readme/changelog/v2026.12.16/account-pool-in-olo-agent-armada.webp" alt="Account Pool in Olo Agent Armada"><br>
-<sub><b>Account Pool in Olo Agent Armada</b>: In Providers, choose Account Pool for Codex, Claude Code or Antigravity. At 5% quota remaining, Armada asks each agent using that program to write a handoff and pause. After two minutes, you can choose “Stop Now…” or keep waiting. At 1%, Armada stops the remaining runs.</sub>
-</td>
-</tr>
-</table>
-
-</details>
-<!-- release:end v2026.12.16 -->
 <!-- visual-changelog:end -->
 
 ## Desktop and Windowing
@@ -218,7 +218,7 @@ Every window carries a yellow tab when active, rolls up on double-click, stacks 
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/themes-dark.webp">
   <img src="docs/readme/themes-light.webp" alt="Preferences Themes">
 </picture><br>
-<sub><b>28 Themes and 6 Icon Sets</b>: Switch live between Classic, Platinum, BeOS, AmigaOS, Aqua, and 23 colour schemes.</sub>
+<sub><b>28 Themes and 6 Icon Sets</b>: Switch live between Classic, Platinum, BeOS, AmigaOS, Aqua, and 23 color schemes.</sub>
 </td>
 <td width="50%" align="center" valign="top">
 <picture>
@@ -281,7 +281,7 @@ Every app shares the same Rust widget kit, keyboard profiles, light, dark, and n
   <source media="(prefers-color-scheme: dark)" srcset="website/assets/img/app-terminal-dark-2x.webp">
   <img src="website/assets/img/app-terminal-light-2x.webp" alt="Terminal">
 </picture><br>
-<sub><b>Terminal</b>: Coloured tab groups, git worktrees, and live agent tab titles.</sub>
+<sub><b>Terminal</b>: Colored tab groups, git worktrees, and live agent tab titles.</sub>
 </td>
 <td width="33%" align="center" valign="top">
 <picture>
@@ -336,7 +336,7 @@ Every app shares the same Rust widget kit, keyboard profiles, light, dark, and n
 </tr>
 </table>
 
-Also included: **To-Do**, **Phone** (iPhone and Android over Bluetooth), **Telegram**, **Weather**, **Screenshot** and MP4 screen recording, **DiskBackup**, **Drive Setup**, **Disk Usage**, **OS Updates** (DNF5 and pacman), **Log Viewer**, **Speed Test**, **Kache**, **DeskCalc**, **Viewer**, **Notifications**, and 29 **Preferences** panels.
+Also included: **Browser**, **To-Do**, **Phone** (iPhone and Android over Bluetooth), **Telegram**, **Weather**, **Screenshot** and MP4 screen recording, **DiskBackup**, **Drive Setup**, **Disk Usage**, **OS Updates** (DNF5 and pacman), **Log Viewer**, **Speed Test**, **Kache**, **DeskCalc**, **Viewer**, **Notifications**, and 29 **Preferences** panels.
 
 ## User’s Guide
 
@@ -358,11 +358,20 @@ The interactive [User’s Guide to Olo](https://olo-desktop.com/assets/manual.ht
 Olo requires **Fedora Workstation 44+** or **Arch Linux / CachyOS** on `x86_64`, **9 GiB free** in your home folder, a **3D-capable GPU**, and a regular user account (do not run as `root`). Olo installs beside GNOME or SDDM without replacing them, and upgrades in place from Deskbar’s tray.
 
 ```sh
-curl -LO https://github.com/benmyles/olo/releases/latest/download/olo-installer-x86_64
-chmod +x olo-installer-x86_64 && ./olo-installer-x86_64
+curl -fLO https://github.com/benmyles/olo/releases/latest/download/olo-installer-x86_64 &&
+    chmod +x olo-installer-x86_64 && ./olo-installer-x86_64
 ```
 
 Pass `--console` on minimal or headless installs, or `--login-screen` and `--boot-splash` to add Olo’s login screen and Plymouth theme. Log out and choose **Olo Desktop** at the login screen to start.
+
+**Fedora 44.** If the installer closes before the license screen and
+the terminal shows `LLVM ERROR` with `X86ISD::MGATHER`, update the
+graphics packages. Then run the installer again as your regular user.
+
+```sh
+sudo dnf upgrade mesa-vulkan-drivers mesa-dri-drivers llvm-libs &&
+    ./olo-installer-x86_64
+```
 
 **Standalone Olo Agent Armada** runs on any `x86_64` Wayland Linux desktop (glibc 2.39+):
 
@@ -379,6 +388,8 @@ Build from source on Fedora 44/45 (Workstation or Silverblue), Arch Linux, or Ca
 git clone https://github.com/benmyles/olo && cd olo && tools/setup.sh
 ```
 
-What is known, planned and being worked on is in [GitHub issues](https://github.com/benmyles/olo/issues). Each issue we track carries an `olo:` label that says where it stands, such as `olo: designing`, `olo: in progress` or `olo: released`. What the next release brings is in the open `Next release` [milestone](https://github.com/benmyles/olo/milestones). When a release ships, its `Next release` milestone is renamed to the release's tag and closed. To contribute, work in your own fork and open a pull request against `benmyles/olo`.
+Follow [GitHub issues](https://github.com/benmyles/olo/issues) for known problems and planned work. Labels such as `olo: designing`, `olo: in progress` and `olo: released` show where an issue stands. When a release ships, the open `Next release` [milestone](https://github.com/benmyles/olo/milestones) takes the release tag as its name and closes.
+
+Outside contributors can work in a fork and open a pull request against `benmyles/olo`. The lead integrates the parts Olo needs and coordinates any follow-up changes. The Olo team works in one shared checkout, usually on `main`. The lead reviews and commits locally on the working branch. See the [development workflow](.claude/skills/olo-development/SKILL.md) for working with agents.
 
 Read [docs/HACKING.md](docs/HACKING.md) for layout rules, headless testing (`tools/dev/tsession`), and release publishing, [The Olo Book](docs/OLO-BOOK.md) for the Rust kits, [docs/journal](docs/journal) for visual change history, and [docs/BRAND.md](docs/BRAND.md) for brand assets. Olo is released under the MIT License ([LICENSE](LICENSE)).

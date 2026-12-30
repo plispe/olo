@@ -29,6 +29,8 @@
 //! Nothing here runs but at a key: a profile with no app's keys of two
 //! parts (as they come) costs a key press one test of an empty list.
 
+pub(crate) mod cancel;
+
 use olo_protocol::shortcuts::CHORD_SHOW_AFTER as SHOW_AFTER;
 
 use olo_protocol::{Chord, ChordInfo, ChordOption, Keys, app_keys, shortcuts};
@@ -107,11 +109,17 @@ impl<B: Backend + 'static> AnvilState<B> {
         self.ipc.broadcast(olo_protocol::Event::Chord { first: None });
     }
 
-    /// The group that's waiting is let go of: it waited too long, or the
-    /// pointer was pressed.
+    /// A click or a dedicated key such as Overview can end a shortcut
+    /// before the keymap sees it. The focused window may own that shortcut.
     pub fn chord_let_go(&mut self) {
+        let waiting = self.keymap.group_waits(std::time::Instant::now());
         if self.keymap.chord_let_go() {
             self.chord_ended();
+        } else if waiting
+            && let Some(window) = self.focused_window()
+            && let Some(surface) = window.wl_surface()
+        {
+            cancel::send(&surface);
         }
     }
 
@@ -151,7 +159,7 @@ impl<B: Backend + 'static> AnvilState<B> {
         });
         let option = |then: Chord, id: &str, title: &str| ChordOption {
             keys: then.to_string(),
-            label: then.label(profile.platform),
+            label: then.label_in(profile),
             id: id.to_owned(),
             title: title.to_owned(),
             current: on.is_some() && id.strip_prefix("window-to-workspace-").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| Some(n - 1) == on),
@@ -186,7 +194,7 @@ impl<B: Backend + 'static> AnvilState<B> {
             }
         }
         let name = name.map(str::to_owned);
-        ChordInfo { first: Some(chord.to_string()), label: chord.label(profile.platform), name, waiting: waiting == Some(chord), options }
+        ChordInfo { first: Some(chord.to_string()), label: chord.label_in(profile), name, waiting: waiting == Some(chord), options }
     }
 
     /// A group's second chord picked a command of the focused app's

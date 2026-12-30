@@ -47,7 +47,7 @@ use olo_kit::{
     ScrollWheelEvent, Styled as _, TextInput, View, WindowCx, agent, div, px, style, term_keys, theme,
 };
 use olo_rex_term::{
-    frame::Frame,
+    frame::{Frame, sync_start},
     mouse::{self, Wheel},
     predict::{self, Overlay, Predictor},
     settings::{PADDING, TermLook},
@@ -59,6 +59,8 @@ use olo_rex_vt::{
     input::{MouseAction, MouseButton as VtButton, MouseEncoder},
     try_decode_snapshot_prefix,
 };
+
+use crate::transfers::Clipboard;
 
 mod copied;
 mod pastes;
@@ -171,6 +173,8 @@ pub enum TerminalEvent {
     /// stops is stopped all the same (Olo Agent Armada's Auto Approve countdown, as Rex
     /// Terminal's), the key itself kept from the program.
     Refused,
+    /// Ctrl+C for the numbered run on screen while its output catches up.
+    Interrupt { pty: String, key: olo_armada_proto::PtyKey },
     /// The Agent window owns the confirmation for the selected run.
     AskUnlock,
     /// Unlocked (`false`) or locked again (`true`) by the person.
@@ -225,7 +229,7 @@ pub enum TermMsg {
     Wake,
     /// What the clipboard held, to paste.
     Paste(String),
-    Clipboard(Ticket, Option<String>),
+    Clipboard(Ticket, Clipboard),
     /// A Kitty picture decoded, for the frame it was missing from.
     Picture(u64, (u32, u64), Option<Arc<RenderImage>>),
     /// A command of the terminal's own menu.
@@ -248,7 +252,9 @@ pub struct TerminalView {
     prediction_base: u64,
     last_prediction: u64,
     overlay: Option<Overlay>,
-    /// When the predictions next wait on time, and the timer that says so.
+    /// A wheel sends eased steps without a final touch event.
+    wheel_until: Option<Instant>,
+    /// The next redraw for the wheel, a prediction or a held frame.
     wake: Option<(Instant, olo_kit::TimerId)>,
     /// The person's choices (the text's size, the theme), and the colours they give.
     look: TermLook,
@@ -273,6 +279,7 @@ pub struct TerminalView {
     /// Since when the program has been in the middle of an update of its screen
     /// (synchronized output): the last whole frame is shown meanwhile, for a second at most.
     updating_since: Option<Instant>,
+    installed: Option<Instant>,
     #[cfg(test)]
     pub(crate) redraw_time: Option<Instant>,
     /// Only a snapshot of this same run may keep the old frame on screen.
@@ -295,6 +302,7 @@ pub struct TerminalView {
     reads_only: bool,
     /// What a refused key says, until its time is up or typing goes elsewhere.
     notice: Option<(String, olo_kit::TimerId)>,
+    pending_copy: Option<Arc<()>>,
     on_input: Option<OnInput>,
     on_resize: Option<OnResize>,
     on_colors: Option<OnColors>,
@@ -328,6 +336,7 @@ pub struct TerminalView {
     /// Extra height of the message bar, in points. The terminal draws
     /// in the remaining space but asks for the grid of a one-line draft.
     draft_height: f32,
+    dragged: f32,
     wanted_grid: Option<(u16, u16)>,
     /// The size last asked of the host, and whether its answer is still awaited.
     told: Option<(u16, u16)>,
@@ -366,6 +375,7 @@ impl TerminalView {
             prediction_base: 0,
             last_prediction: 0,
             overlay: None,
+            wheel_until: None,
             wake: None,
             look: TermLook::default(),
             theme: None,
@@ -381,6 +391,7 @@ impl TerminalView {
             laid: None,
             view_grid: None,
             updating_since: None,
+            installed: None,
             #[cfg(test)]
             redraw_time: None,
             run: None,
@@ -392,6 +403,7 @@ impl TerminalView {
             cursor_shown: true,
             reads_only: false,
             notice: None,
+            pending_copy: None,
             on_input,
             on_resize,
             on_colors: None,
@@ -405,6 +417,7 @@ impl TerminalView {
             follows_host: false,
             lent: false,
             draft_height: 0.0,
+            dragged: 0.0,
             wanted_grid: None,
             told: None,
             awaiting: false,
@@ -682,6 +695,7 @@ impl TerminalView {
     }
 
     fn show_notice(&mut self, said: String, cx: &mut Cx<Self>) {
+        self.pending_copy = None;
         if let Some((_, timer)) = self.notice.take() {
             cx.cancel(timer);
         }
@@ -694,6 +708,7 @@ impl TerminalView {
     }
 
     fn clear_notice(&mut self, cx: &mut Cx<Self>) {
+        self.pending_copy = None;
         if let Some((_, timer)) = self.notice.take() {
             cx.cancel(timer);
             cx.invalidate();
@@ -714,7 +729,12 @@ impl TerminalView {
         self.load(data, true, cx);
     }
 
-    /// The worker decoded the snapshot, including its history. An attach
+    pub fn history_loaded(&mut self, cx: &mut Cx<Self>) {
+        self.drawn.get_mut().frame_current = false;
+        cx.invalidate();
+    }
+
+    /// The worker decoded the visible screen. History can follow. An attach
     /// in the middle of synchronized output has no complete frame yet.
     /// Keep the last one only for the same numbered run in this view.
     pub fn install_agent(&mut self, term: GhosttyTerminal, run: Option<&str>, cx: &mut Cx<Self>) {
@@ -725,6 +745,7 @@ impl TerminalView {
         let held = self.held.take().filter(|held| run == Some(&held.pty));
         self.paths.forget();
         self.install(term, run.is_some(), cx);
+        self.installed = Some(Instant::now());
         self.run = run.map(str::to_owned);
         if held.is_some() {
             self.held = held;
@@ -761,10 +782,11 @@ impl TerminalView {
         }
         if (cols, rows) != (self.cols, self.rows) {
             let (cw, ch) = self.cell_px();
-            let mut drawn = self.drawn.borrow_mut();
+            let drawn = self.drawn.get_mut();
             if drawn.term.resize(cols, rows, u32::from(cw), u32::from(ch)).is_ok() {
                 drawn.frame_current = false;
                 (self.cols, self.rows) = (cols, rows);
+                self.grid_resized();
                 changed = true;
             }
         }
@@ -781,9 +803,26 @@ impl TerminalView {
         }
     }
 
-    pub fn set_lent(&mut self, alert: bool, draft_height: f32) {
+    /// `alert`: a card over it has some of its rows. `draft_height`: how much of its room a
+    /// growing message bar has. `dragged`: how much more than as the divider under it was
+    /// pressed what is under that has, less than none where it has less. The host's size is
+    /// neither's to change: each is given back.
+    pub fn set_lent(&mut self, alert: bool, draft_height: f32, dragged: f32) {
         self.lent = alert;
         self.draft_height = draft_height;
+        self.dragged = dragged;
+    }
+
+    /// The divider under it let go: the host's terminal is made the size it shows at now.
+    pub fn divider_let_go(&mut self, cx: &mut Cx<Self>) {
+        self.dragged = 0.0;
+        self.fit(cx);
+    }
+
+    /// How tall it is with `rows` whole rows, in a frame at `scale`.
+    pub fn height_for_rows(&self, rows: u16, scale: f32) -> f32 {
+        let (top, row) = self.row_grid(scale);
+        top + f32::from(rows) * row + PADDING.1 + BORDER_INSET
     }
 
     /// Words over the screen while it is not shown yet, quietly (its program in the middle
@@ -814,22 +853,23 @@ impl TerminalView {
         }
     }
 
-    /// Whether the copy is drawn at a size another window set: none of this view's own is
-    /// awaited, and the host's isn't the one it wants.
+    /// Whether the live terminal can take back its size from another window.
+    /// A stopped terminal keeps its last grid.
     pub fn at_other_size(&self) -> bool {
-        self.follows_host && !self.awaiting && self.want().is_some_and(|want| want != (self.cols, self.rows))
+        self.follows_host && !self.nothing_reads && !self.awaiting && self.want().is_some_and(|want| want != (self.cols, self.rows))
     }
 
-    /// The view's size asked of the host, where the copy's isn't it.
+    /// Ask for the view's size, including a drag back to the size on
+    /// screen while a different size is still queued.
     fn tell_size(&mut self, cx: &mut Cx<Self>) {
-        let Some(want) = self.want().filter(|want| *want != (self.cols, self.rows)) else { return };
-        // (Told and not yet come back: not told again. Each layout while it waited told it
-        // once more, and the host was asked the same size twice.)
-        if self.awaiting && self.told == Some(want) {
+        let Some(want) = self.want() else { return };
+        let shown = want == (self.cols, self.rows);
+        if (self.awaiting && self.told == Some(want)) || (!self.awaiting && shown) {
             return;
         }
         let was_other = self.at_other_size();
-        (self.told, self.awaiting) = (Some(want), true);
+        // If the host already has this grid it sends no resize event.
+        (self.told, self.awaiting) = (Some(want), !shown);
         if let Some(cb) = self.on_resize.clone() {
             cb(want.0, want.1, cx);
         }
@@ -945,6 +985,7 @@ impl TerminalView {
         // shown before, a new shell's first prompt was drawn at the foot of the pane, the
         // last one's scroll under it.)
         self.visual = PaneVisualState::default();
+        self.wheel_until = None;
     }
 
     /// Nothing typed so far is drawn ahead of its echo any more, and a late receipt for it
@@ -1222,6 +1263,15 @@ impl TerminalView {
         if bytes.is_empty() || !self.may_send(Sent::Typed) {
             return;
         }
+        if let Some(key) = &key
+            && key.ctrl
+            && !key.shift
+            && !key.alt
+            && key.key == "c"
+            && self.interrupt_while_behind(key, cx)
+        {
+            return;
+        }
         if self.pastes.waiting() {
             return self.queue_key(bytes, key, cx);
         }
@@ -1443,32 +1493,25 @@ impl TerminalView {
     pub fn paste(&mut self, cx: &mut Cx<Self>) {
         // (Files copied, or a picture: the window's, put on the host and their paths typed.)
         if let Some(files) = self.on_files.clone().filter(|_| crate::transfers::offers_files()) {
-            files(self.reserve_paste(), None, cx);
+            files(self.reserve_paste(cx), None, cx);
             return;
         }
-        olo_kit::clipboard::paste_item(self.text_reply(cx));
+        crate::transfers::read_terminal_text(self.text_reply(cx));
     }
 
-    pub(crate) fn text_reply(&mut self, cx: &mut Cx<Self>) -> impl FnOnce(Option<olo_kit::ClipboardItem>) + Send + use<> {
-        let ticket = self.reserve_paste();
+    pub(crate) fn text_reply(&mut self, cx: &mut Cx<Self>) -> impl FnOnce(Clipboard) + Send + use<> {
+        let ticket = self.reserve_paste(cx);
         let to = cx.messenger();
         move |item| {
-            to.send(TermMsg::Clipboard(ticket, item.and_then(|i| i.text())));
+            to.send(TermMsg::Clipboard(ticket, item));
         }
     }
 
-    pub(crate) fn takes_paths(&self, attached: bool) -> bool {
-        if self.held.is_some() || self.pastes.waiting() {
-            return false;
-        }
-        let to_bar = matches!(&self.lock, Lock::Locked(say) if say.redirect == Redirect::Bar);
-        to_bar || (attached && self.may_send(Sent::Typed))
-    }
-
-    /// Insert text at its place among pending clipboard reads.
+    /// Insert fixture text at its place among pending clipboard reads.
+    #[cfg(test)]
     pub fn paste_text(&mut self, text: String, cx: &mut Cx<Self>) {
         if self.pastes.waiting() {
-            let ticket = self.reserve_paste();
+            let ticket = self.reserve_paste(cx);
             self.paste_answer(ticket, Some(text), cx);
         } else {
             self.message(TermMsg::Paste(text), cx);
@@ -1489,6 +1532,13 @@ impl TerminalView {
     fn selection_changed(&self) {
         self.selected.set(self.has_selection());
         self.selection_rev.set(self.selection_rev.get().wrapping_add(1));
+    }
+
+    fn grid_resized(&self) {
+        // Ghostty tracks the selected text through a rewrap. The mouse
+        // anchor is a cell in the old grid and could now point at another word.
+        self.visual.drag_anchor.set(None);
+        self.selection_changed();
     }
 
     pub fn select_all(&mut self, cx: &mut Cx<Self>) {
@@ -1641,6 +1691,10 @@ impl TerminalView {
     pub(super) fn wheel_goes(&self, shift: bool) -> Wheel {
         let drawn = self.drawn.borrow();
         let alternate = drawn.term.active_screen() == ScreenKind::Alternate;
+        // A program can leave mouse reporting on when it exits.
+        if self.reads_only || self.nothing_reads {
+            return if alternate { Wheel::Nothing } else { Wheel::Scrollback };
+        }
         mouse::wheel_goes(drawn.term.mouse_tracking(), shift, alternate, drawn.term.dec_mode(1007))
     }
 
@@ -1652,6 +1706,15 @@ impl TerminalView {
         if goes == Wheel::Scrollback {
             let mut drawn = self.drawn.borrow_mut();
             self.visual.scroll_smooth(delta, ch, &mut drawn.term);
+            // Wayland ends a touchpad gesture explicitly. For an eased
+            // wheel, use the same pause that separates turns there.
+            self.wheel_until = if matches!(e.touch_phase, olo_kit::TouchPhase::Ended) {
+                Some(self.redraw_now())
+            } else if e.kind == olo_kit::ScrollKind::Wheel {
+                Some(self.redraw_now() + Duration::from_millis(150))
+            } else {
+                None
+            };
             drawn.frame_current = false;
             drop(drawn);
             cx.invalidate();
@@ -1690,8 +1753,11 @@ impl TerminalView {
         self.view_grid = Some((cols, rows));
         // Measure before rounding to whole rows. Using the current PTY
         // height would mistake a taller window's grid for our own.
-        self.wanted_grid = if self.draft_height > 0.0 { Some(metrics.grid_size(w, h + self.draft_height, PADDING)) } else { self.view_grid };
-        if self.held.is_some() { return; }
+        let lent = self.draft_height + self.dragged;
+        self.wanted_grid = if lent != 0.0 { Some(metrics.grid_size(w, h + lent, PADDING)) } else { self.view_grid };
+        if self.held.is_some() {
+            return;
+        }
         // (Following the host, its size is asked, and the copy made it as the host is.)
         if self.follows_host {
             self.tell_size(cx);
@@ -1707,6 +1773,7 @@ impl TerminalView {
             let _ = drawn.term.resize(cols, rows, cw, ch);
             drawn.frame_current = false;
         }
+        self.grid_resized();
         cx.invalidate();
         if let Some(cb) = self.on_resize.clone().filter(|_| !self.blank) {
             cb(cols, rows, cx);
@@ -1749,6 +1816,7 @@ impl TerminalView {
             let theme = themes::resolve_theme(&self.look, &palette);
             if self.theme.as_ref() != Some(&theme) {
                 let _ = self.drawn.borrow_mut().term.apply_theme(&theme);
+                self.recolor_picture(&theme);
                 if let Some(cb) = self.on_colors.clone() {
                     cb(&theme, cx);
                 }
@@ -1782,7 +1850,11 @@ impl TerminalView {
         if self.held.is_none() && (held.is_none() || self.staged) {
             self.capture(held.is_some(), cx);
         }
-        let mut wake = held.map(|left| now + left);
+        if self.wheel_until.is_some_and(|end| now >= end) {
+            self.visual.align_scroll();
+            self.wheel_until = None;
+        }
+        let mut wake = held.map(|left| now + left).into_iter().chain(self.wheel_until).min();
         #[cfg(test)]
         if self.redraw_time.is_some() {
             // The test delivers the wake when it advances the clock.
@@ -1834,6 +1906,9 @@ impl TerminalView {
             let Ok(missing) = read(frame) else { return };
             missing
         };
+        if let Some(at) = self.installed.take() {
+            tracing::debug!(stage = "terminal_frame", paint_us = at.elapsed().as_micros() as u64);
+        }
         *frame_current = !held;
         self.staged = false;
         let owner = frame.owner;
@@ -1845,47 +1920,6 @@ impl TerminalView {
 }
 
 const UPDATE_LIMIT: Duration = Duration::from_secs(1);
-
-/// Find a possible final DECSET 2026, including a parameter list split
-/// across reads. This is only a hint for where to split the write. The
-/// terminal interprets every byte, including incomplete UTF-8 and escapes.
-fn sync_start(bytes: &[u8]) -> Option<usize> {
-    let suffix = matches!(bytes.first(), Some(b'h' | b'0'..=b'9' | b';'));
-    if !bytes.contains(&b'h') || (!suffix && !bytes.contains(&b'?')) {
-        return None;
-    }
-    let mut start = None;
-    for (i, &byte) in bytes.iter().enumerate().rev() {
-        if !matches!(byte, b'h' | b'l') {
-            continue;
-        }
-        let from = bytes[..i].iter().rposition(|b| !b.is_ascii_digit() && *b != b';');
-        if let Some(j) = from {
-            // A printed "?2026h" in text or a title is ordinary data.
-            // Accept a partial CSI prefix only at the start of a read.
-            if bytes[j] != b'?' || !b"\x1b[".ends_with(&bytes[j.saturating_sub(2)..j]) {
-                continue;
-            }
-            if j < 2 && start.is_some() {
-                break;
-            }
-            let mut params = bytes[j + 1..i].split(|&b| b == b';');
-            if !params.any(|p| p.strip_suffix(b"2026").is_some_and(|zeros| zeros.iter().all(|&b| b == b'0'))) {
-                continue;
-            }
-        } else if start.is_some() {
-            // A bare suffix could finish a split command. Never let
-            // that guess displace a complete prefix later in the read.
-            break;
-        }
-        if byte == b'l' {
-            break;
-        }
-        // Repeating DECSET while held does not begin another frame.
-        start = Some(i);
-    }
-    start
-}
 
 /// The rows of the frame's screen in use: its cursor's (none out of view), and the lowest
 /// of it and the last with anything written on it (a character, or a colour behind it);
@@ -1994,11 +2028,17 @@ impl View for TerminalView {
                 let (next, changed) = self.predict.tick(Instant::now());
                 self.wake_at(next, cx);
                 // (Drawn again all the same where a frame was being held back.)
-                if changed || self.updating_since.is_some() {
+                if changed || self.updating_since.is_some() || self.wheel_until.is_some() {
                     cx.invalidate();
                 }
             }
-            TermMsg::Clipboard(ticket, text) => self.paste_answer(ticket, text, cx),
+            TermMsg::Clipboard(ticket, Clipboard::TextTooLarge) => {
+                if self.awaits_paste(ticket, cx) {
+                    self.expire_paste(cx);
+                }
+            }
+            TermMsg::Clipboard(ticket, Clipboard::Text(text)) => self.paste_answer(ticket, Some(text), cx),
+            TermMsg::Clipboard(ticket, _) => self.paste_answer(ticket, None, cx),
             // (Locked, to the place's field as typing goes: dropped, ⌘V did nothing.)
             TermMsg::Paste(text) if !self.may_send(Sent::Typed) => self.refused_text(text, cx),
             // (As libghostty puts a paste, Olo Rex Client's too: between the program's marks
@@ -2015,7 +2055,10 @@ impl View for TerminalView {
                 match olo_rex_vt::encode_paste(&text, bracketed) {
                     Ok(bytes) if !bytes.is_empty() => self.write_typed(bytes, None, cx),
                     Ok(_) => {}
-                    Err(_) => self.show_notice(olo_kit::tr!("Not pasted: it’s more than a terminal takes at once ({}).", olo_kit_base::files::format_size(text.len() as u64)), cx),
+                    Err(_) => {
+                        self.pastes.clear();
+                        self.show_notice(olo_kit::tr!("Not pasted: it’s more than a terminal takes at once ({}).", olo_kit_base::files::format_size(text.len() as u64)), cx);
+                    }
                 }
             }
             TermMsg::Command(command) => match command.as_str() {
@@ -2076,7 +2119,7 @@ impl View for TerminalView {
             .text_purpose(olo_kit::TextPurpose::Terminal)
             .on_drop(cx.listener(|this: &mut Self, paths: &olo_kit::ExternalPaths, cx| {
                 if let Some(files) = this.on_files.clone() {
-                    files(this.reserve_paste(), Some(paths.paths().to_vec()), cx);
+                    files(this.reserve_paste(cx), Some(paths.paths().to_vec()), cx);
                 }
             }))
             .child(

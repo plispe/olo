@@ -15,6 +15,7 @@ const HEADER: f32 = 22.0;
 const NUMBER: f32 = 22.0;
 /// An event's row, and how tall it is in it.
 const LANE: f32 = 17.0;
+const MIN_WEEK: f32 = NUMBER + LANE + 2.0;
 const BAR: f32 = 15.0;
 /// Where a day's words start from its left line: its number, its
 /// events' words (an event's own ground starts `EDGE` in, its words
@@ -73,14 +74,24 @@ impl State {
 /// scroll rather than pile up: CLAUDE.md, "Every tiling layout").
 pub fn least(v: &Calendar) -> f32 {
     let (_, weeks) = layout::month_grid(v.cursor.year(), v.cursor.month(), v.week_start());
-    HEADER + weeks as f32 * (NUMBER + LANE + 2.0)
+    HEADER + weeks as f32 * MIN_WEEK
+}
+
+/// Only a grid drawn at its minimum height can scroll. Bring the
+/// chosen week into view once, leaving later wheel movement alone.
+pub fn reveal_week(v: &Calendar) {
+    let (start, _) = layout::month_grid(v.cursor.year(), v.cursor.month(), v.week_start());
+    let row = (layout::day_number(v.cursor) - layout::day_number(start)) / 7;
+    let top = HEADER + row as f32 * MIN_WEEK;
+    v.month_scroll.reveal_span(px(if row == 0 { 0.0 } else { top }), px(top + MIN_WEEK));
 }
 
 pub fn view(cx: &mut Cx<Calendar>) -> Element {
     cx.canvas(|v: &Calendar, g, b| {
         let p = theme::palette();
         let b = style::snap(g, b);
-        let (text, dim, quiet) = (style::c(p.document_text), style::disabled_text(&p), style::secondary_text(&p));
+        let adjacent = olo_theme::mix(p.document_text, p.document_background, 0.965);
+        let (text, dim, quiet) = (style::c(p.document_text), style::secondary_on(&p, adjacent), style::secondary_text(&p));
         let line = style::c(olo_theme::mix(p.document_text, p.document_background, 0.88));
         let (regular, bold) = (style::ui_font(FontWeight::NORMAL), style::ui_font(FontWeight::BOLD));
         let (start, weeks) = layout::month_grid(v.cursor.year(), v.cursor.month(), v.week_start());
@@ -106,7 +117,7 @@ pub fn view(cx: &mut Cx<Calendar>) -> Element {
                 let day = layout::day_of(layout::day_number(start) + (7 * week + col) as i32);
                 let cell = Bounds::from_corners(point(xs[col], ys[week]), point(xs[col + 1], ys[week + 1]));
                 if day.month() != v.cursor.month() {
-                    style::fill_rect(g, cell, style::c(olo_theme::mix(p.document_text, p.document_background, 0.965)));
+                    style::fill_rect(g, cell, style::c(adjacent));
                 }
                 if day == v.cursor && v.selected.is_none() {
                     style::fill_rect(g, cell, style::c(p.list_selected_background).opacity(0.45));
@@ -158,11 +169,11 @@ pub fn view(cx: &mut Cx<Calendar>) -> Element {
                 // (Being dragged to other days: where it was, faint.)
                 let moving = v.day_drag.as_ref().is_some_and(|d| d.to.is_some() && d.key == s.key());
                 let mid = r.center().y;
-                let room = r.size.width - px(2.0 * PAD);
-                // (Its words start where the day's do, whether or not its
-                // ground runs on from the week before.)
+                // Measure from the date's inset. When the bar continues
+                // from the previous week, it starts at the grid line.
                 let words_at = xs[piece.from] + px(INSET);
                 if s.bar() || chosen {
+                    let room = (r.right() - words_at - px(PAD)).max(px(0.0));
                     // On its calendar's colour (lighter, taking no time).
                     let (ground, lined) = crate::view::ground(&p, s, chosen);
                     let fill = if moving { olo_theme::mix(hue, p.document_background, 0.7) } else { ground };
@@ -177,7 +188,7 @@ pub fn view(cx: &mut Cx<Calendar>) -> Element {
                     // its title, cut short, never its time.)
                     let both = format!("{} {}", words::time(s.start.time(), v.h24), s.title);
                     let said = if s.all_day || style::text_width(both.clone(), style::DETAIL_SIZE, regular.clone()) > room { s.title.to_string() } else { both };
-                    let t = style::label_fit(g, words_at, mid, style::Align::Left, said, style::DETAIL_SIZE, regular.clone(), ink, room.max(px(0.0)));
+                    let t = style::label_fit(g, words_at, mid, style::Align::Left, said, style::DETAIL_SIZE, regular.clone(), ink, room);
                     crate::view::struck(g, s, t, ink);
                 } else {
                     // A mark in its calendar's colour, its time, its title.
@@ -260,17 +271,8 @@ pub fn view(cx: &mut Cx<Calendar>) -> Element {
                 style::frame_rect(g, r, text);
                 // (Its words where it starts: once.)
                 if let Some(said) = said.take() {
-                    style::label_fit(
-                        g,
-                        xs[ca] + px(INSET),
-                        r.center().y,
-                        style::Align::Left,
-                        said,
-                        style::DETAIL_SIZE,
-                        regular.clone(),
-                        style::c(p.ink_on(fill)),
-                        (r.size.width - px(2.0 * PAD)).max(px(0.0)),
-                    );
+                    let words_at = xs[ca] + px(INSET);
+                    style::label_fit(g, words_at, r.center().y, style::Align::Left, said, style::DETAIL_SIZE, regular.clone(), style::c(p.ink_on(fill)), (r.right() - words_at - px(PAD)).max(px(0.0)));
                 }
             }
         }

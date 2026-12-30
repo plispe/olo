@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::experimental;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DesktopEntry {
     /// File stem, e.g. `org.gnome.Nautilus`.
@@ -20,6 +22,8 @@ pub struct DesktopEntry {
     pub terminal: bool,
     pub no_display: bool,
     pub startup_wm_class: Option<String>,
+    /// The X-Olo-Otalk marker survives a copy under another name.
+    pub otalk_launcher: bool,
     /// MIME types it opens (`MimeType=`).
     pub mime_types: Vec<String>,
     /// A program that must be there for it to run (`TryExec=`).
@@ -107,9 +111,17 @@ pub(crate) fn read_regular(path: &Path, follow: bool, limit: u64) -> std::io::Re
 }
 
 pub(crate) fn parse(path: &Path) -> Option<DesktopEntry> {
+    parse_with_otalk(path, experimental::otalk_enabled())
+}
+
+fn parse_with_otalk(path: &Path, enabled: bool) -> Option<DesktopEntry> {
+    let id = path.file_stem()?.to_string_lossy();
+    if !enabled && experimental::is_otalk_id(&id) {
+        return None;
+    }
     let (_, text) = read_regular(path, true, LARGEST).ok()?;
     let lang = std::env::var("LANG").ok().and_then(|l| l.split(['.', '_']).next().map(str::to_owned));
-    let mut e = DesktopEntry { id: path.file_stem()?.to_string_lossy().into_owned(), path: path.to_owned(), ..Default::default() };
+    let mut e = DesktopEntry { id: id.into_owned(), path: path.to_owned(), ..Default::default() };
     // The group a line is in: the entry's own, an action's (its index in
     // `actions`), or another's.
     enum Group {
@@ -168,12 +180,16 @@ pub(crate) fn parse(path: &Path) -> Option<DesktopEntry> {
                 "NoDisplay" => e.no_display = v == "true",
                 "Hidden" => hidden = v == "true",
                 "StartupWMClass" => e.startup_wm_class = Some(v),
+                "X-Olo-Otalk" => e.otalk_launcher = experimental::is_otalk_id(&v),
                 "MimeType" => e.mime_types = v.split(';').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
                 "Actions" => listed = v.split(';').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
                 _ if localized(k) => localized_name = Some(v),
                 _ => {}
             },
         }
+    }
+    if !enabled && e.is_otalk() {
+        return None;
     }
     if let Some(n) = localized_name {
         e.name = n;
@@ -202,10 +218,7 @@ pub(crate) fn parse(path: &Path) -> Option<DesktopEntry> {
     (is_app && !hidden && !e.name.is_empty()).then_some(e)
 }
 
-/// Every installed application, first definition of each id winning
-/// (user entries override system ones).
-/// [`all`], kept: read again only when an applications folder changed
-/// (one installed or removed); a look costs a few `stat`s.
+/// [`all`], refreshed when an applications folder or visibility changes.
 pub fn all_cached() -> std::sync::Arc<Vec<DesktopEntry>> {
     type Kept = olo_sync::Mutex<Option<(Vec<Option<std::time::SystemTime>>, std::sync::Arc<Vec<DesktopEntry>>)>>;
     static KEPT: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
@@ -221,13 +234,20 @@ pub fn all_cached() -> std::sync::Arc<Vec<DesktopEntry>> {
     fresh
 }
 
-/// When each applications folder last changed (an entry added, removed
-/// or replaced): what was read of them is good while these are the same.
+/// Folder modification times and a final stamp for changes in visibility.
+/// Enabling OTalk leaves the installed launcher files untouched.
 pub fn stamps() -> Vec<Option<std::time::SystemTime>> {
-    app_dirs().iter().map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok()).collect()
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(experimental::generation());
+    app_dirs().iter().map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok()).chain([Some(stamp)]).collect()
 }
 
 pub fn all() -> Vec<DesktopEntry> {
+    all_with_otalk(experimental::otalk_enabled())
+}
+
+/// Read installed apps for a settings snapshot supplied by the caller.
+/// The user's entries take precedence over system entries.
+pub fn all_with_otalk(enabled: bool) -> Vec<DesktopEntry> {
     let mut seen: HashMap<String, DesktopEntry> = HashMap::new();
     for dir in app_dirs() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -238,7 +258,7 @@ pub fn all() -> Vec<DesktopEntry> {
                 if seen.contains_key(&id) {
                     continue;
                 }
-                if let Some(e) = parse(&p) {
+                if let Some(e) = parse_with_otalk(&p, enabled) {
                     seen.insert(id, e);
                 }
             }
@@ -252,7 +272,7 @@ pub fn all() -> Vec<DesktopEntry> {
 /// The entry for a Wayland app id: by file name, then by StartupWMClass,
 /// then case-insensitively by the id's last component.
 pub fn find(app_id: &str) -> Option<DesktopEntry> {
-    if app_id.is_empty() {
+    if app_id.is_empty() || !experimental::visible(app_id) {
         return None;
     }
     for dir in app_dirs() {
@@ -260,35 +280,49 @@ pub fn find(app_id: &str) -> Option<DesktopEntry> {
             return Some(e);
         }
     }
-    find_by_class(&all(), app_id).cloned()
+    find_by_class(&all(), app_id, experimental::otalk_enabled()).cloned()
 }
 
 /// As [`find`], among `entries` (from [`all`], kept: reading them all
 /// takes milliseconds) rather than on disk.
 pub fn find_among<'a>(entries: &'a [DesktopEntry], app_id: &str) -> Option<&'a DesktopEntry> {
-    if app_id.is_empty() {
+    find_among_with_otalk(entries, app_id, experimental::otalk_enabled())
+}
+
+/// Search a menu using the same setting it supplied to [`all_with_otalk`].
+pub fn find_among_with_otalk<'a>(entries: &'a [DesktopEntry], app_id: &str, enabled: bool) -> Option<&'a DesktopEntry> {
+    if app_id.is_empty() || !enabled && experimental::is_otalk_id(app_id) {
         return None;
     }
-    entries.iter().find(|e| e.id == app_id).or_else(|| find_by_class(entries, app_id))
+    entries.iter().find(|e| e.id == app_id && (enabled || !e.is_otalk())).or_else(|| find_by_class(entries, app_id, enabled))
 }
 
 /// The entry for `app_id` by StartupWMClass, then case-insensitively by
 /// the id's last component.
-fn find_by_class<'a>(entries: &'a [DesktopEntry], app_id: &str) -> Option<&'a DesktopEntry> {
+fn find_by_class<'a>(entries: &'a [DesktopEntry], app_id: &str, enabled: bool) -> Option<&'a DesktopEntry> {
     let lower = app_id.to_lowercase();
     let last = lower.rsplit('.').next().unwrap_or(&lower).to_owned();
+    let visible = |e: &DesktopEntry| enabled || !e.is_otalk();
     entries
         .iter()
-        .find(|e| e.startup_wm_class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(app_id)))
-        .or_else(|| entries.iter().find(|e| e.id.to_lowercase() == lower))
-        .or_else(|| entries.iter().find(|e| e.id.to_lowercase().rsplit('.').next() == Some(last.as_str())))
+        .find(|e| e.startup_wm_class.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(app_id)) && visible(e))
+        .or_else(|| entries.iter().find(|e| e.id.to_lowercase() == lower && visible(e)))
+        .or_else(|| entries.iter().find(|e| e.id.to_lowercase().rsplit('.').next() == Some(last.as_str()) && visible(e)))
 }
 
 impl DesktopEntry {
+    pub fn is_otalk(&self) -> bool {
+        self.otalk_launcher || experimental::is_otalk_id(&self.id) || self.startup_wm_class.as_deref().is_some_and(experimental::is_otalk_id)
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        !self.is_otalk() || experimental::otalk_enabled()
+    }
+
     /// Its command line takes files or links (`%f`, `%F`, `%u`, `%U`): it
     /// can open one.
     pub fn takes_files(&self) -> bool {
-        self.exec.as_deref().is_some_and(|e| e.split_whitespace().any(|p| matches!(p.trim_matches(['"', '\'']), "%f" | "%F" | "%u" | "%U")))
+        self.exec_words().iter().any(|p| matches!(p.trim_matches('\''), "%f" | "%F" | "%u" | "%U"))
     }
 
     /// The words of its command line (`Exec`), its quotes and escapes
@@ -298,29 +332,16 @@ impl DesktopEntry {
         self.exec.as_deref().map(crate::open::split_exec).unwrap_or_default()
     }
 
-    /// The command line with field codes removed.
+    /// The expanded command for the palette, without Terminal's wrapper.
     pub fn command(&self) -> Option<String> {
-        let exec = self.exec.as_ref()?;
-        let mut out = Vec::new();
-        for part in exec.split_whitespace() {
-            if part.starts_with('%') && part.len() == 2 {
-                continue;
-            }
-            out.push(part);
-        }
-        Some(out.join(" "))
+        let argv = crate::open::launch_line(self)?;
+        Some(crate::launcher::shown(if self.terminal { &argv[2..] } else { &argv }))
     }
 
     /// Start the application detached from us, in a scope of its own
     /// (`scope`), unless it runs in Terminal.
     pub fn launch(&self) -> std::io::Result<()> {
-        let Some(cmd) = self.command() else {
-            return Err(std::io::Error::other("no Exec line"));
-        };
-        if self.terminal {
-            return crate::spawn_detached(&format!("olo-terminal -e {cmd}"));
-        }
-        crate::spawn_detached_app(&cmd, &self.id)
+        self.start(false)
     }
 
     /// Start it as a copy of its own, beside one running (Deskbar's
@@ -328,13 +349,19 @@ impl DesktopEntry {
     /// (`NEW_INSTANCE`); another program does as it does (Chrome opens a
     /// window in the one it has).
     pub fn launch_new_instance(&self) -> std::io::Result<()> {
-        let Some(cmd) = self.command() else {
-            return Err(std::io::Error::other("no Exec line"));
-        };
-        if self.terminal {
-            return crate::spawn_detached(&format!("olo-terminal -e {cmd}"));
+        self.start(true)
+    }
+
+    fn start(&self, new_instance: bool) -> std::io::Result<()> {
+        let mut argv = crate::open::launch_line(self).ok_or_else(|| std::io::Error::other("no Exec line"))?;
+        // A bare program name can also refer to a sibling of the launcher.
+        if let Some(name) = argv[0].to_str().filter(|name| !name.contains('/'))
+            && let Some(program) = crate::find_program(name)
+        {
+            argv[0] = program.into_os_string();
         }
-        crate::spawn_detached_app_with(&cmd, &self.id, &[(crate::NEW_INSTANCE, "1")])
+        crate::open::check_ours_utf8_argv(&argv)?;
+        crate::open::spawn_entry(&argv, self, |_| None, new_instance)
     }
 }
 
@@ -382,5 +409,36 @@ mod tests {
         let entry = |exec: &str| DesktopEntry { exec: Some(exec.into()), ..Default::default() };
         assert!(entry("firefox %u").takes_files() && entry("sh -c 'x \"%F\"'").takes_files() && entry("eog \"%U\"").takes_files());
         assert!(!entry("btop").takes_files() && !entry("app --icon %i").takes_files() && !DesktopEntry::default().takes_files());
+    }
+
+    #[test]
+    fn launching_a_desktop_entry_preserves_the_quoted_arguments() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt as _,
+            time::{Duration, Instant},
+        };
+        crate::in_private_config(&["normal", "new"], |case, _| {
+            let app = "olo test program";
+            fs::write(app, "#!/bin/sh\nprintf '%s\\n' \"$OLO_NEW_INSTANCE\" \"$@\" > words\nprintf done > finished\n").unwrap();
+            fs::set_permissions(app, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = Path::new("test.desktop");
+            fs::write(path, "[Desktop Entry]\nType=Application\nName=Test\nExec=\"./olo test program\" \"two   spaces\" \"100%%\" \"%f\" \"\" %c\n").unwrap();
+            let mut entry = parse_file(path).unwrap();
+            // This private command has no desktop scope.
+            entry.id.clear();
+            if case == "new" {
+                entry.launch_new_instance().unwrap();
+            } else {
+                entry.launch().unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !Path::new("finished").is_file() {
+                assert!(Instant::now() < deadline, "waiting for the desktop entry to run");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let flag = if case == "new" { "1" } else { "" };
+            assert_eq!(fs::read_to_string("words").unwrap(), format!("{flag}\ntwo   spaces\n100%\n\nTest\n"));
+        });
     }
 }

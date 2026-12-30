@@ -5,7 +5,7 @@
 # make sure you always run it in the background so you can move on with
 # work instead of waiting for a slow upload").
 #
-#   tools/publish-release.sh NOTES.md [--dry-run] [--from-nothing] [--new-image]
+#   tools/publish-release.sh NOTES.md [--dry-run] [--from-nothing] [--new-image] [--retry-failed=FILE]
 #   tools/publish-release.sh --choose-only
 #
 # NOTES.md: the release's notes, beginning with a concise 1-3 sentence
@@ -51,11 +51,8 @@
 # files whole; its HEAD the commit and its git status clean, checked
 # before anything is built), the builds' targets and Jato's caches on its
 # kept disk (below); `dist` is copied back out. What is published is published from
-# here, and the machine goes with the script however it ends. Run it
-# holding every place of this host's build slot: it takes none itself,
-# so its caller asks for all four, `oa slot exec build --` four times in a
-# row before it: the suite's time, said beside its goal of five
-# minutes, is the suite's, not other builds'.
+# here. The lead waits for the suite before starting the release build.
+# The machine is removed when this script exits.
 # What a machine is started with is kept between releases (Ben,
 # 2026-12-09: "how can we make the release go faster?"). Every release made
 # all of it again: on 2026-12-08, 6 minutes for the machine, 2 for its
@@ -82,13 +79,13 @@
 #   release` empties it (HACKING, "The Installer"). The cache never
 #   decides a failure: a build that fails with it in use says so, and
 #   --from-nothing runs one without it.
-# The two builds run side by side, the suite's test programs (test-budget
-# --build-only) and the release's, then the suite alone (test-budget's
-# two halves), on a machine nothing else runs in.
 # OLO_LADYBIRD_SRC names the pinned tools/browser/build-engine checkout.
-# The VM and release container mount it read only. Unless the release
-# signer supplies OLO_BROWSER_SIGNING_PUBLIC and OLO_BROWSER_SIGNATURE,
-# one key lives in the build container's tmpfs until it signs Browser.
+# Build Chromium and Ladybird's extra decoders in $WORK/chromium
+# and $WORK/codecs. OLO_BROWSER_CHROMIUM and OLO_BROWSER_CODECS can
+# name other absolute paths. The release container mounts these
+# directories read only. Unless the release signer supplies
+# OLO_BROWSER_SIGNING_PUBLIC and OLO_BROWSER_SIGNATURE, one key lives
+# in the build container's tmpfs until it signs Browser.
 # OLO_RELEASE_MACHINE=1 asks for the machine where containers could run.
 # Where the build goes, the suite goes: wherever the build is a
 # machine's, the suite runs in that machine too, never in the session
@@ -97,23 +94,11 @@
 #
 # What it does, each step stopping it where it fails:
 #  1. HEAD is on origin (a release's tag names a commit GitHub has), and
-#     is checked out on its own (tools/hooks/checkout-at, $WORK/src): the
+#     is checked out on its own (tools/dev/release-checkout, $WORK/src): the
 #     build reads that, not the working tree, so work goes on meanwhile.
-#  2. Two builds side by side: the suite's test programs, in the dev
-#     profile (test-budget --build-only), where the suite runs (here, or
-#     in the machine as its own user, sam); and the workspace in release
-#     in a Fedora 44 container (tools/release-image: the oldest Fedora a
-#     release is for, its programs linking that Fedora's own libraries and
-#     glibc: built on another system, a release may not start on Fedora at
-#     all), with Jato, in a target folder and a Jato cache of the
-#     release's own. Each says how many compilations it took from its
-#     cache and how many it made.
-#  2b. The whole suite, every test forced to run, alone (test-budget,
-#     both halves): its build first, untimed, which compiles nothing
-#     where Jato's record of step 2's holds, and says what it compiled and
-#     Jato's reason where it doesn't; then the run, its time said beside
-#     the goal of five minutes. Only a test or test program that fails
-#     stops the release here.
+#  2. Build and run the whole suite with test-budget, then build the
+#     workspace release in a Fedora 44 container. Run one job at a time
+#     so test and release compilers don't compete for memory or disk.
 #  3. Makes the files with tools/release.sh, in the same container.
 #  3b. The helper Rex carries for this machine is there, and answers for
 #     agents (tools/dev/rex-carried-check: an installed Olo's own agents
@@ -130,9 +115,9 @@
 #     be "<unknown>" (plain strip left every frame unknown, v2026.12.10.2).
 #  6. Names it vYYYY.MM.DD, "Olo YYYY.MM.DD"; a second one on a day
 #     vYYYY.MM.DD.2, "Olo YYYY.MM.DD (update 2)", and so on.
-#  7. Publishes it at HEAD's full hash with the five files, as the
+#  7. Publishes it at HEAD's full hash with the checked files, as the
 #     latest; a file that didn't go up is sent again (three tries).
-#  8. Checks GitHub has each file whole (its size).
+#  8. Checks the tag's commit and each uploaded file's size and SHA-256.
 #  9. Keeps the latest release and the two before it on GitHub and
 #     deletes the older ones (tools/release-prune.sh; Ben, 2026-11-26:
 #     "for the releases in github let's just keep latest + 2 previous
@@ -149,7 +134,8 @@
 #     automatically for me"). OLO_NO_HOST_UPGRADE=1 leaves the host be.
 #     What it couldn't do is said in the log and doesn't undo the publish.
 set -euo pipefail
-USAGE="usage: tools/publish-release.sh NOTES.md [--dry-run] [--from-nothing] [--new-image] | --choose-only"
+USAGE="usage: tools/publish-release.sh NOTES.md [--dry-run] [--from-nothing] [--new-image] [--retry-failed=FILE] | --choose-only"
+RETRY_ARGS=()
 CHOOSE_ONLY=0
 DRY=0
 FROM_NOTHING=0
@@ -166,6 +152,7 @@ else
             --dry-run) DRY=1 ;;
             --from-nothing) FROM_NOTHING=1 ;;
             --new-image) NEW_IMAGE=1 ;;
+            --retry-failed=?*) RETRY_ARGS=(--retry-failed "$(realpath -e -- "${arg#*=}")") ;;
             *) echo "publish-release: $arg? $USAGE" >&2; exit 2 ;;
         esac
     done
@@ -190,6 +177,7 @@ INOTIFY_QUEUED=1048576  # olo_crash::INOTIFY_QUEUED
 FILE_MAX=9223372036854775807  # olo_crash::FILE_MAX_MOST
 cd "$(dirname "$0")/.."
 REPO=$(pwd)
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 VM="$REPO/tools/dev/armada-vm"
 
 # Where the release's containers run (above): DOCKER the command that runs
@@ -511,13 +499,20 @@ if [ -n "$MACHINE" ]; then
     JATO_BUDGET=(-e "JATO_MAX_SIZE=${RELEASE_JATO_GB}GiB")
 elif $DOCKER --version 2>/dev/null | grep -qi podman && [ "$(id -u)" != 0 ]; then
     USERNS=(--userns=keep-id)
+    # The Git store and Cargo registry are shared with the host. Leave
+    # their labels alone. Rootless Podman can run these release containers
+    # under the caller's label, as it does for the VM's shared directories.
+    if [ "$($DOCKER info --format '{{.Host.Security.Rootless}} {{.Host.Security.SELinuxEnabled}}' 2>/dev/null)" = "true true" ]; then
+        CONTAINER_OPTS+=(--security-opt label=disable)
+    fi
 fi
 # Podman gives a container the caller's proxy settings (HTTPS_PROXY and
 # the rest) unless told not to. One on this computer's own loopback (an
 # agent's session has one: http://127.0.0.1:PORT) is nobody inside a
 # container, where 127.0.0.1 is the container: dnf there "could not
 # connect … via 127.0.0.1" and the check of step 5 ended the script with
-# no word of why (2026-11-26). Such a proxy isn't passed on.
+# no word of why (2026-11-26). Keep loopback proxies out of both
+# the image build and the containers that run its checks.
 NOPROXY=()
 # (In the machine there is no proxy to pass on.)
 if [ -z "$MACHINE" ] && $DOCKER --version 2>/dev/null | grep -qi podman && env | grep -iE '^(https?|all|ftp)_proxy=' | grep -qE '://(127\.[0-9.]+|localhost|\[::1\])[:/]'; then
@@ -536,7 +531,14 @@ in_image() {
     $DOCKER run --rm "${USERNS[@]}" "${NOPROXY[@]}" "${CONTAINER_OPTS[@]}" --user "$(id -u):$(id -g)" \
         -v "$SRC_AT:$ROOT" -v "$TARGET_AT:$ROOT/target" -v "$GIT_DIR_OF_ALL:$GIT_DIR_OF_ALL:ro" ${GIT_OBJECTS[@]+"${GIT_OBJECTS[@]}"} -v "$REGISTRY_AT:/home/builder/.cargo/registry" \
         -v "$JATO_AT:/usr/local/bin/jato:ro" -v "$JATO_CACHE_AT:/jato" -e JATO_CACHE_DIR=/jato -e HOME=/home/builder ${JATO_BUDGET[@]+"${JATO_BUDGET[@]}"} \
-        --platform "$OLO_PLATFORM" --pull=never "$@" -w "$ROOT" "$IMAGE_ID" sh -c "git config --global --add safe.directory '$ROOT'; git config --global --add safe.directory '$REPO'; git config --global --add safe.directory '${GIT_DIR_OF_ALL%/.git}'; $IN"
+        --platform "$OLO_PLATFORM" --pull=never "$@" -w "$ROOT" "$IMAGE_ID" sh -c '
+            script=$1
+            shift
+            for directory in "$@"; do
+                git config --global --add safe.directory "$directory" || exit 1
+            done
+            exec sh -c "$script"
+        ' sh "$IN" "$ROOT" "$REPO" "${GIT_DIR_OF_ALL%/.git}"
 }
 
 step "1. the commit"
@@ -562,23 +564,33 @@ if ! git merge-base --is-ancestor "$SHA" origin/main; then
     on="not on origin/main (a dry run: a release needs it pushed)"
 fi
 # (Built from a checkout of its own: the working tree may change meanwhile.)
-ROOT=$(tools/hooks/checkout-at "$SHA" "$WORK/src" 2>> "$LOG") || fail "couldn't check out $SHA (see $LOG)"
+ROOT=$(tools/dev/release-checkout "$SHA" "$WORK/src" 2>> "$LOG") || fail "couldn't check out $SHA (see $LOG)"
 cd "$ROOT"
 # Check the release commit's wallpaper history before building anything.
 problem=$(bash tools/pack-wallpapers.sh --check 2>&1) || fail "$problem"
 native=${OLO_LADYBIRD_SRC:-$WORK/ladybird}
 [[ $native = /* && -x "$native/Build/olo/libexec/ladybird-hub" ]] ||
     fail "set OLO_LADYBIRD_SRC to the full path of the pinned tools/browser/build-engine checkout"
-native=$(realpath -e "$native")
-browser_args=(-v "$native:/opt/olo-ladybird:ro" -e OLO_LADYBIRD_SRC=/opt/olo-ladybird)
+LADYBIRD_AT=$(realpath -e "$native")
+native_flags=$(tools/browser/stage-engine --check-native "$LADYBIRD_AT/Build/olo" 2>&1) || fail "$native_flags"
+say "$native_flags"
+CHROMIUM_AT=${OLO_BROWSER_CHROMIUM-$WORK/chromium}
+CODECS_AT=${OLO_BROWSER_CODECS-$WORK/codecs}
+[[ $CHROMIUM_AT = /* && ! -L $CHROMIUM_AT && -f $CHROMIUM_AT/Chromium.json ]] ||
+    fail "run tools/browser/build-chromium $WORK/chromium or set OLO_BROWSER_CHROMIUM to its output directory"
+[[ $CODECS_AT = /* && ! -L $CODECS_AT && -f $CODECS_AT/Codecs.json ]] ||
+    fail "run tools/browser/build-codecs $WORK/codecs or set OLO_BROWSER_CODECS to its output directory"
+CHROMIUM_AT=$(realpath -e "$CHROMIUM_AT")
+CODECS_AT=$(realpath -e "$CODECS_AT")
+browser_sign_args=()
 if [[ -v OLO_BROWSER_SIGNING_PUBLIC || -v OLO_BROWSER_SIGNATURE ]]; then
     [[ ${OLO_BROWSER_SIGNING_PUBLIC:-} =~ ^[[:xdigit:]]{64}$ && -f ${OLO_BROWSER_SIGNATURE:-} ]] ||
         fail "give both OLO_BROWSER_SIGNING_PUBLIC and OLO_BROWSER_SIGNATURE"
     install -m 644 "$OLO_BROWSER_SIGNATURE" "$WORK/Browser.sig"
-    browser_args+=(-e "OLO_BROWSER_SIGNING_PUBLIC=$OLO_BROWSER_SIGNING_PUBLIC"
-                   -v "$WORK/Browser.sig:/opt/Browser.sig:ro" -e OLO_BROWSER_SIGNATURE=/opt/Browser.sig)
+    browser_sign_args+=(-e "OLO_BROWSER_SIGNING_PUBLIC=$OLO_BROWSER_SIGNING_PUBLIC"
+                        -v "$WORK/Browser.sig:/opt/Browser.sig:ro" -e OLO_BROWSER_SIGNATURE=/opt/Browser.sig)
 else
-    browser_args+=(--tmpfs /run/olo-browser-signing:rw,nosuid,nodev,noexec,size=1m,mode=1777)
+    browser_sign_args+=(--tmpfs /run/olo-browser-signing:rw,nosuid,nodev,noexec,size=1m,mode=1777)
 fi
 # (The release's container has its target mounted over the checkout's
 # target/, and the suite's build here writes to target/ itself: made
@@ -596,7 +608,7 @@ say "HEAD $SHA, $on, checked out in $ROOT"
 # machine and its suite's runner. For a release they are the commit's own,
 # so that what is published was made as the commit says; a dry run may try
 # them as they are here, against an older commit, and says so.)
-TOOLS=(tools/publish-release.sh tools/release-image/platform.sh tools/dev/image-pins tools/readme-changelog.py tools/dev/armada-vm tools/dev/test-budget tools/dev/release-rust tools/dev/release-upgrade)
+TOOLS=(tools/publish-release.sh tools/release-image/platform.sh tools/dev/image-pins tools/readme-changelog.py tools/dev/armada-vm tools/dev/test-budget tools/dev/release-checkout tools/dev/release-rust tools/dev/release-upgrade tools/browser/gpu-check tools/dev/release-artifacts)
 # (Untracked ones too: a tool here that the commit lacks isn't the commit's.)
 changed=$( { git -C "$REPO" diff --name-only "$SHA" -- "${TOOLS[@]}" && git -C "$REPO" ls-files --others --exclude-standard -- "${TOOLS[@]}"; } 2>> "$LOG" | tr '\n' ' ') \
     || fail "the release's tools here couldn't be compared with the commit's (see $LOG)"
@@ -626,6 +638,7 @@ if [ "$image_same" = 0 ]; then
     say "dry run: the image is built from tools/release-image and tools/image-pins as they are here, not as the commit has them"
 fi
 cp "$REPO/tools/dev/test-budget" "$WORK/test-budget"
+cp "$REPO/tools/dev/release-artifacts" "$IMAGE_DIR/release-artifacts" || fail "couldn't copy the artifact checker"
 # Choose VERSION and TAG before building so release binaries carry the exact
 # release tag (`OLO_RELEASE_TAG`) and archive version (`OLO_RELEASE_VERSION`)
 # that will be published, while dev builds leave both unset.
@@ -706,7 +719,13 @@ cat > "$WORK/machine-prepare.sh" <<'EOF'
 set -eu
 key=$1 uid=$2 gid=$3 files=$4 most=$5 queued=$6 filemax=$7
 shift 7
-sudo dnf -y install podman "$@"
+sudo dnf -y install podman zstd "$@"
+# Installing the build dependencies can update libzstd alone. Check the
+# command before saving an image that later releases will reuse.
+if ! zstd --version; then
+    sudo dnf -y upgrade zstd libzstd
+    zstd --version
+fi
 . ~/olo-prepare/release-image/platform.sh
 id=$(image_build podman --build-arg UID="$uid" --build-arg GID="$gid" -t olo-fedora44-build ~/olo-prepare/release-image)
 # (The image's layers as the release's containers see them, this user's own
@@ -733,6 +752,7 @@ cat > "$WORK/machine-kept.sh" <<'EOF'
 set -eu
 mode=$1 own=$2
 dev=/dev/disk/by-id/virtio-kept-release
+gone() { if [ -d "$1" ]; then btrfs subvolume delete -R --commit-after "$1" > /dev/null; fi; }
 case $mode in
 start)
     user=$3 from_nothing=$4
@@ -749,7 +769,6 @@ start)
         made="made new (it wouldn't mount): built from nothing"
     fi
     chown "$user:" "$own"
-    gone() { if [ -d "$1" ]; then btrfs subvolume delete --commit-after "$1" > /dev/null; fi; }
     if [ "$from_nothing" = 1 ]; then gone "$own/jato"; gone "$own/suite-jato"; fi
     gone "$own/targets/suite"
     gone "$own/targets/release"
@@ -780,9 +799,8 @@ bind)
 end)
     src=$3
     if [ -n "$src" ] && mountpoint -q "$src/target"; then umount "$src/target"; fi
-    for d in targets/suite targets/release; do
-        if [ -d "$own/$d" ]; then btrfs subvolume delete --commit-after "$own/$d" > /dev/null; fi
-    done
+    gone "$own/targets/suite"
+    gone "$own/targets/release"
     btrfs subvolume sync "$own" > /dev/null
     fstrim "$own" || true
     sync
@@ -791,7 +809,7 @@ end)
     ;;
 esac
 EOF
-# (Its memory while the two builds run side by side, every 5 s, until
+# (Its memory during the release build, every 5 s, until
 # ended by the number it leaves (memory_stop): the peak is said, and what
 # ran out where it did.)
 cat > "$WORK/machine-memory.sh" <<'EOF'
@@ -866,10 +884,8 @@ machine_end() {
     [ -z "$kept" ] || say "kept cache: $kept (at most $KEPT_GB GB; emptied by tools/dev/armada-vm drop-kept release)"
 }
 machine_up() {
-    # (As much of this computer's memory as half of it, up to 96 GB, and
-    # its processors, or as many as CARGO_BUILD_JOBS says: a release build
-    # is the build slot's holder's.)
-    memory=$(awk '/^MemTotal/ { m = int($2 / 2048); print (m > 98304 ? 98304 : m) }' /proc/meminfo)
+    # Leave at least half the host's memory available to other work.
+    memory=$(awk '/^MemTotal/ { m = int($2 / 2048); print (m > 65536 ? 65536 : m) }' /proc/meminfo)
     CPUS=${CARGO_BUILD_JOBS:-$(nproc)}
     cp --reflink=auto "$(command -v jato)" "$JATO_AT"
     # (The release's own list, as of the commit released: what a computer
@@ -909,7 +925,7 @@ machine_up() {
             say "the machine's prepared image: $PREPARED, made $(date -u -d "@$made" '+%Y-%m-%d %H:%M') UTC"
         fi
         start_machine "olo-release-$$" "$PREPARED" --attach "release:$KEPT_GB" \
-            --share "$WORK" --share "$GIT_DIR_OF_ALL:ro" --share "$CARGO_AT/registry:ro" --share "$native:ro" \
+            --share "$WORK" --share "$GIT_DIR_OF_ALL:ro" --share "$CARGO_AT/registry:ro" \
             || fail "the release's machine didn't start, or its names were taken or no ports were free, six tries (see $LOG)"
         MACHINE=$STARTED
         MACHINE_UP=1
@@ -976,8 +992,8 @@ if [ -n "$MACHINE" ]; then
     # there, and Git sets a pack's time to now when it writes an object the
     # pack has, which a commit does for its unchanged trees. A pack read by
     # a build script's git and changed while the suite built (01:02:41, dry
-    # run 1w, 2026-12-10) and Jato kept no record of the build whole, so the
-    # timed run built again and was refused. One btrfs here: the copy
+    # run 1w, 2026-12-10) left Jato no record of that build, so the timed
+    # run built again and was refused. One btrfs here: the copy
     # shares the store's blocks.)
     rm -rf "$WORK/git-objects"
     cp -a --reflink=auto "$GIT_DIR_OF_ALL/objects" "$WORK/git-objects" 2>> "$LOG" \
@@ -995,7 +1011,7 @@ cd "$to"
 echo "$objects" > .git/objects/info/alternates
 # (Nothing is fetched for LFS: its files come whole from the checkout the
 # release made, and `git status` below cleans each to compare it.)
-git lfs install --local --skip-smudge > /dev/null
+git lfs install --local --skip-smudge >/dev/null
 git checkout --quiet --detach "$sha"
 git lfs ls-files -n > .git/lfs-files
 lfs=0
@@ -1017,30 +1033,44 @@ EOF
     # tests find what they built where they always have.)
     guest sudo sh "$WORK/machine-kept.sh" bind "$OWN" "$SRC_AT" sam >> "$LOG" 2>&1 || fail "the suite's target couldn't be put on the kept disk (see $LOG)"
     lap "copy"
+    # (Copy the pinned Ladybird checkout onto the machine's own disk in one
+    # tar stream: stage-engine verifies all ~70,000 tracked files against its
+    # commit and patches, which took ~46 minutes over 9p vs ~1 minute locally.)
+    copy_browser_input() {
+        local source=$1 dest=$2
+        tar -C "$source" -cf - . | "$VM" ssh "$MACHINE" "mkdir '$dest' && if command -v tar >/dev/null 2>&1; then tar -C '$dest' -xf -; else python3 -c 'import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode=\"r|\").extractall(sys.argv[1], filter=\"data\")' '$dest'; fi" >> "$LOG" 2>&1 \
+            || fail "couldn't copy the Browser files to $dest on the release machine (see $LOG)"
+        say "copied the Browser files to $dest on the release machine"
+    }
+    copy_browser_input "$LADYBIRD_AT" /home/sam/olo-ladybird
+    LADYBIRD_AT=/home/sam/olo-ladybird
+    copy_browser_input "$CHROMIUM_AT" /home/sam/olo-browser-chromium
+    CHROMIUM_AT=/home/sam/olo-browser-chromium
+    copy_browser_input "$CODECS_AT" /home/sam/olo-browser-codecs
+    CODECS_AT=/home/sam/olo-browser-codecs
+    lap "browser copy"
 fi
+browser_args=(
+    -v "$LADYBIRD_AT:/opt/olo-ladybird:ro" -e OLO_LADYBIRD_SRC=/opt/olo-ladybird
+    -v "$CHROMIUM_AT:/opt/olo-browser-chromium:ro" -e OLO_BROWSER_CHROMIUM=/opt/olo-browser-chromium
+    -v "$CODECS_AT:/opt/olo-browser-codecs:ro" -e OLO_BROWSER_CODECS=/opt/olo-browser-codecs
+    "${browser_sign_args[@]}"
+)
 
-step "2. the builds, side by side: the suite's test programs, and the release in Fedora 44"
-# (The suite's: test-budget --build-only, untimed, in the dev profile,
-# where the suite runs (the commit's copy; on this host, the release's
-# checkout), as test-budget always built it. The release's: the
-# workspace in release, in the image. Side by side, each takes what the
-# other leaves of the processors, then the suite runs alone: 2b.)
+step "2. release verification"
 # (Where there is a machine, the suite runs in it as its sam, on a
 # computer as people have it (an agent's session is not one, and 38 of
 # its tests can't run in one): in the commit's copy on the machine's own
 # disk, its target and Jato's cache on the kept disk, a read-only copy of
 # the toolchain rust-toolchain.toml pins on the machine's own disk, Jato the work
 # folder's copy, a cargo home of the kept disk's with the registry's copy.)
-# (Nothing is fetched there, in either of test-budget's halves
-# (CARGO_NET_OFFLINE): a build that fetched is one Jato doesn't keep, and
-# the timed phase then built the workspace again, 676 s against the 300,
-# 2026-12-08. A crate the copy lacks fails the run, named. Its budget,
-# SUITE_JATO_GB: Jato's default, a tenth of the disk, evicted the build's
-# own results before the timed phase could take them back, the same day.)
+# Use the machine's copy of the registry offline so Jato can keep
+# the build. Leave enough room for the next release's changes.
 SUITE_ENV=
 if [ -n "$MACHINE" ]; then
     rust=$("$REPO/tools/dev/release-rust" "$VM" "$MACHINE" 2>> "$LOG") || fail "couldn't copy and check the pinned Rust toolchain on the machine (see $LOG)"
-    SUITE_ENV="PATH=$(printf '%q' "$rust/toolchains/pinned/bin"):$OWN/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin CARGO_HOME=$OWN/cargo RUSTUP_HOME=$(printf '%q' "$rust") CARGO_NET_OFFLINE=true JATO_CACHE_DIR=$OWN/suite-jato JATO_MAX_SIZE=${SUITE_JATO_GB}GiB"
+    # suite_failed copies the build and test logs from the guest's /var/tmp.
+    SUITE_ENV="TMPDIR=/var/tmp PATH=$(printf '%q' "$rust/toolchains/pinned/bin"):$OWN/bin:/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin CARGO_HOME=$OWN/cargo RUSTUP_HOME=$(printf '%q' "$rust") CARGO_NET_OFFLINE=true JATO_CACHE_DIR=$OWN/suite-jato JATO_MAX_SIZE=${SUITE_JATO_GB}GiB"
     say "the suite's Rust toolchain copied to the machine's own disk at $rust"
 fi
 # (test-budget, this tree's (step 1), with one of its halves or both,
@@ -1060,7 +1090,7 @@ suite_failed() {
     if [ -n "$MACHINE" ]; then
         rm -rf "$WORK/suite"
         mkdir -p "$WORK/suite"
-        guest sh -c "cp /var/tmp/olo-test-budget-* '$WORK/suite/'" >> "$LOG" 2>&1 || true
+        guest sh -c 'cp /var/tmp/olo-test-budget-* "$1"' sh "$WORK/suite/" >> "$LOG" 2>&1 || true
         say "the suite's own output, copied out of the machine: $WORK/suite"
         # (Where the copy lacked a crate, Cargo's words say it wasn't there
         # offline, and the crate is named. Any other error is said as Cargo
@@ -1076,35 +1106,6 @@ suite_failed() {
     fi
     fail "$1"
 }
-# (Each build's compilations: how many its Jato cache gave back and how
-# many it made, by the cache's own counts before and after (`jato stats`):
-# the release's record says what came from where. The suite's only where
-# its cache is its own, the machine's: here it is this computer's, others'
-# builds in it too.)
-counts() {
-    /usr/bin/python3 -c 'import json, sys
-try:
-    stats = json.load(sys.stdin)
-except ValueError:
-    sys.exit(0)
-print("Jato", sys.argv[1], "stored_bytes", stats.get("stored_bytes", "?"), "limit_bytes", stats.get("limit_bytes", "?"), file=sys.stderr)
-c = stats.get("counters", {})
-print(*(c.get(k, 0) for k in ("hit", "miss", "script_hit", "script_miss", "build_hit")))' "$1" 2>> "$LOG"
-}
-suite_counts() { [ -z "$MACHINE" ] || "$VM" ssh "$MACHINE" "JATO_CACHE_DIR=$OWN/suite-jato JATO_MAX_SIZE=${SUITE_JATO_GB}GiB $OWN/bin/jato stats --json" 2>> "$LOG" | counts "suite $1" || true; }
-release_counts() { IN="jato stats --json" in_image 2>> "$LOG" | counts "release $1" || true; }
-counts_said() {
-    local b a
-    read -r -a b <<< "$1"
-    read -r -a a <<< "$2"
-    if [ ${#b[@]} != 5 ] || [ ${#a[@]} != 5 ]; then
-        echo "what came from its cache couldn't be read (jato stats)"
-    elif [ $((a[4] - b[4])) -gt 0 ] && [ $((a[0] - b[0] + a[1] - b[1])) = 0 ]; then
-        echo "restored whole from its cache"
-    else
-        echo "$((a[0] - b[0])) compilations restored from its cache and $((a[1] - b[1])) compiled; build scripts $((a[2] - b[2])) restored, $((a[3] - b[3])) run"
-    fi
-}
 CACHE_SAID=
 if [ -n "$MACHINE" ] && [ "$FROM_NOTHING" = 1 ]; then
     CACHE_SAID=", built from nothing (--from-nothing)"
@@ -1115,7 +1116,7 @@ fi
 # prepared image it is made already, and this finds every layer. Its
 # containers run the id this build printed, checked for OLO_PLATFORM: a
 # name another build points elsewhere meanwhile is never run.)
-IMAGE_ID=$(image_build "$DOCKER" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" -t "$IMAGE" "$IMAGE_INPUTS" 2> "$IMAGE_DIR/build.err") \
+IMAGE_ID=$(image_build "$DOCKER" "${NOPROXY[@]}" --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" -t "$IMAGE" "$IMAGE_INPUTS" 2> "$IMAGE_DIR/build.err") \
     || { cat "$IMAGE_DIR/build.err" >> "$LOG"; fail "the build image couldn't be made: $(last_words "$(cat "$IMAGE_DIR/build.err")")"; }
 cat "$IMAGE_DIR/build.err" >> "$LOG"
 say "the build image: ${IMAGE_ID#sha256:}"
@@ -1130,60 +1131,36 @@ if [ -n "$MACHINE" ]; then
     say "limits in a container: open files $cfiles; user.max_inotify_instances $cinst, user.max_inotify_watches $cwatches"
 fi
 lap "container image"
-before_suite=$(suite_counts before)
-before_release=$(release_counts before)
+# test-budget separates its untimed build from the timed run. Let it
+# finish before starting any release compilers on the same machine.
+if [ "${#RETRY_ARGS[@]}" -gt 0 ] && [ -n "$MACHINE" ]; then
+    fail "A retry needs the local checkout that ran the full release suite."
+fi
+SUITE=$(suite "${RETRY_ARGS[@]}" 2>> "$LOG") || suite_failed "the release suite failed$CACHE_SAID (see $LOG)" "$SUITE"
+while IFS= read -r line; do
+    case $line in "test-budget: "*) say "$line" ;; *) printf '%s\n' "$line" >> "$LOG" ;; esac
+done <<< "$SUITE"
+lap "suite"
+
+step "2b. build the release in Fedora 44"
 if [ -n "$MACHINE" ]; then
     rm -f "$WORK/memory.tsv"
     guest sh "$WORK/machine-memory.sh" "$WORK" > /dev/null 2>&1 &
     SAMPLER=$!
 fi
-began=$(date +%s)
-(
-    t=$(date +%s) rc=0
-    suite --build-only > "$WORK/suite-build.out" 2>&1 || rc=$?
-    echo "$rc $(($(date +%s) - t))" > "$WORK/suite-build.rc"
-) &
-suite_pid=$!
-(
-    t=$(date +%s) rc=0
-    IN='jato build --manifest-path tools/armada-elevation/Cargo.toml --release --locked --target-dir target/elevation && OLO_ARMADA_ELEVATION_PAYLOADS="$PWD/target/elevation/release" tools/browser/release-engine --workspace' \
-        in_image "${browser_args[@]}" -e "OLO_RELEASE_TAG=$TAG" -e "OLO_RELEASE_VERSION=$VERSION" -e "OLO_RELEASE_REPO=$PUBLISH_REPO" > "$WORK/release-build.out" 2>&1 || rc=$?
-    echo "$rc $(($(date +%s) - t))" > "$WORK/release-build.rc"
-) &
-release_pid=$!
-wait "$suite_pid" || true
-wait "$release_pid" || true
-both=$(($(date +%s) - began))
-suite_rc=1 suite_s=? release_rc=1 release_s=?
-read -r suite_rc suite_s < "$WORK/suite-build.rc" || true
-read -r release_rc release_s < "$WORK/release-build.rc" || true
-cat "$WORK/release-build.out" >> "$LOG"
+release_rc=0
+IN='mkdir -p target/armadad target/rex-link target/pool-host target/diskbackup-host && jato cargo build --manifest-path tools/armada-elevation/Cargo.toml --release --locked --target-dir target/elevation && OLO_ARMADA_ELEVATION_PAYLOADS="$PWD/target/elevation/release" tools/browser/release-engine --workspace' \
+    in_image "${browser_args[@]}" -e "OLO_RELEASE_TAG=$TAG" -e "OLO_RELEASE_VERSION=$VERSION" -e "OLO_RELEASE_REPO=$PUBLISH_REPO" >> "$LOG" 2>&1 || release_rc=$?
 if [ -n "$MACHINE" ]; then
     memory_stop
     said=$(awk 'NR == 1 || $2 - $3 > used { used = $2 - $3; total = $2; at = $1; n = $4 } $4 > most { most = $4 }
         END { if (NR) printf "peak %.1f GiB of %.1f, %d compilers then (%d at most), at %s UTC", used / 1048576, total / 1048576, n, most, strftime("%H:%M:%S", at, 1) }' "$WORK/memory.tsv" 2> /dev/null || true)
-    say "memory, while both built: ${said:-not seen}"
+    say "memory during the release build, ${said:-not seen}"
     said=$(guest sudo dmesg 2> /dev/null | grep -iE 'out of memory|oom-kill' | tail -3 || true)
     [ -z "$said" ] || say "memory ran out: $(printf '%s\n' "$said" | tr '\n' ' ')"
 fi
-# Keep the cache sizes even when one of the builds failed.
-after_suite=$(suite_counts after)
-after_release=$(release_counts after)
-SUITE=$(cat "$WORK/suite-build.out")
-[ "$suite_rc" = 0 ] || suite_failed "the suite's test programs didn't build$CACHE_SAID (see $LOG)" "$SUITE"
-while IFS= read -r line; do
-    case $line in "test-budget: "*) say "$line" ;; *) printf '%s\n' "$line" >> "$LOG" ;; esac
-done <<< "$SUITE"
 [ "$release_rc" = 0 ] || fail "the release build failed$CACHE_SAID (see $LOG)"
-if [ -n "$MACHINE" ]; then
-    say "the suite's test programs, built in $suite_s s: $(counts_said "$before_suite" "$after_suite")"
-else
-    say "the suite's test programs, built in $suite_s s (in this computer's Jato cache, others' builds in it too: not counted)"
-fi
-say "the release, built in $release_s s: $(counts_said "$before_release" "$after_release")"
-say "both built in $both s, side by side"
-TIMES+=("suite's build $suite_s s" "release build $release_s s")
-lap "builds"
+lap "release build"
 if [ -n "$MACHINE" ]; then
     # (du there, the sentence here: the machine's shell is given words, not
     # this sentence, whose brackets and apostrophes it read as its own and
@@ -1191,49 +1168,30 @@ if [ -n "$MACHINE" ]; then
     sizes=()
     read -r -a sizes < <(guest du -sh "$SRC_AT/target" "$OWN/suite-jato" "$OWN/targets/release" "$OWN/jato" 2>> "$LOG" | cut -f1 | tr '\n' ' ') || true
     say "on the kept disk: ${sizes[0]:-?} of the suite's target, ${sizes[1]:-?} of its Jato cache including its index, ${sizes[2]:-?} of the release's target, ${sizes[3]:-?} of its cache including its index"
-    # (Neither build may write into what it builds: the suite runs that.)
+    # Verify the source after both builds.
     said=$(guest git -C "$SRC_AT" status --porcelain=v1 --untracked-files=all 2>> "$LOG") || fail "the copy's git status couldn't be read (see $LOG)"
     [ -z "$said" ] || fail "a build wrote into the commit's copy: $(printf '%s\n' "$said" | head -5 | tr '\n' ' ')"
 fi
 
-step "2b. the suite, every test forced to run, alone"
-# (What step 2 built, and nothing beside it. Both halves: the build first,
-# untimed, compiles nothing where Jato's record of step 2's build holds;
-# where it doesn't, it compiles here and says so, with Jato's reason (a
-# build script's nested Cargo, whose files Jato's record of a build took
-# for absent, made --run-only refuse dry run 2, 2026-12-10: a release is
-# slower for a cache miss, never failed by one). Where the run compiles
-# all the same, that is said too, and the tests' results stand. Its time
-# is said beside the goal of five minutes and fails nothing (Ben,
-# 2026-11-30: "the test suite needs to run in <5 minutes"; 2026-12-10:
-# "omg tests shouldn't fail due to a five minute budget that's an
-# spirational goal not a reason to have them fail and re-run"). What it
-# said goes in the log where it fails: which tests. It was dropped with
-# the variable, and a failed release named no test, 2026-12-01.)
-SUITE=$(suite 2>> "$LOG") || suite_failed "the suite didn't pass: a test or test program failed, its programs didn't build, or it didn't end (see $LOG)" "$SUITE"
-# (Its time, its slowest tests and binaries, in the log as it passed too:
-# a green suite's own output is deleted, and goes with the machine.)
-while IFS= read -r line; do
-    case $line in "test-budget: "*) say "$line" ;; *) printf '%s\n' "$line" >> "$LOG" ;; esac
-done <<< "$SUITE"
-lap "suite"
-
 step "3. the files"
 rm -rf "$WORK/target/dist"
 IN="tools/release.sh target/dist" in_image -e "OLO_RELEASE_TAG=$TAG" -e "OLO_RELEASE_VERSION=$VERSION" -e "OLO_RELEASE_REPO=$PUBLISH_REPO" >> "$LOG" 2>&1 || fail "tools/release.sh failed (see $LOG)"
+DIST="$WORK/target/dist"
+ARCHIVE="$DIST/olo-$VERSION-x86_64.tar.zst"
+ARTIFACT_TOOL="$IMAGE_DIR/release-artifacts"
+release_files=(/usr/bin/python3 -I "$ARTIFACT_TOOL" record "$TARGET_AT/dist" "$VERSION")
+if [ -n "$MACHINE" ]; then release_files=(guest "${release_files[@]}"); fi
+DIGESTS=$("${release_files[@]}" 2>> "$LOG") \
+    || fail "the files don't match the release or its checksums (see $LOG)"
+FILES=()
+while read -r digest name; do FILES+=("$DIST/$name"); done <<< "$DIGESTS"
+# Setup tests the guest's copy. The live upgrade and the upload use the
+# copy on the host. Both must match the same list of checked files.
 if [ -n "$MACHINE" ]; then
     guest cp -a "$TARGET_AT/dist" "$WORK/target/" >> "$LOG" 2>&1 || fail "the files couldn't be copied out of the machine (see $LOG)"
+    (cd "$DIST" && sha256sum --strict --check - <<< "$DIGESTS") >> "$LOG" 2>&1 \
+        || fail "the files copied from the release machine don't match the build (see $LOG)"
 fi
-DIST="$WORK/target/dist"
-ARCHIVE=$(ls "$DIST"/olo-*-x86_64.tar.zst | grep -v wallpapers | head -1)
-VERSION=$(basename "$ARCHIVE" | sed -E 's/^olo-(.*)-x86_64\.tar\.zst$/\1/')
-FILES=("$DIST/olo-installer-x86_64" "$DIST/olo-installer-x86_64.sha256" "$DIST/olo-installer-x86_64.sha512" "$ARCHIVE" "$ARCHIVE.sha256" "$ARCHIVE.sha512" "$DIST/olo-wallpapers-$VERSION.tar.zst")
-for extra in Olo-Agent-Armada-x86_64.AppImage olo-armadad-linux-x86_64 oa-linux-x86_64 olo-armadad-linux-aarch64 oa-linux-aarch64; do
-    if [ -s "$DIST/$extra" ]; then
-        FILES+=("$DIST/$extra" "$DIST/$extra.sha256" "$DIST/$extra.sha512")
-    fi
-done
-for f in "${FILES[@]}"; do [ -s "$f" ] || fail "tools/release.sh didn't make $(basename "$f")"; done
 say "Olo $VERSION: $(du -ch "${FILES[@]}" | tail -1 | cut -f1) in ${#FILES[@]} files"
 lap "files"
 
@@ -1242,12 +1200,26 @@ step "3b. the helper Rex carries"
 # didn't build carries an empty one, and Activity then shows nothing of the
 # desktop's agents at all. It must be there for this machine, and answer
 # for agents — `agent --protocol` and `agent` (BUG-29).)
-IN="tools/dev/rex-carried-check target/release" in_image >> "$LOG" 2>&1 || fail "Rex carries no helper that answers for agents (see $LOG)"
+# The VM's build directory goes away before step 10. Keep this build's
+# helpers in the shared work folder beside the image inputs.
+HOST_INPUTS="$IMAGE_DIR/host-upgrade"
+check_helper="tools/dev/rex-carried-check target/release"
+host_mount=()
+if [ "$DRY" = 0 ] && [ "${OLO_NO_HOST_UPGRADE:-}" != 1 ]; then
+    mkdir -m 0700 "$HOST_INPUTS"
+    check_helper+=" --stage-host /release-host"
+    host_mount=(-v "$HOST_INPUTS:/release-host")
+fi
+IN="$check_helper" in_image "${host_mount[@]}" >> "$LOG" 2>&1 || fail "Rex carries no helper that answers for agents (see $LOG)"
+if [ -d "$HOST_INPUTS/target" ]; then
+    ln -s "$ROOT" "$HOST_INPUTS/src"
+    ln -s "$DIST" "$HOST_INPUTS/target/dist"
+fi
 say "$(grep -E '^PASS: ' "$LOG" | tail -1)"
 lap "helper"
 
 step "4. unpacked as Setup does"
-IN="jato test --release -p olo-release a_real_release -- --ignored --nocapture" in_image \
+IN="jato cargo test --release -p olo-release a_real_release -- --ignored --nocapture" in_image \
     -e "OLO_RELEASE=$ROOT/target/dist/$(basename "$ARCHIVE")" -e "OLO_BROWSER_PACKAGE=$ROOT/target/release/olo-browser-package" \
     -e "TMPDIR=$ROOT/target" >> "$LOG" 2>&1 || fail "Setup couldn't unpack the release or verify the installed Browser (see $LOG)"
 grep -q "test tests::a_real_release_unpacks ... ok" "$LOG" || fail "the unpacking test didn't run"
@@ -1262,13 +1234,22 @@ direct_upgrade() (
     area=$(mktemp -d "$WORK/upgrade.XXXXXXXX") || exit 1
     trap 'rm -r -- "$area"' EXIT
     cp "$REPO/tools/dev/release-upgrade" "$area/check" || exit 1
+    cp "$REPO/tools/browser/gpu-check" "$area/gpu-check" || exit 1
     selected=$(/usr/bin/python3 -I "$area/check" prepare "$TAG" "$area/source.tar") || exit 1
     read -r previous commit <<< "$selected" || exit 1
     echo "Direct upgrade from $previous at $commit to $VERSION"
+    # Only the archive and checks cross 9p. Give each run its own folder
+    # outside the release target. The container always sees /upgrade.
+    mounted=$area
+    if [ -n "$MACHINE" ]; then
+        mounted=$(guest mktemp -d /home/sam/olo-upgrade.XXXXXXXX) || exit 1
+        trap 'rm -r -- "$area"; guest rm -r -- "$mounted"' EXIT
+        guest cp "$area/check" "$area/gpu-check" "$area/source.tar" "$mounted/" || exit 1
+    fi
     IN='python3 -I -u /upgrade/check build /upgrade/source.tar /upgrade/previous "$OLD_TAG" "$OLD_COMMIT"' \
-        in_image -v "$area:/upgrade" -e "OLD_TAG=$previous" -e "OLD_COMMIT=$commit" \
+        in_image -v "$mounted:/upgrade" -e "OLD_TAG=$previous" -e "OLD_COMMIT=$commit" \
             -e "OLO_RELEASE_REPO=$PUBLISH_REPO" -e TMPDIR=/home/builder || exit 1
-    check=(/usr/bin/python3 -I -u "$area/check" run "$area/previous"
+    check=(/usr/bin/python3 -I -u "$mounted/check" run "$mounted/previous"
            "$ARCHIVE" "$VERSION" "$previous")
     if [ -n "$MACHINE" ]; then
         check=(guest "${check[@]}")
@@ -1286,15 +1267,30 @@ set -e
 # (What dnf says when it can't is said: thrown away, a mirror it couldn't
 # reach ended the publish with no word of why.)
 dnf -y -q install libinput libseat libdisplay-info libxkbcommon mesa-libgbm mesa-libEGL libdrm pixman freetype harfbuzz fontconfig pipewire-libs pulseaudio-libs elfutils-libelf pam vulkan-loader sqlite-libs openssl-libs kmod-libs zstd tar > /tmp/dnf.log 2>&1 || { echo "couldn't install the libraries to check against: $(tail -2 /tmp/dnf.log | tr '\n' ' ')"; exit 3; }
+if ! zstd --version; then
+    dnf -y -q upgrade zstd libzstd
+    zstd --version
+fi
 mkdir -p /x && cd /x && zstd -dc /dist/$ARCHIVE | tar -xf -
 n=0; for b in olo/bin/*; do out=$(ldd "$b" 2>&1 | grep "not found" || true); if [ -n "$out" ]; then echo "$b: $out"; n=$((n+1)); fi; done
 total=$(ls olo/bin | wc -l)
-for b in olo/share/olo/Browser/Engine/Versions/*; do
-    for f in "$b"/bin/* "$b"/lib/* "$b"/libexec/*; do
+check_browser_libraries() {
+    for f in "$@"; do
+        [ ! -d "$f" ] || continue
         total=$((total+1))
         out=$(ldd -r "$f" 2>&1) && ! printf '%s\n' "$out" | grep -Eq 'not found|undefined symbol' && continue
         echo "$f: $out"; n=$((n+1))
     done
+}
+for b in olo/share/olo/Browser/Engine/Versions/*; do
+    check_browser_libraries "$b"/bin/* "$b"/lib/* "$b"/libexec/*
+    if [ -d "$b/lib/chromium" ]; then
+        # Test the same CEF packages that Setup installs on minimal Fedora.
+        dnf -y -q install nss alsa-lib cups-libs pango at-spi2-atk libglvnd-gles \
+            libXcomposite libXdamage libXrandr > /tmp/dnf.log 2>&1 ||
+            { echo "couldn't install the Chromium libraries: $(tail -2 /tmp/dnf.log | tr '\n' ' ')"; exit 3; }
+        check_browser_libraries "$b"/lib/chromium/olo-browser-engine "$b"/lib/chromium/olo-cef "$b"/lib/chromium/*.so*
+    fi
 done
 echo "missing: $n of $total, $(ldd --version | head -1)"
 # (What a crash report names: each program made to panic as its crash
@@ -1364,13 +1360,15 @@ machine_end
 lap "machine put away"
 
 step "6. its name"
-if [ "$DRY" = 0 ] && { gh release view "$TAG" > /dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; }; then
+if [ "$DRY" = 0 ] && { gh release view "$TAG" --repo "$PUBLISH_REPO" > /dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null 2>&1; }; then
     fail "tag $TAG was published while this release was building; run publish-release.sh again so the binaries carry the new tag"
 fi
 sed "s/VERSION/$VERSION/g" "$NOTES" > "$WORK/notes.md"
 say "$TAG, \"$TITLE\""
 lap "name"
 
+(cd "$DIST" && sha256sum --strict --check - <<< "$DIGESTS") >> "$LOG" 2>&1 \
+    || fail "the release files changed during the checks (see $LOG)"
 if [ "$DRY" = 1 ]; then
     if [ "${OLO_NO_README_UPDATE:-}" != 1 ]; then
         rm -rf "$WORK/readme-dryrun"
@@ -1395,43 +1393,18 @@ if [ "$DRY" = 1 ]; then
 fi
 
 step "7. published"
-if ! gh release create "$TAG" --title "$TITLE" --target "$SHA" --notes-file "$WORK/notes.md" --latest "${FILES[@]}" >> "$LOG" 2>&1; then
-    gh release view "$TAG" > /dev/null 2>&1 || fail "GitHub didn't take the release (see $LOG)"
-    say "the release is there, some of its files may not be: sent again below"
+if ! gh release create "$TAG" --repo "$PUBLISH_REPO" --title "$TITLE" --target "$SHA" --notes-file "$WORK/notes.md" --latest "${FILES[@]}" >> "$LOG" 2>&1; then
+    say "GitHub didn't confirm the upload. Checking the release and its files."
 fi
-# (A file that didn't go up, or went up short, is sent again. What gh
-# says when it can't answer goes to the log: an empty answer was read as
-# "not whole", and update 8's check failed on a file that was.)
-whole() { gh release view "$TAG" --json assets -q ".assets[] | select(.name == \"$(basename "$1")\") | .size" 2>>"$LOG"; }
-for f in "${FILES[@]}"; do
-    for try in 1 2 3; do
-        [ "$(whole "$f")" = "$(stat -c %s "$f")" ] && break
-        say "$(basename "$f") isn't whole there: sending it again ($try of 3)"
-        gh release upload "$TAG" "$f" --clobber >> "$LOG" 2>&1 || true
-    done
-done
-
 lap "published"
 step "8. checked"
-# (Asked again, a few seconds apart, before a file is said not to be
-# whole: GitHub's answer just after a large upload can lag or fail, and
-# update 8's wallpapers, whole there, were said not to be 7 s after they
-# were seen whole.)
-for f in "${FILES[@]}"; do
-    want=$(stat -c %s "$f")
-    for try in 1 2 3 4 5; do
-        got=$(whole "$f")
-        [ "$got" = "$want" ] && break
-        [ "$try" = 5 ] && fail "$(basename "$f") isn't whole on GitHub: it says ${got:-nothing} of $want bytes"
-        say "$(basename "$f"): GitHub says ${got:-nothing} of $want bytes; asking again in 10 s ($try of 5)"
-        sleep 10
-    done
-done
+/usr/bin/python3 -I "$ARTIFACT_TOOL" finish "$DIST" "$PUBLISH_REPO" "$TAG" "$SHA" <<< "$DIGESTS" >> "$LOG" 2>&1 \
+    || fail "couldn't verify the published tag and release files (see $LOG)"
 lap "checked"
 step "9. the older releases"
 # (Only now, with the new one up whole: the last three are never fewer
 # than three good ones.)
-if out=$("$REPO/tools/release-prune.sh" 2>&1); then
+if out=$(GH_REPO="$PUBLISH_REPO" "$REPO/tools/release-prune.sh" 2>&1); then
     say "$(echo "$out" | tail -1)"
 else
     say "the older releases weren't all deleted: $(echo "$out" | grep -E "couldn't|didn't" | head -3 | tr '\n' ' ')(tools/release-prune.sh again)"
@@ -1472,14 +1445,17 @@ lap "readme changelog"
 step "10. this host"
 if [ "${OLO_NO_HOST_UPGRADE:-}" = 1 ]; then
     say "left as it is (OLO_NO_HOST_UPGRADE)"
-elif out=$(OLO_RELEASE_WORK="$WORK" "$REPO/tools/dev/host-upgrade" 2>&1); then
+elif out=$(OLO_RELEASE_WORK="$HOST_INPUTS" "$REPO/tools/dev/host-upgrade" 2>&1); then
     echo "$out" >> "$LOG"
     say "$(echo "$out" | tail -1)"
 else
     echo "$out" >> "$LOG"
-    say "this host wasn't upgraded: $(echo "$out" | tail -1) (tools/dev/host-upgrade again)"
+    say "this host wasn't upgraded: $(echo "$out" | tail -1)"
+    if retry=$(mktemp -d "$WORK/retry.XXXXXXXX") && mv -- "$HOST_INPUTS" "$retry/inputs"; then
+        say "to retry this build: tools/dev/host-upgrade --work $(printf '%q' "$retry/inputs")"
+    fi
 fi
-URL=$(gh release view "$TAG" --json url -q .url)
+URL=$(gh release view "$TAG" --repo "$PUBLISH_REPO" --json url -q .url)
 lap "this host"
 times_said
 say "published $URL"

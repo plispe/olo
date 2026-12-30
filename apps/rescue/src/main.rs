@@ -8,7 +8,8 @@
 //!
 //! It covers each display with a layer surface of its own (under the
 //! windows, so what it opens, Preferences, shows over it): on the main
-//! one (the built-in display, else the first), the terminal, the
+//! one (the built-in display, else the first), who may capture the
+//! keyboard and End Keyboard Capture (`capture`), the terminal, the
 //! processes to end, Preferences' panels, the displays' settings put
 //! back to Olo's, and Leave Rescue; on the others, where it is and Show
 //! Rescue Here.
@@ -18,14 +19,19 @@
 //! are, which has Rescue, and the terminal's shell (`term::Session`), so
 //! Show Rescue Here moves Rescue with its shell as it was.
 
+mod capture;
 mod procs;
 mod term;
+#[cfg(test)]
+#[path = "../../../tools/dev/test_pid.rs"]
+mod test_pid;
 
 use std::collections::HashMap;
 
 use olo_kit::{
     AppCx, Child, Cx, Element, LayerKeyboard, LayerShellLayer, ParentElement as _, Proxy, Styled as _, View, WindowHandle, WindowOptions, canvas, div, icons, metrics as m, px, style, theme,
     widgets::{BBox, Button, Column, ColumnListView, ListModel, StringView, heading, open_alert},
+    words::tr,
 };
 use olo_protocol::{Client, Event, EventKind, OutputInfo, Reply, Request};
 
@@ -50,6 +56,7 @@ struct Rescue {
     /// The processes as last found (a surface that takes Rescue over
     /// starts with them).
     processes: Vec<procs::Proc>,
+    capture: capture::Strip,
     outputs: Vec<OutputInfo>,
     /// The display Rescue shows on (None: the main one).
     here: Option<String>,
@@ -66,11 +73,14 @@ impl Rescue {
     /// Where Rescue is, as another display's surface says it.
     fn there(&self) -> String {
         self.main_display().and_then(|n| self.outputs.iter().find(|o| o.name == n)).map_or_else(
-            || "another display".to_owned(),
+            || tr("Rescue is on another display.").to_owned(),
             // (Its number too, among displays of one name.)
-            |o| match o.number.filter(|_| self.outputs.iter().filter(|x| x.display_name() == o.display_name()).count() > 1) {
-                Some(n) => format!("{} ({})", o.display_name(), olo_protocol::display_label(n)),
-                None => o.display_name(),
+            |o| {
+                let name = match o.number.filter(|_| self.outputs.iter().filter(|x| x.display_name() == o.display_name()).count() > 1) {
+                    Some(n) => format!("{} ({})", o.display_name(), olo_protocol::display_label(n)),
+                    None => o.display_name(),
+                };
+                olo_kit::tr!("Rescue is on {}.", name)
             },
         )
     }
@@ -105,8 +115,8 @@ impl Rescue {
                 // pointer.
                 l.keyboard = if is_main { LayerKeyboard::OnDemand } else { LayerKeyboard::None };
             });
-            let (session, processes, there) = (self.session.clone(), self.processes.clone(), there.clone());
-            let window = olo_kit::open_window(options, move |cx| Screen::new(output, is_main.then_some((session, processes)), there, cx));
+            let (session, processes, capture, there) = (self.session.clone(), self.processes.clone(), self.capture.clone(), there.clone());
+            let window = olo_kit::open_window(options, move |cx| Screen::new(output, is_main.then_some((session, processes, capture)), there, cx));
             self.windows.insert(name, window);
         }
     }
@@ -150,7 +160,7 @@ fn ask(req: Request) {
 
 /// One of Olo's programs, started on its own.
 fn start(program: &str, args: &[&str]) -> Result<(), String> {
-    let path = olo_xdg::find_program(program).ok_or_else(|| format!("{program} isn't installed"))?;
+    let path = olo_xdg::find_program(program).ok_or_else(|| olo_kit::tr!("{} isn’t installed", program))?;
     let mut child = std::process::Command::new(path).args(args).spawn().map_err(|e| e.to_string())?;
     std::thread::spawn(move || child.wait());
     Ok(())
@@ -164,6 +174,8 @@ enum ScreenMsg {
     /// The shell ended.
     Exited,
     Found(Vec<procs::Proc>),
+    Capture(capture::Strip),
+    EndCapture,
     Note((String, bool)),
     /// Where Rescue is now (for a surface that hasn't it).
     There(String),
@@ -188,6 +200,7 @@ struct Main {
     terminal: Child<term::Terminal>,
     processes: Vec<procs::Proc>,
     process_list: ListModel,
+    capture: capture::Strip,
     panels: ListModel,
     /// What the last thing done came to: its words, and whether it went wrong.
     note: Option<(String, bool)>,
@@ -203,8 +216,8 @@ struct Screen {
 }
 
 impl Screen {
-    fn new(output: String, main: Option<(term::Session, Vec<procs::Proc>)>, there: String, cx: &mut Cx<Self>) -> Screen {
-        let main = main.map(|(session, processes)| {
+    fn new(output: String, main: Option<(term::Session, Vec<procs::Proc>, capture::Strip)>, there: String, cx: &mut Cx<Self>) -> Screen {
+        let main = main.map(|(session, processes, capture)| {
             let terminal = cx.new_view({
                 let session = session.clone();
                 move |_| term::Terminal::new(session)
@@ -212,7 +225,7 @@ impl Screen {
             // Typing is the shell's from the start.
             let focus = terminal.read(cx).focus.clone();
             focus.focus(cx);
-            Main { session, terminal, processes, process_list: ListModel::new(false), panels: ListModel::new(false), note: None }
+            Main { session, terminal, processes, process_list: ListModel::new(false), capture, panels: ListModel::new(false), note: None }
         });
         Screen { output, main, there }
     }
@@ -224,22 +237,23 @@ impl Screen {
         std::thread::spawn(move || {
             let result = (|| {
                 let mut c = Client::connect().map_err(|e| e.to_string())?;
-                let Reply::Settings { mut settings } = c.request(&Request::GetSettings).map_err(|e| e.to_string())? else { return Err("app_server didn't say".to_owned()) };
+                let Reply::Settings { mut settings } = c.request(&Request::GetSettings).map_err(|e| e.to_string())? else { return Err(tr("app_server didn’t return the settings").to_owned()) };
+                let before = Box::new(settings.clone());
                 let brightness: Vec<(String, f32)> = settings.display.outputs.iter().filter_map(|(k, c)| Some((k.clone(), c.brightness?))).collect();
                 settings.display = Default::default();
                 for (k, b) in brightness {
                     settings.display.outputs.entry(k).or_default().brightness = Some(b);
                 }
-                c.request(&Request::SetSettings { settings }).map_err(|e| e.to_string())?;
+                c.request(&Request::EditSettings { before, settings: Box::new(settings) }).map_err(|e| e.to_string())?;
                 Ok(())
             })();
             proxy.send(Done(match result {
-                Ok(()) => ("The displays' settings are Olo's own again, from when you leave Rescue.".into(), false),
-                Err(e) => (format!("The displays' settings weren't reset: {e}"), true),
+                Ok(()) => (olo_kit::words::tr("The displays’ settings are Olo’s own again, from when you leave Rescue.").into(), false),
+                Err(e) => (olo_kit::tr!("Couldn’t reset the display settings. {}", e), true),
             }));
         });
         if let Some(main) = &mut self.main {
-            main.note = Some(("Resetting the displays' settings…".into(), false));
+            main.note = Some((tr("Resetting the displays' settings…").into(), false));
         }
     }
 }
@@ -248,8 +262,12 @@ impl Main {
     fn open_panel(&mut self, arg: Option<&str>) {
         let args: Vec<&str> = arg.into_iter().collect();
         self.note = Some(match start("olo-preferences", &args) {
-            Ok(()) => (format!("Preferences opens{}; what you change there applies when you leave Rescue.", arg.map(|a| format!(" ({a})")).unwrap_or_default()), false),
-            Err(e) => (format!("Preferences didn't open: {e}"), true),
+            Ok(()) => {
+                let panel = arg.and_then(|a| olo_xdg::apps::PREFERENCE_PANELS.iter().find(|p| p.0 == a));
+                let name = panel.map_or("Preferences", |p| p.1);
+                (olo_kit::tr!("Opening {}. Changes take effect when you leave Rescue.", tr(name)), false)
+            }
+            Err(e) => (olo_kit::tr!("Couldn’t open Preferences. {}", e), true),
         });
     }
 
@@ -259,20 +277,38 @@ impl Main {
 
     fn end_selected(&mut self, force: bool) {
         let Some(p) = self.process_list.state().single().and_then(|i| self.processes.get(i)).cloned() else { return };
-        self.note = Some(match procs::end(p.pid, force) {
-            Ok(()) if force => (format!("{} ({}) was made to quit.", p.name, p.pid), false),
-            Ok(()) => (format!("{} ({}) was asked to quit.", p.name, p.pid), false),
-            Err(e) => (format!("{} ({}) wasn't ended: {e}", p.name, p.pid), true),
+        let ended = procs::end(p.id, force);
+        if let Ok(false) = ended {
+            // (Its row goes now, not when the list is next read.)
+            let others = self.processes.iter().filter(|other| other.id != p.id).cloned().collect();
+            self.found(others);
+        }
+        self.note = Some(match ended {
+            Ok(true) if force => (olo_kit::tr!("{} ({}) was made to quit.", p.name, p.id.pid), false),
+            Ok(true) => (olo_kit::tr!("{} ({}) was asked to quit.", p.name, p.id.pid), false),
+            Ok(false) => (olo_kit::tr!("{} ({}) has already quit.", p.name, p.id.pid), false),
+            Err(e) => (olo_kit::tr!("Couldn’t end {} ({}). {}", p.name, p.id.pid, e), true),
         });
     }
 
     /// The processes as just found: the selection stays with its process
-    /// as the order changes.
+    /// as the order changes, and goes with it.
     fn found(&mut self, found: Vec<procs::Proc>) {
-        let pid = self.process_list.state().single().and_then(|i| self.processes.get(i)).map(|p| p.pid);
+        let chosen = self.process_list.state().single().and_then(|i| self.processes.get(i)).map(|p| p.id);
+        // (A button held on the chosen row chooses that row again as it is
+        // let go of, whichever process has come to its place.)
+        if !self.processes.iter().map(|p| p.id).eq(found.iter().map(|p| p.id)) {
+            self.process_list.let_go();
+        }
         self.processes = found;
-        if let Some(at) = pid.and_then(|pid| self.processes.iter().position(|p| p.pid == pid)) {
-            self.process_list.state_mut().select(at);
+        let Some(chosen) = chosen else { return };
+        let mut state = self.process_list.state_mut();
+        match self.processes.iter().position(|p| p.id == chosen) {
+            Some(at) => state.select(at),
+            None => {
+                state.selected.clear();
+                (state.anchor, state.cursor) = (None, None);
+            }
         }
     }
 }
@@ -289,6 +325,13 @@ impl View for Screen {
             (ScreenMsg::Woke, Some(main)) => return main.terminal.update(cx, |t, cx| t.woke(cx)),
             (ScreenMsg::Exited, Some(_)) => {}
             (ScreenMsg::Found(found), Some(main)) => main.found(found),
+            (ScreenMsg::Capture(capture), Some(main)) => main.capture = capture,
+            (ScreenMsg::EndCapture, Some(main)) => {
+                ask(Request::ReleaseKeyboardCapture);
+                // The button goes, and typing is the shell's again.
+                let focus = main.terminal.read(cx).focus.clone();
+                focus.focus(cx);
+            }
             (ScreenMsg::Note(note), Some(main)) => main.note = Some(note),
             (ScreenMsg::OpenPanel(arg), Some(main)) => main.open_panel(arg),
             (ScreenMsg::OpenChosenPanel, Some(main)) => {
@@ -301,7 +344,7 @@ impl View for Screen {
                     cx,
                     "Reset Display Settings",
                     "warning",
-                    "Every display goes back to Olo's own resolution, scale, arrangement and colours when you leave Rescue. Its brightness stays as it is.",
+                    "When you leave Rescue, Olo restores the default resolution, scale, arrangement and colors on each display. Brightness stays the same.",
                     &["Cancel", "Reset"],
                     answer,
                 );
@@ -310,7 +353,7 @@ impl View for Screen {
             (ScreenMsg::Reset(Some(1)), Some(_)) => self.reset_displays(),
             (ScreenMsg::LogOutAsked, Some(_)) => {
                 let answer = cx.msg_with(|choice: &Option<usize>| ScreenMsg::LogOut(*choice));
-                open_alert(cx, "Log Out", "log-out", "Every program ends, and you're back at the login screen.", &["Cancel", "Log Out"], answer);
+                open_alert(cx, "Log Out", "log-out", "Every program ends, and you return to the login screen.", &["Cancel", "Log Out"], answer);
                 return;
             }
             (ScreenMsg::LogOut(Some(1)), Some(_)) => {
@@ -361,7 +404,7 @@ impl Screen {
                 .gap(px(m::SPACING))
                 .child(icon("warning", 32.0))
                 .child(StringView::new(TITLE).bold(true))
-                .child(StringView::new(format!("Rescue is on {}.", self.there)).dim(true))
+                .child(StringView::new(self.there.clone()).dim(true))
                 .child(Button::new("Show Rescue Here").id("show-here").on_click(cx.msg(ScreenMsg::ShowHere))),
         )
     }
@@ -376,8 +419,8 @@ impl Screen {
             .child(icon("warning", 32.0))
             .child(
                 div().flex_1().min_w_0().flex().flex_col().child(StringView::new(TITLE).bold(true).height(m::LABEL_ROW + 2.0)).child(
-                    StringView::new(format!(
-                        "Your windows are put away and the displays, keyboard and pointer are on safe settings until you leave. {} brings Rescue back.",
+                    StringView::new(olo_kit::tr!(
+                        "Rescue hides your windows and uses safe display, keyboard and pointer settings until you leave. Press {} to return to Rescue.",
                         olo_protocol::rescue::KEYS
                     ))
                     .dim(true)
@@ -387,7 +430,7 @@ impl Screen {
             .child(Button::new("Leave Rescue").id("leave").default(true).on_click(cx.msg(ScreenMsg::Leave)));
         let note = main.note.clone().map(|(text, bad)| {
             let v = StringView::new(text).wrap(true);
-            if bad { v.color(style::c(p.failure)) } else { v.dim(true) }
+            if bad { v.color(style::failure_ink(&p, p.panel_background)) } else { v.dim(true) }
         });
 
         // The left: the displays, Preferences, the desktop.
@@ -397,12 +440,12 @@ impl Screen {
         let panels = olo_xdg::apps::PREFERENCE_PANELS;
         let panel_list = ColumnListView::new(cx, "rescue-panels", &main.panels, vec![Column::new("Panel", 240.0)], panels.len(), move |_: &Screen, cell, g| {
             if let Some((_, name, icon)) = panels.get(cell.row) {
-                cell.icon_text(g, icon, "preferences", *name);
+                cell.icon_text(g, icon, "preferences", tr(name));
             }
         })
         .row_key(|_, row| row as u64)
         .no_header()
-        .type_select(move |_, row| panels.get(row).map_or("", |p| p.1).into())
+        .type_select(move |_, row| panels.get(row).map_or("", |p| tr(p.1)).into())
         .on_select(cx.msg(ScreenMsg::Selected))
         .on_open(cx.msg_with(move |row: &usize| ScreenMsg::OpenPanel(panels.get(*row).map(|p| p.0))));
         let chosen = main.chosen_panel();
@@ -425,6 +468,7 @@ impl Screen {
         let desktop = BBox::new("Desktop").child(StringView::new("Start Olo over (Rescue stays on), log out, or restart the computer.").wrap(true)).child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap(px(m::TIGHT))
                 .child(Button::new("Start Over").id("start-over").on_click(|_, _| {
                     let _ = start("olo-session", &["reload"]);
@@ -437,7 +481,7 @@ impl Screen {
         // The right: the terminal, the processes.
         let mut shell = div().flex_1().min_h_0().flex().flex_col().gap(px(m::TIGHT)).child(heading("Terminal"));
         if let Some(e) = &main.session.error {
-            shell = shell.child(StringView::new(e.clone()).color(style::c(p.failure)));
+            shell = shell.child(StringView::new(e.clone()).color(style::failure_ink(&p, p.panel_background)));
         } else if main.session.exited() {
             shell = shell.child(StringView::new("The shell has ended.").dim(true));
         }
@@ -450,7 +494,7 @@ impl Screen {
         let list = ColumnListView::new(cx, "rescue-processes", &main.process_list, columns, main.processes.len(), move |screen: &Screen, cell, g| {
             let Some(p) = processes_of(screen).get(cell.row) else { return };
             let text = match cell.column {
-                0 => p.pid.to_string(),
+                0 => p.id.pid.to_string(),
                 1 => format!("{:.0}%", p.cpu),
                 2 => procs::memory(p.memory),
                 _ => p.name.clone(),
@@ -459,7 +503,7 @@ impl Screen {
         })
         // (A row is drawn again when what it says changes: every two
         // seconds, most rows' CPU.)
-        .row_key(move |screen, row| processes_of(screen).get(row).map_or(0, |p| style::key((p.pid, &p.name, (p.cpu.round() as i32), procs::memory(p.memory)))))
+        .row_key(move |screen, row| processes_of(screen).get(row).map_or(0, |p| style::key((p.id.pid, &p.name, (p.cpu.round() as i32), procs::memory(p.memory)))))
         .empty_text("Looking…")
         .type_select(move |screen, row| processes_of(screen).get(row).map_or(String::new(), |p| p.name.clone()).into())
         .on_select(cx.msg(ScreenMsg::Selected));
@@ -474,7 +518,16 @@ impl Screen {
                 .child(Button::new("Force End").id("force-end").enabled(selected).on_click(cx.msg(ScreenMsg::End(true)))),
         );
         let right = div().flex_1().min_w_0().flex().flex_col().gap(px(m::SPACING)).child(shell).child(processes);
-        div().size_full().flex().flex_col().gap(px(m::SPACING + 2.0)).p(px(m::WINDOW_INSET)).child(header).child(div().flex_1().min_h_0().flex().gap(px(m::SPACING + 4.0)).child(left).child(right))
+        let capture = main.capture.element(cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(m::SPACING + 2.0))
+            .p(px(m::WINDOW_INSET))
+            .child(header)
+            .children(capture)
+            .child(div().flex_1().min_h_0().flex().gap(px(m::SPACING + 4.0)).child(left).child(right))
     }
 }
 
@@ -513,7 +566,7 @@ fn main() {
     }
     olo_kit::run(olo_protocol::rescue::APP_ID, |app: &mut AppCx| {
         let proxy = olo_kit::proxy();
-        let mut rescue = Rescue { session: term::Session::new(proxy.clone()), processes: Vec::new(), outputs: Vec::new(), here: None, windows: HashMap::new() };
+        let mut rescue = Rescue { session: term::Session::new(proxy.clone()), processes: Vec::new(), capture: Default::default(), outputs: Vec::new(), here: None, windows: HashMap::new() };
         // (No windows until the displays are known: it stays up.)
         olo_kit::background_app();
         olo_kit::message_handler(app, move |message, _| {
@@ -555,6 +608,13 @@ fn main() {
                 }
                 Err(m) => m,
             };
+            let message = match message.downcast::<capture::Asked>() {
+                Ok(asked) => {
+                    rescue.capture.now(asked.0);
+                    return rescue.to_main(ScreenMsg::Capture(rescue.capture.clone()));
+                }
+                Err(m) => m,
+            };
             let message = match message.downcast::<ShowHere>() {
                 Ok(here) => return rescue.show_here(here.0),
                 Err(m) => m,
@@ -564,6 +624,7 @@ fn main() {
             }
         });
         watch_server(proxy.clone());
+        capture::watch(proxy.clone());
         procs::watch(proxy);
     });
 }

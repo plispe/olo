@@ -379,9 +379,18 @@ pub struct CommandEncoder {
     string_data: Vec<u8>,
     needs_scopes: bool,
     present_frames: Vec<platform::PlatformFrame>,
+    #[cfg(target_os = "linux")]
+    present_status: crate::PresentStatus,
     limits: Limits,
     timing_datas: Option<Box<[TimingData]>>,
     timings: crate::Timings,
+}
+
+#[cfg(target_os = "linux")]
+impl CommandEncoder {
+    pub fn take_present_status(&mut self) -> crate::PresentStatus {
+        mem::take(&mut self.present_status)
+    }
 }
 
 enum PassKind {
@@ -429,11 +438,31 @@ pub struct PipelineContext<'a> {
     limits: &'a Limits,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SyncPoint {
-    fence: glow::Fence,
+    fence: std::sync::Arc<Fence>,
 }
-//TODO: destructor
+
+struct Fence {
+    raw: glow::Fence,
+    retire: std::sync::mpsc::Sender<glow::Fence>,
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        // Only the submitting context can delete this handle. If it
+        // has already gone, its teardown released the remaining fences.
+        let _ = self.retire.send(self.raw);
+    }
+}
+
+impl std::fmt::Debug for SyncPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncPoint")
+            .field("fence", &self.fence.raw)
+            .finish()
+    }
+}
 
 struct ExecutionContext {
     framebuf: glow::Framebuffer,
@@ -487,6 +516,8 @@ impl crate::traits::CommandDevice for Context {
             string_data: Vec::new(),
             needs_scopes: self.toggles.scoping,
             present_frames: Vec::new(),
+            #[cfg(target_os = "linux")]
+            present_status: crate::PresentStatus::Ok,
             limits: self.limits.clone(),
             timing_datas,
             timings: Default::default(),
@@ -549,13 +580,29 @@ impl crate::traits::CommandDevice for Context {
                 gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).unwrap()
             }
         };
+        let fence = std::sync::Arc::new(self.platform.fence(fence));
+        #[cfg(target_os = "linux")]
+        {
+            encoder.present_status = crate::PresentStatus::Ok;
+        }
         for frame in encoder.present_frames.drain(..) {
+            #[cfg(target_os = "linux")]
+            {
+                let status = self.platform.present(frame);
+                // Another frame's success cannot repair a lost surface.
+                if status == crate::PresentStatus::SurfaceLost
+                    || encoder.present_status == crate::PresentStatus::Ok
+                {
+                    encoder.present_status = status;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             self.platform.present(frame);
         }
         SyncPoint { fence }
     }
 
-    fn wait_for(&self, sp: &SyncPoint, timeout_ms: u32) -> bool {
+    fn wait(&self, sp: &SyncPoint, timeout_ms: u32) -> crate::WaitStatus {
         use glow::HasContext as _;
 
         let gl = self.lock();
@@ -567,12 +614,18 @@ impl crate::traits::CommandDevice for Context {
         //TODO: https://github.com/grovesNL/glow/issues/287
         let timeout_ns_i32 = timeout_ns.min(MAX_TIMEOUT) as i32;
 
-        let status =
-            unsafe { gl.client_wait_sync(sp.fence, glow::SYNC_FLUSH_COMMANDS_BIT, timeout_ns_i32) };
+        let status = unsafe {
+            gl.client_wait_sync(sp.fence.raw, glow::SYNC_FLUSH_COMMANDS_BIT, timeout_ns_i32)
+        };
         match status {
-            glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => true,
-            _ => false,
+            glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => crate::WaitStatus::Done,
+            glow::TIMEOUT_EXPIRED => crate::WaitStatus::Pending,
+            _ => crate::WaitStatus::Failed,
         }
+    }
+
+    fn wait_for(&self, sp: &SyncPoint, timeout_ms: u32) -> bool {
+        self.wait(sp, timeout_ms) == crate::WaitStatus::Done
     }
 }
 
@@ -696,4 +749,77 @@ unsafe fn present_blit(gl: &glow::Context, source: glow::Framebuffer, size: crat
         glow::NEAREST,
     );
     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+}
+
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+impl Context {
+    /// Read one uploaded RGBA8 atlas texel for the software EGL check.
+    #[doc(hidden)]
+    pub fn test_atlas_pixel(&self, view: TextureView, x: i32, y: i32) -> [u8; 4] {
+        use glow::HasContext as _;
+        let (raw, target) = view.inner.as_native();
+        assert_eq!(target, glow::TEXTURE_2D);
+        let gl = self.lock();
+        let mut pixel = [0; 4];
+        // SAFETY: The private test uses its own current context and
+        // a complete RGBA8 texture. One RGBA pixel takes four bytes.
+        unsafe {
+            let fbo = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                target,
+                Some(raw),
+                0,
+            );
+            assert_eq!(
+                gl.check_framebuffer_status(glow::READ_FRAMEBUFFER),
+                glow::FRAMEBUFFER_COMPLETE
+            );
+            gl.read_pixels(
+                x,
+                y,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        }
+        pixel
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use glow::HasContext as _;
+
+    #[test]
+    #[ignore = "requires software EGL on a private surfaceless display"]
+    fn the_last_sync_point_releases_its_gles_fence() {
+        assert_eq!(std::env::var("EGL_PLATFORM").as_deref(), Ok("surfaceless"));
+        assert_eq!(std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref(), Ok("1"));
+        let context = unsafe { super::Context::init(crate::ContextDesc::default()) }.unwrap();
+        let mut encoder = context.create_command_encoder(crate::CommandEncoderDesc {
+            name: "",
+            buffer_count: 1,
+        });
+        encoder.start();
+        let submitted = context.submit(&mut encoder);
+        let fence = submitted.fence.raw;
+        let retained = submitted.clone();
+        drop(submitted);
+
+        assert_eq!(context.wait(&retained, 1_000), crate::WaitStatus::Done);
+        context.destroy_command_encoder(&mut encoder);
+        // Query the driver with the submitting context current. No new
+        // fence is created between dropping this one and checking its name.
+        assert!(unsafe { context.lock().is_sync(fence) });
+        drop(retained);
+        assert!(!unsafe { context.lock().is_sync(fence) });
+    }
 }

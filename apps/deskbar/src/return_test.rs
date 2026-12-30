@@ -16,7 +16,11 @@ enum Order {
 #[test]
 #[ignore = "live: Deskbar on one headless output, with app_server and olo-bus built"]
 fn bar_returns_while_the_old_window_is_still_closing() {
-    if let Ok(order) = std::env::var("OLO_DESKBAR_RETURN_CHILD") {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let invocation = crate::test_invocation::Invocation { marker: "OLO_DESKBAR_RETURN_PARENT", test, args: &["--ignored", "--exact", test] };
+    if invocation.is_child() {
+        let order = std::env::var("OLO_DESKBAR_RETURN_CHILD").unwrap();
         assert_eq!(std::env::var("OLO_TEST_DESKTOP").as_deref(), Ok("bar"));
         CHILD.set(match order.as_str() {
             "still-listed" => Order::StillListed,
@@ -40,10 +44,10 @@ fn bar_returns_while_the_old_window_is_still_closing() {
         return;
     }
 
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
+    let target = crate::test_live::desktop_target();
     for bin in ["olo-app-server", "olo-bus"] {
         if !target.join("debug").join(bin).try_exists().unwrap() {
-            eprintln!("not tried: {bin} is missing from the dev build. Run jato build -p app_server -p olo-bus");
+            eprintln!("not tried: {bin} is missing from the dev build. run tools/dev/test-changed for this module");
             return;
         }
     }
@@ -57,6 +61,7 @@ fn bar_returns_while_the_old_window_is_still_closing() {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", dir)
+            .env("TSESSION_PROFILE", "debug")
             .env("CARGO_TARGET_DIR", &target)
             .env("OLO_REALTIME", "0")
             .env("OLO_POOL_PORT", "0")
@@ -86,7 +91,7 @@ fn bar_returns_while_the_old_window_is_still_closing() {
             child.env(key, value);
         }
     }
-    child.args(["--ignored", "--exact", std::thread::current().name().unwrap()]);
+    invocation.prepare(&mut child);
     // A close can also reach the app while the display stays listed.
     // The window ID must rule out that closing bar on its own.
     let results = ["still-listed", "empty-first", "close-first"].map(|order| child.env("OLO_DESKBAR_RETURN_CHILD", order).status().unwrap());

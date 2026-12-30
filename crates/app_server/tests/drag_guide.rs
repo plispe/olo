@@ -299,8 +299,12 @@ fn password_manager_settings_survive_older_clients() {
         assert_eq!(saved["unlock_with_screen"], false);
     }
     let config = server.guard.dir.join("h/.config/olo/app_server.json");
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
-    assert_eq!(saved["security"]["passwords"], get());
+    // GetSettings reflects the change before the writer replaces the file.
+    let expected = get();
+    wait_until(&server, &mut [], "the current Passwords settings on disk", |_| {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        (saved["security"]["passwords"] == expected).then_some(())
+    });
 
     set(json!({"security":{"passwords":{"manager":"olo"}}}));
     assert_eq!(get()["manager"], "olo");
@@ -340,9 +344,15 @@ fn the_chrome_choice_survives_older_clients_and_reports_a_failed_save() {
     assert!(!get().chrome.use_installed, "an explicit reset must still choose Olo's copy");
 
     let config = server.guard.dir.join("h/.config/olo/app_server.json");
-    let saved = std::fs::read(&config).unwrap();
-    assert!(!serde_json::from_slice::<olo_protocol::Settings>(&saved).unwrap().chrome.use_installed);
-    std::fs::create_dir(config.with_extension("json.tmp")).unwrap();
+    // SetSettings queues its write. Wait for the reset before simulating
+    // an interrupted edit that the next save must leave alone.
+    let mut saved = wait_until(&server, &mut [], "Chrome reset on disk", |_| {
+        let bytes = std::fs::read(&config).unwrap();
+        let settings: olo_protocol::Settings = serde_json::from_slice(&bytes).unwrap();
+        (!settings.chrome.use_installed && settings.workspace_count == 6).then_some(bytes)
+    });
+    saved.truncate(saved.len() / 2);
+    std::fs::write(&config, &saved).unwrap();
     assert!(matches!(server.request(&Request::SetChromeChoice { use_installed: true }), Reply::Error { .. }));
     assert!(!get().chrome.use_installed, "an unsuccessful save must leave the current choice in place");
     assert_eq!(std::fs::read(&config).unwrap(), saved);
@@ -528,10 +538,10 @@ impl DragWindow {
     }
 
     fn open_with_key(server: &TestServer, title: &str, app_id: &str, w: i32, h: i32, key: Option<&str>) -> Self {
-        Self::open_as(server, title, app_id, w, h, key, true)
+        Self::open_as(server, title, app_id, w, h, key.map(|k| format!("restore:{k}")), true)
     }
 
-    fn open_as(server: &TestServer, title: &str, app_id: &str, w: i32, h: i32, key: Option<&str>, framed: bool) -> Self {
+    fn open_as(server: &TestServer, title: &str, app_id: &str, w: i32, h: i32, tag: Option<String>, framed: bool) -> Self {
         let stream = UnixStream::connect(&server.wayland_socket).expect("connect wayland");
         let conn = Connection::from_socket(stream).expect("wayland connection");
         let mut queue = conn.new_event_queue::<ClientState>();
@@ -551,8 +561,8 @@ impl DragWindow {
         });
         toplevel.set_title(title.to_string());
         toplevel.set_app_id(app_id.to_string());
-        if let Some(key) = key {
-            app.tags.as_ref().unwrap().set_toplevel_tag(&toplevel, format!("restore:{key}"));
+        if let Some(tag) = tag {
+            app.tags.as_ref().unwrap().set_toplevel_tag(&toplevel, tag);
         }
         toplevel.set_min_size(120, 80);
         surface.commit();

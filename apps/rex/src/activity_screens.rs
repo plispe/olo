@@ -77,6 +77,8 @@ pub struct ActivityScreenItem {
     /// Running session start time in unix seconds (for `--expected-started`).
     pub started: Option<u64>,
     pub local_launch: Option<olo_screen_pane::screens::LaunchIdentity>,
+    pub local_history: Option<olo_screen_pane::history::ListedHistory>,
+    pub archive_directory: Option<olo_rex_link::screen_wire::ArchiveDirectory>,
     /// Last action timestamp in unix milliseconds.
     pub last_used_ms: Option<u64>,
     pub actions: Option<usize>,
@@ -240,6 +242,7 @@ pub fn host_capabilities_for_live(live: &LiveHostScreens) -> Option<HostCapabili
         stop_expected_started: has(&["stop-expected-started", "stop_expected_started"]),
         stop_expected: has(&["stop-expected", "stop_expected"]),
         clear_expected: has(&["clear-expected", "clear_expected"]),
+        archive_expected: has(&["archive-expected"]),
         delete_expected: has(&["delete-expected", "delete_expected"]),
         history_purge: has(&["history-purge", "history_purge"]),
         control_lock: has(&["control-lock", "control_lock"]),
@@ -407,6 +410,8 @@ pub fn resolve_activity_screens(
             pid: sc.pid,
             started: sc.started,
             local_launch: sc.local_launch_identity(),
+            local_history: sc.local_history,
+            archive_directory: sc.archive_directory,
             last_used_ms: sc.last_used,
             actions: sc.actions,
             controlled: sc.controlled,
@@ -469,6 +474,8 @@ pub fn resolve_activity_screens(
                 pid: sc.pid,
                 started: sc.started,
                 local_launch: None,
+                local_history: None,
+                archive_directory: sc.archive_directory,
                 last_used_ms: sc.last_used,
                 actions: sc.actions,
                 controlled: sc.controlled,
@@ -856,7 +863,8 @@ impl StreamOpener for HubStreamOpener {
     }
 
     fn stop_screen_guarded(&self, name: &str, expected_started: Option<u64>, expected_last_used: Option<u64>) -> Option<Result<(), String>> {
-        Some(self.rt.block_on(self.service.stop_screen_for_host_instance_expected_pinned(&self.host_key, self.host_instance_id, self.conn_id, name, expected_started, expected_last_used)))
+        let expected = olo_rex_link::screen_wire::ExpectedScreen { expected_started, expected_last_used, expected_pid: self.expected_pid };
+        Some(self.rt.block_on(self.service.stop_screen_for_host_instance_expected_pinned(&self.host_key, self.host_instance_id, self.conn_id, name, expected)))
     }
 
     fn clear_history_guarded(&self, name: &str, expected_started: Option<u64>, expected_last_used: Option<u64>) -> Option<Result<(), String>> {
@@ -868,21 +876,53 @@ impl StreamOpener for HubStreamOpener {
     }
 }
 
-/// Launch the standalone Agent Screens app focused on `id` (`olo-screen watch [HOST:]NAME`).
-/// Reaps the spawned child via `olo_xdg::reap_child` so forwarded exits never
-/// leave `<defunct>` zombies behind, and returns any spawn error (Astra #24 / Neon #11).
-pub fn open_in_agent_screens(id: &ScreenId) -> Result<(), String> {
+/// Ask Agent Screens to show `id` (`olo-screen watch [HOST:]NAME`).
+pub fn open_in_agent_screens(id: &ScreenId, window: crate::ui::WinId) {
     if crate::server::demo_mode() {
-        return Ok(());
+        return;
     }
+    let host = id.location.host_id().map(|key| {
+        let hub = crate::ui::the_hub();
+        let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        (key.to_owned(), state.hosts.get(key).map(|h| h.host_instance_id))
+    });
+    let program = move || {
+        let path = std::env::current_exe().ok().map(|p| p.with_file_name("olo-screen")).filter(|p| p.is_file()).unwrap_or_else(|| std::path::PathBuf::from("olo-screen"));
+        if let Some((key, instance)) = host {
+            let hub = crate::ui::the_hub();
+            let state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.hosts.get(&key).is_some_and(|h| !h.is_local && Some(h.host_instance_id) == instance) {
+                return Err(io::Error::from(io::ErrorKind::NotConnected));
+            }
+        }
+        Ok(path)
+    };
+    let failed = move |error: io::Error| crate::ui::Feedback::start(window).problem("Couldn’t open Agent Screens.", format!("Couldn’t launch Agent Screens: {error}"));
+    if let Err(error) = launch_viewer(id, program, failed) {
+        failed(error);
+    }
+}
+
+fn launch_viewer(id: &ScreenId, program: impl FnOnce() -> io::Result<std::path::PathBuf> + Send + 'static, failed: impl FnOnce(io::Error) + Send + 'static) -> io::Result<()> {
+    let key = id.location.host_id().map(str::to_owned);
     let target = match &id.location {
         ScreenLocation::Local => id.name.clone(),
         ScreenLocation::Host { host_id, .. } => format!("{host_id}:{}", id.name),
     };
-    let exe = std::env::current_exe().ok().map(|p| p.with_file_name("olo-screen")).filter(|p| p.is_file()).unwrap_or_else(|| std::path::PathBuf::from("olo-screen"));
-    let child = Command::new(exe).args(["watch", &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Couldn’t launch Agent Screens: {e}"))?;
-    olo_xdg::reap_child(child);
-    Ok(())
+    let launch = move || match program().and_then(|path| {
+        let mut command = Command::new(path);
+        // An older viewer expects exactly one target after watch.
+        if let Some(key) = key {
+            command.env("OLO_REX_WATCH_KEY", key);
+        }
+        command.args(["watch", &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    }) {
+        Ok(mut child) => {
+            let _ = child.wait();
+        }
+        Err(error) => failed(error),
+    };
+    std::thread::Builder::new().name("rex-open-screen".into()).spawn(launch).map(drop)
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,12 +1190,14 @@ pub fn seed_demo_screens_state(st: &mut crate::hub::HubState, theme: &olo_rex_vt
         flavor: "com.superlogical.terminal".to_owned(),
         host_id: host.to_owned(),
         owner: None,
+        ..Default::default()
     };
     let mk_win = |wid: &str, host: &str, label: &str, bid: &str, btitle: &str| WindowView {
         window_id: wid.to_owned(),
         label: label.to_owned(),
         focused_block_id: Some(bid.to_owned()),
         zoomed_block_id: None,
+        tiled_zoomed_block_id: None,
         layers: vec![LayerView {
             layer_id: format!("layer-{wid}"),
             kind: "tiled".to_owned(),
@@ -1380,6 +1422,8 @@ pub fn seed_demo_screens_state(st: &mut crate::hub::HubState, theme: &olo_rex_vt
         pid: (state == HostScreenState::Running).then_some(41000),
         started: (state == HostScreenState::Running).then_some(now_s.saturating_sub(6 * 60)),
         launch_token: None,
+        local_history: None,
+        archive_directory: None,
         last_used: Some(now_ms.saturating_sub(age_ms)),
         actions: Some(actions),
         controlled: false,
@@ -1518,6 +1562,8 @@ mod tests {
             pid: (state == HostScreenState::Running).then_some(1234),
             started: (state == HostScreenState::Running).then_some(1_700_000_000),
             launch_token: None,
+            local_history: None,
+            archive_directory: None,
             last_used: Some(last_used),
             actions: Some(3),
             controlled: false,
@@ -1543,6 +1589,44 @@ mod tests {
             disconnected_at: None,
             screens,
         }
+    }
+
+    #[test]
+    fn opening_agent_screens_leaves_rex_free_while_it_finds_the_program() {
+        use std::{sync::mpsc, time::Duration};
+        let folder = crate::test_dir::new("slow-viewer");
+        let absent = folder.path().join("olo-screen");
+        let (search, began) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let (done, returned) = mpsc::channel();
+        let (failed, failure) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let program = move || {
+                search.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).expect("waiting for the install folder");
+                Ok(absent)
+            };
+            launch_viewer(&ScreenId::host("work", "Work", "qa"), program, move |e| failed.send(e.kind()).unwrap()).unwrap();
+            done.send(()).unwrap();
+        });
+        began.recv_timeout(Duration::from_secs(5)).expect("waiting for the viewer search");
+        let available = returned.recv_timeout(Duration::from_secs(2));
+        resume.send(()).unwrap();
+        assert_eq!(failure.recv_timeout(Duration::from_secs(5)).unwrap(), io::ErrorKind::NotFound);
+        caller.join().unwrap();
+        available.expect("Rex was waiting for the install folder");
+
+        // The old viewer accepts exactly one watch target. A newer
+        // viewer also knows that the host portion came from a key.
+        use std::os::unix::fs::PermissionsExt;
+        let viewer = folder.path().join("viewer");
+        std::fs::write(&viewer, "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"$2\" \"$OLO_REX_WATCH_KEY\" > \"$0.args\"\n").unwrap();
+        std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (error, result) = mpsc::channel();
+        launch_viewer(&ScreenId::host("work", "Work", "qa"), move || Ok(viewer), move |e| error.send(e.kind()).unwrap()).unwrap();
+        // The launcher drops the error callback after waiting for the child.
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(std::fs::read_to_string(folder.path().join("viewer.args")).unwrap(), "2\nwatch\nwork:qa\nwork\n");
     }
 
     #[test]
@@ -1768,6 +1852,8 @@ mod tests {
             pid: Some(1234),
             started: Some(1_700_000_000),
             local_launch: None,
+            local_history: None,
+            archive_directory: None,
             last_used_ms: Some(1_700_000_000_000),
             actions: Some(2),
             controlled: false,
@@ -1805,6 +1891,8 @@ mod tests {
             pid: Some(1234),
             started: Some(1_700_000_000),
             local_launch: None,
+            local_history: None,
+            archive_directory: None,
             last_used_ms: Some(1_700_000_000_000),
             actions: Some(2),
             controlled: false,

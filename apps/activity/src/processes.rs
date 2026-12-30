@@ -7,13 +7,17 @@
 use std::rc::Rc;
 
 use olo_kit::{
-    Bounds, ClickEvent, Cx, Element, FontWeight, IntoElement as _, Menu, Painter, ParentElement as _, PathBuilder, Pixels, Point, SharedString, Styled as _, div,
+    Bounds, ClickEvent, Cx, Element, FontWeight, IntoElement as _, Menu, Painter, ParentElement as _, PathBuilder, Pixels, Point, SharedString, Styled as _, WindowCx, div,
     files::format_size,
     menu, metrics as m, point, px,
     search::{Facet, FilterBar, Query},
     style,
-    widgets::{Button, CheckBox, Column, ColumnListView, StringView, button_width},
+    widgets::{Button, CheckBox, Column, ColumnListView, StringView, button_width, open_alert},
 };
+
+use olo_protocol::performance::{PerformanceSettings, SupervisorState};
+use olo_system::process::Id;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Access, Activity,
@@ -24,18 +28,26 @@ use crate::{
 /// What the sorted rows were made from: when it changes, they are made
 /// again.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RowsKey {
+struct RowsKey {
+    generation: u64,
     sort: Option<(usize, bool)>,
     search: String,
     tree: bool,
-    collapsed: usize,
+}
+
+/// Keep the previous order until the next reading has moved the selection.
+#[derive(Default)]
+pub struct RowsCache {
+    key: Option<RowsKey>,
+    rows: Rc<Rows>,
 }
 
 /// The rows shown, made when the list or the query changes: each one's
 /// place, process and name (for typing to select).
+#[derive(Default)]
 pub struct Rows {
     pub refs: Vec<RowRef>,
-    pub pids: Vec<i32>,
+    pub ids: Vec<Id>,
     pub names: Vec<SharedString>,
 }
 
@@ -175,7 +187,7 @@ fn make_rows(app: &Activity) -> Vec<RowRef> {
         let kids = children.get(&procs[i].pid);
         out.push(RowRef { index: i, depth, children: kids.is_some_and(|k| !k.is_empty()) });
         if let Some(kids) = kids
-            && !app.collapsed.contains(&procs[i].pid)
+            && !app.collapsed.contains(&procs[i].id())
         {
             for &k in kids.iter().rev() {
                 stack.push((k, depth + 1));
@@ -198,17 +210,18 @@ fn started(app: &Activity, since_boot: f64) -> String {
     when::date_and_time((app.system.boot as f64 + since_boot) as i64, when::now(), when::twenty_four_hour())
 }
 
-/// "12" or "12,40,41", for a command.
-pub fn pids_text(pids: &[i32]) -> String {
-    pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")
+/// "12@8812" or "12@8812,40@9000", for a command: what it is chosen for is
+/// what the menu or the button was shown for, whatever has the number since.
+pub fn ids_text(ids: &[Id]) -> String {
+    ids.iter().map(Id::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// The Send Signal submenu for `pids`.
-pub fn signal_menu(pids: &[i32]) -> Menu {
+/// The Send Signal submenu for `ids`.
+pub fn signal_menu(ids: &[Id]) -> Menu {
     let mut menu = Menu::new("Send Signal");
-    let pids = pids_text(pids);
+    let ids = ids_text(ids);
     for (n, name, what) in SIGNALS {
-        menu = menu.item(format!("{} ({name})", olo_kit::words::tr(what)), format!("signal:{pids}:{n}"));
+        menu = menu.item(format!("{} ({name})", olo_kit::words::tr(what)), format!("signal:{ids}:{n}"));
     }
     menu
 }
@@ -216,39 +229,214 @@ pub fn signal_menu(pids: &[i32]) -> Menu {
 /// The priorities offered, as nice values.
 pub const PRIORITIES: [(i32, &str); 7] = [(-20, "Highest"), (-10, "High"), (-5, "Above Normal"), (0, "Normal"), (5, "Below Normal"), (10, "Low"), (19, "Lowest")];
 
-/// The Priority submenu for `pids`, whose nice values are `nices`: the
+/// The Priority submenu for `ids`, whose nice values are `nices`: the
 /// one they all have checked (none if they differ).
-pub fn priority_menu(pids: &[i32], nices: &[i32]) -> Menu {
+pub fn priority_menu(ids: &[Id], nices: &[i32]) -> Menu {
     let mut menu = Menu::new("Priority");
     let all = nices.first().copied().filter(|n| nices.iter().all(|m| m == n));
-    let pids = pids_text(pids);
+    let ids = ids_text(ids);
     for (n, name) in PRIORITIES {
-        menu = menu.item(format!("{} ({n})", olo_kit::words::tr(name)), format!("nice:{pids}:{n}")).checked(all == Some(n));
+        menu = menu.item(format!("{} ({n})", olo_kit::words::tr(name)), format!("nice:{ids}:{n}")).checked(all == Some(n));
     }
     menu
 }
 
-/// The menu of a row: for the processes chosen (`pids`, the row's among
+/// **Background** in a process's menus: whether what the menu is for is
+/// background work, by the name each program has on the Background list
+/// of Preferences ▸ Performance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Background {
+    /// Every one of them that can be is on the list.
+    pub on: bool,
+    /// Said at the right: the name the list has or would have, where the
+    /// row shows another (a script's), or what started it.
+    pub detail: Option<String>,
+    /// What choosing it does. For none of them where none can be on the
+    /// list: only one's own can, and neither the system's nor a shell alone.
+    pub change: BackgroundChange,
+}
+
+impl Background {
+    /// For `procs`, this person's being `uid`'s.
+    pub fn of(procs: &[&Proc], uid: u32, list: &[String], st: &SupervisorState) -> Background {
+        let able: Vec<&Proc> = procs.iter().copied().filter(|p| can_be_background(p, uid)).collect();
+        let on = !able.is_empty() && able.iter().all(|p| p.program.on(list));
+        let detail = match procs {
+            [p] if on => (p.program.interpreter.is_some() || p.program.name != p.name).then(|| p.program.name.clone()),
+            [p] => match st.lowered.iter().find(|l| (l.pid, l.start) == (p.pid, p.start)).and_then(|l| l.started_by.as_ref()) {
+                Some(by) => Some(olo_kit::tr!("started by {}", by)),
+                None => (!able.is_empty() && (p.program.interpreter.is_some() || p.program.name != p.name)).then(|| p.program.name.clone()),
+            },
+            _ => None,
+        };
+        Background { on, detail, change: BackgroundChange::new(&able, list, !on) }
+    }
+
+    /// The item.
+    pub fn item(self, menu: Menu) -> Menu {
+        let menu = menu.item("Background", self.change.command()).checked(self.on).enabled(!self.change.names.is_empty());
+        match self.detail {
+            Some(detail) => menu.detail(detail),
+            None => menu,
+        }
+    }
+}
+
+fn can_be_background(p: &Proc, uid: u32) -> bool {
+    p.uid == uid && !kernel(p) && p.program.can_be_listed()
+}
+
+/// Names to be put on the Background list, or taken off it. A menu's item
+/// carries them as its menu showed them, so what is done is what it said:
+/// a process that has ended since makes no difference, nor another that has
+/// its number.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundChange {
+    pub on: bool,
+    pub names: Vec<String>,
+}
+
+impl BackgroundChange {
+    /// For those of `procs` it changes something for: each one's program by
+    /// the name the menu shows it by, or by every name `list` has it by.
+    fn new(procs: &[&Proc], list: &[String], on: bool) -> BackgroundChange {
+        // (Each name once, in the order of the processes.)
+        let (mut names, mut known) = (Vec::new(), std::collections::HashSet::new());
+        let mut add = |name| {
+            if known.insert(name) {
+                names.push(String::clone(name));
+            }
+        };
+        for p in procs.iter().filter(|p| p.program.on(list) != on) {
+            if on {
+                add(&p.program.name);
+            } else {
+                p.program.found_in(list).for_each(&mut add);
+            }
+        }
+        BackgroundChange { on, names }
+    }
+
+    fn command(&self) -> String {
+        format!("background:{}", serde_json::to_string(self).unwrap_or_default())
+    }
+
+    /// The change `command` asks for: a menu item's own, or
+    /// "background:PIDS:on" and ":off", an agent's, for the processes as
+    /// they are listed now (`proc`), this person's being `uid`'s.
+    pub fn of_command<'a>(command: &str, uid: u32, proc: impl Fn(i32) -> Option<&'a Proc>, list: &[String]) -> Option<BackgroundChange> {
+        let what = command.strip_prefix("background:")?;
+        if what.starts_with('{') {
+            return serde_json::from_str(what).ok();
+        }
+        let (pids, on) = what.split_once(':')?;
+        let on = match on {
+            "on" => true,
+            "off" => false,
+            _ => return None,
+        };
+        let named = |id: Id| proc(id.pid).filter(|p| id.start.is_none_or(|start| start == p.start));
+        let procs: Vec<&Proc> = crate::id_list(pids)?.into_iter().filter_map(named).filter(|p| can_be_background(p, uid)).collect();
+        Some(BackgroundChange::new(&procs, list, on))
+    }
+
+    /// `list` with it made.
+    pub fn make(&self, list: &mut Vec<String>) {
+        for name in &self.names {
+            if !self.on {
+                list.retain(|n| n != name);
+            } else if !list.contains(name) {
+                list.push(name.clone());
+            }
+        }
+    }
+
+    /// Make it in the settings, on a worker; the supervisor follows them.
+    /// `say` gets what is to be said of it, if anything is.
+    pub fn save(self, say: impl FnOnce(Said) + Send + 'static) {
+        std::thread::spawn(move || {
+            if let Some(said) = self.save_in(&PerformanceSettings::path()) {
+                say(said);
+            }
+        });
+    }
+
+    /// [`BackgroundChange::save`], in the settings at `path`.
+    pub fn save_in(self, path: &std::path::Path) -> Option<Said> {
+        if self.names.is_empty() {
+            return None;
+        }
+        match PerformanceSettings::change_in(path, |s| self.make(&mut s.background)) {
+            Ok(now) => (self.on && !(now.enabled && now.priorities)).then_some(Said::NotLowering),
+            Err(e) => Some(Said::Unsaved(save_error(path, &e))),
+        }
+    }
+}
+
+/// The worker checks whether the settings themselves need repair. A
+/// concurrent change can also reject a save while leaving a valid file.
+pub(super) fn save_error(path: &std::path::Path, error: &std::io::Error) -> String {
+    use std::io::ErrorKind::InvalidData;
+    tracing::warn!("activity: {}: {error}", path.display());
+    if error.kind() == InvalidData && PerformanceSettings::read_from(path).is_err_and(|e| e.kind() == InvalidData) {
+        olo_kit::tr!("These settings can’t be read or changed. Repair or remove {}.", olo_xdg::display_path(path))
+    } else {
+        olo_kit::tr!("Couldn’t save the settings: {}", error)
+    }
+}
+
+/// What is to be said, over the window it was chosen in, of a change to the
+/// Background list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    Unsaved(String),
+    /// Added, but background work isn't lowered now.
+    NotLowering,
+}
+
+impl Said {
+    pub fn show(self, cx: &mut WindowCx) {
+        let tr = olo_kit::words::tr;
+        match self {
+            Said::Unsaved(message) => crate::alert(&message, cx),
+            Said::NotLowering => {
+                let message = tr("Added to the Background list, but Olo isn’t lowering background work now. Turn that on?");
+                open_alert(cx, "Activity Monitor", "info", message, &["Not Now", "Turn On"], |choice, _| {
+                    if *choice == Some(1) {
+                        crate::sections::supervise(crate::sections::Supervise::Lower);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The menu of a row: for the processes chosen (`ids`, the row's among
 /// them), every item acting on them all; Inspect on the first.
-fn row_menu(app: &Activity, pids: &[i32]) -> Menu {
-    let several = pids.len() > 1;
-    let first = pids.first().copied().unwrap_or_default();
-    let list = pids_text(pids);
+fn row_menu(app: &Activity, ids: &[Id]) -> Menu {
+    let several = ids.len() > 1;
+    let first = ids_text(&ids[..ids.len().min(1)]);
+    let list = ids_text(ids);
     let programs = if several { "Show Programs in Tracker" } else { "Show Program in Tracker" };
     let mut menu = Menu::new("")
         .item("Inspect", format!("inspect:{first}"))
         .separator()
-        .item(if several { olo_kit::tr!("Quit {} Processes", pids.len()) } else { olo_kit::words::tr("Quit").into() }, format!("quit:{list}"))
-        .item(if several { olo_kit::tr!("Force Quit {} Processes…", pids.len()) } else { olo_kit::words::tr("Force Quit…").into() }, format!("force-quit:{list}"))
+        .item(if several { olo_kit::tr!("Quit {} Processes", ids.len()) } else { olo_kit::words::tr("Quit").into() }, format!("quit:{list}"))
+        .item(if several { olo_kit::tr!("Force Quit {} Processes…", ids.len()) } else { olo_kit::words::tr("Force Quit…").into() }, format!("force-quit:{list}"))
         .separator()
-        .submenu(signal_menu(pids))
-        .submenu(priority_menu(pids, &app.nices(pids)))
+        .submenu(signal_menu(ids))
+        .submenu(priority_menu(ids, &app.nices(ids)));
+    menu = app.background(ids).item(menu);
+    menu = menu
         .separator()
         .item(programs, format!("show-program:{list}"))
         .item(if several { "Copy Process IDs" } else { "Copy Process ID" }, format!("copy-pid:{list}"))
         .item(if several { "Copy Command Lines" } else { "Copy Command Line" }, format!("copy-command:{list}"));
-    if app.access != Access::Full && pids.iter().any(|&pid| app.proc(pid).is_some_and(|p| p.uid != app.uid)) {
+    if app.access != Access::Full && ids.iter().any(|&id| app.proc(id).is_some_and(|p| p.uid != app.uid)) {
         menu = menu.separator().item("Get Full Access…", "full-access").enabled(app.access == Access::Mine);
+    }
+    if app.example_data() {
+        menu.dim(&|cmd| !app.route.allows(cmd));
     }
     menu
 }
@@ -267,22 +455,67 @@ fn facets_now(app: &mut Activity, cx: &mut Cx<Activity>) -> Rc<Vec<Facet>> {
     f
 }
 
-/// The rows, made again only when the processes, sort, query, tree or
-/// what's folded changed.
-fn rows_now(app: &mut Activity) -> Rc<Rows> {
-    let key = RowsKey { sort: app.settings.sort, search: app.settings.search.clone(), tree: app.settings.tree, collapsed: app.collapsed.len() };
-    if let Some((g, k, rows)) = &app.rows_cache
-        && *g == app.generation
-        && *k == key
-    {
-        return rows.clone();
+// Reorder only when the reading, query, sort or tree changes. A fold
+// clears the key but keeps the rows that own the current selection.
+fn rows_now(app: &mut Activity, cx: &mut Cx<Activity>) -> Rc<Rows> {
+    let key = RowsKey { generation: app.generation, sort: app.settings.sort, search: app.settings.search.clone(), tree: app.settings.tree };
+    let reveal = std::mem::take(&mut app.reveal_selected);
+    let rows = if app.rows_cache.key.as_ref() == Some(&key) {
+        let rows = app.rows_cache.rows.clone();
+        if !reveal {
+            return rows;
+        }
+        rows
+    } else {
+        let refs = make_rows(app);
+        let ids = refs.iter().map(|r| app.processes[r.index].id()).collect();
+        let names = refs.iter().map(|r| SharedString::from(app.processes[r.index].name.clone())).collect();
+        Rc::new(Rows { refs, ids, names })
+    };
+    let moved = app.rows_cache.rows.ids != rows.ids;
+    if moved {
+        app.list.cancel_row_press();
     }
-    let refs = make_rows(app);
-    let pids = refs.iter().map(|r| app.processes[r.index].pid).collect();
-    let names = refs.iter().map(|r| SharedString::from(app.processes[r.index].name.clone())).collect();
-    let rows = Rc::new(Rows { refs, pids, names });
-    app.rows_cache = Some((app.generation, key, rows.clone()));
+    let first = {
+        let mut state = app.list.state_mut();
+        state.sort = app.settings.sort;
+        if moved || reveal {
+            sync_selection(&mut state, &mut app.selected, &app.rows_cache.rows.ids, &rows.ids, reveal);
+        }
+        state.single()
+    };
+    if reveal && let Some(r) = first {
+        app.list.reveal(cx, r);
+    }
+    app.rows_cache = RowsCache { key: Some(key), rows: rows.clone() };
     rows
+}
+
+fn sync_selection(state: &mut olo_kit::list::ListState, selected: &mut Vec<Id>, previous: &[Id], ids: &[Id], reveal: bool) {
+    if reveal || previous.is_empty() {
+        state.selected.clear();
+        if !selected.is_empty() {
+            state.selected.extend(olo_kit::list::matching_rows(selected.iter(), ids));
+        }
+        state.cursor = state.single();
+        state.anchor = state.cursor;
+        state.roving = false;
+    } else if state.cursor.is_some() || state.anchor.is_some() || !state.selected.is_empty() {
+        // A PID alone could refer to a new process by the next reading.
+        if state.selected.len() <= 3 {
+            state.remap_rows(|row| {
+                let id = previous.get(row)?;
+                ids.iter().position(|p| p == id)
+            });
+        } else {
+            let positions: std::collections::HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            state.remap_rows(|row| positions.get(previous.get(row)?).copied());
+        }
+        state.anchor = state.anchor.or_else(|| state.single());
+        state.cursor = state.cursor.or(state.anchor);
+    }
+    selected.clear();
+    selected.extend(state.selected.iter().map(|&r| ids[r]));
 }
 
 /// A cell's text, and for a tree's first column how deep it is and
@@ -291,7 +524,7 @@ fn cell_text(app: &Activity, r: RowRef, column: usize) -> (String, Option<(u16, 
     let Some(pr) = app.processes.get(r.index) else { return (String::new(), None) };
     let unknown = || "—".to_owned();
     let text = match column {
-        0 if app.settings.tree => return (pr.name.clone(), Some((r.depth, r.children.then(|| !app.collapsed.contains(&pr.pid))))),
+        0 if app.settings.tree => return (pr.name.clone(), Some((r.depth, r.children.then(|| !app.collapsed.contains(&pr.id()))))),
         0 => pr.name.clone(),
         1 => pr.pid.to_string(),
         2 => pr.user.clone(),
@@ -337,35 +570,14 @@ fn triangle(g: &mut Painter, mid: Point<Pixels>, open: bool, color: olo_kit::Hsl
     }
 }
 
-/// The list of processes.
-fn list(app: &mut Activity, cx: &mut Cx<Activity>) -> Element {
-    let rows = rows_now(app);
-    // The selection follows its processes as rows move, and each goes
-    // when it leaves the list (filtered out or quit), so an action never
-    // reaches a process you can't see chosen.
-    if !app.reveal_selected {
-        app.selected.retain(|pid| rows.pids.contains(pid));
-    }
-    let at: std::collections::BTreeSet<usize> = app.selected.iter().filter_map(|pid| rows.pids.iter().position(|p| p == pid)).collect();
-    let first = at.iter().next().copied();
-    let reveal = std::mem::take(&mut app.reveal_selected);
-    {
-        let mut state = app.list.state_mut();
-        state.sort = app.settings.sort;
-        // (The keyboard's place and a range's start stay where they were
-        // while still chosen: they move with their rows.)
-        if state.cursor.is_none_or(|c| !at.contains(&c)) {
-            state.cursor = first;
-        }
-        if state.anchor.is_none_or(|c| !at.contains(&c)) {
-            state.anchor = first;
-        }
-        state.selected = at;
-    }
-    if reveal && let Some(r) = first {
-        app.list.reveal(cx, r);
-    }
+/// Where a tree row's triangle begins, `depth` deep in a Name cell whose
+/// left edge is at `cell`.
+fn triangle_left(cell: Pixels, depth: u16) -> Pixels {
+    cell + px(m::CELL_INSET - 4.0 + depth as f32 * INDENT)
+}
 
+/// The list of processes.
+fn list(app: &mut Activity, rows: Rc<Rows>, cx: &mut Cx<Activity>) -> Element {
     let mut columns = vec![
         Column::new("Name", 200.0),
         Column::new("ID", 64.0).right(),
@@ -397,22 +609,18 @@ fn list(app: &mut Activity, cx: &mut Cx<Activity>) -> Element {
         };
         columns.push(Column::new(SharedString::from(title), 96.0).right());
     }
-    let triangles = app.triangles.clone();
-    let (cell_rows, cell_triangles) = (rows.clone(), triangles.clone());
-    let (key_rows, columns_n) = (rows.clone(), columns.len());
+    let columns: Rc<[Column]> = columns.into();
+    let press_columns = columns.clone();
+    let (cell_rows, key_rows, columns_n) = (rows.clone(), rows.clone(), columns.len());
     let (names, select_rows, press_rows, open_rows, menu_rows) = (rows.clone(), rows.clone(), rows.clone(), rows.clone(), rows.clone());
     let list = ColumnListView::new(cx, "activity-processes", &app.list, columns, rows.refs.len(), move |app: &Activity, cell, g| {
         let Some(&r) = cell_rows.refs.get(cell.row) else { return };
         let (text, tree) = cell_text(app, r, cell.column);
         if let Some((depth, open)) = tree {
-            let x = cell.bounds.left() + px(m::CELL_INSET - 4.0 + depth as f32 * INDENT);
+            let x = triangle_left(cell.bounds.left(), depth);
             if let Some(open) = open {
                 let mid = point(x + px(TRIANGLE / 2.0), cell.bounds.center().y);
                 triangle(g, mid, open, cell.text_color);
-                let hit = Bounds::from_corners(point(x - px(2.0), cell.bounds.top()), point(x + px(TRIANGLE + 2.0), cell.bounds.bottom()));
-                cell_triangles.borrow_mut().insert(cell.row, hit);
-            } else {
-                cell_triangles.borrow_mut().remove(&cell.row);
             }
             cell.bounds = Bounds::from_corners(point(x + px(TRIANGLE + 2.0 - m::CELL_INSET), cell.bounds.top()), cell.bounds.bottom_right());
         }
@@ -434,43 +642,50 @@ fn list(app: &mut Activity, cx: &mut Cx<Activity>) -> Element {
     .type_select(move |_: &Activity, i| names.names.get(i).cloned().unwrap_or_default())
     .on_sort(cx.listener(|a: &mut Activity, _: &(), cx| {
         a.settings.sort = a.list.state().sort;
-        a.rows_cache = None;
         a.store();
         cx.invalidate();
     }))
     .on_select(cx.listener(move |a: &mut Activity, _: &(), cx| {
-        let pids: Vec<i32> = a.list.state().selected.iter().filter_map(|&r| select_rows.pids.get(r).copied()).collect();
-        a.selected = pids;
+        let mut state = a.list.state_mut();
+        // Select All can start without a keyboard position.
+        if let Some(first) = state.single() {
+            state.anchor.get_or_insert(first);
+            state.cursor.get_or_insert(first);
+        }
+        a.selected = state.selected.iter().filter_map(|&r| select_rows.ids.get(r).copied()).collect();
+        drop(state);
         cx.invalidate();
     }))
-    // A press on a tree row's triangle opens or closes it.
+    // A row can scroll without repainting. Locate its triangle at the press.
     .on_press(cx.asks(move |a: &mut Activity, &(row, at): &(usize, Point<Pixels>), cx| {
-        let hit = triangles.borrow().get(&row).is_some_and(|b| b.contains(&at));
-        let Some(&pid) = press_rows.pids.get(row).filter(|_| hit) else { return false };
-        if !a.collapsed.remove(&pid) {
-            a.collapsed.insert(pid);
+        let Some(r) = press_rows.refs.get(row).filter(|r| a.settings.tree && r.children) else { return false };
+        let x = triangle_left(a.list.cell_window_bounds(&press_columns, row, 0).left(), r.depth);
+        let hit = (x - px(2.0)..x + px(TRIANGLE + 2.0)).contains(&at.x);
+        let Some(&id) = press_rows.ids.get(row).filter(|_| hit) else { return false };
+        if !a.collapsed.remove(&id) {
+            a.collapsed.insert(id);
         }
-        a.rows_cache = None;
+        a.rows_cache.key = None;
         cx.invalidate();
         true
     }))
     .on_open(cx.listener(move |a: &mut Activity, row: &usize, cx| {
-        if let Some(&pid) = open_rows.pids.get(*row) {
-            a.inspect(pid, cx);
+        if let Some(&id) = open_rows.ids.get(*row) {
+            a.inspect(id, cx);
         }
     }))
     .on_context(cx.listener(move |a: &mut Activity, &(row, at): &(usize, Point<Pixels>), cx| {
-        let Some(&pid) = menu_rows.pids.get(row) else { return };
+        let Some(&id) = menu_rows.ids.get(row) else { return };
         // On a chosen row: for every one chosen; else that row, chosen.
-        if !a.selected.contains(&pid) {
-            a.selected = vec![pid];
+        if !a.selected.contains(&id) {
+            a.selected = vec![id];
         }
         cx.invalidate();
-        let pids = a.chosen_pids();
-        if pids.is_empty() {
+        let ids = a.chosen();
+        if ids.is_empty() {
             return;
         }
-        let (menu, to) = (row_menu(a, &pids), cx.view_ref());
+        let (menu, to) = (row_menu(a, &ids), cx.view_ref());
         menu::context_menu(cx, menu, at, crate::runs(to));
     }));
 
@@ -491,14 +706,12 @@ pub fn view(app: &mut Activity, width: f32, cx: &mut Cx<Activity>) -> Element {
         let to = text.clone();
         a.search.update(cx, |s, cx| s.set_text(to, cx));
         a.settings.search = text.clone();
-        a.rows_cache = None;
         a.store();
         cx.invalidate();
     }));
     let tree =
         div().w(px(tree_w)).flex_shrink_0().child(CheckBox::new("Tree", app.settings.tree).id("activity-tree").height(m::CONTROL_HEIGHT).on_toggle(cx.listener(|a: &mut Activity, on: &bool, cx| {
             a.settings.tree = *on;
-            a.rows_cache = None;
             a.store();
             cx.invalidate();
         })));
@@ -514,11 +727,18 @@ pub fn view(app: &mut Activity, width: f32, cx: &mut Cx<Activity>) -> Element {
         div().flex().flex_col().gap(px(m::SPACING)).child(search.child(tree)).child(div().pl(px(indent)).child(filters.max_width(width - indent)))
     };
 
-    let rows = rows_now(app);
+    // Drop filtered selections before building the actions below the list.
+    let rows = rows_now(app, cx);
     // The totals and the buttons under the list.
     let threads: u64 = app.processes.iter().map(|p| p.threads as u64).sum();
-    let summary: SharedString =
-        olo_kit::tr!("{} of {} processes, {} threads · {} CPU", style::thousands(rows.refs.len()), style::thousands(app.processes.len()), style::integer(threads), app.latest("cpu").map(|v| style::percent(v, 0)).unwrap_or_default()).into();
+    let summary: SharedString = olo_kit::tr!(
+        "{} of {} processes, {} threads · {} CPU",
+        style::thousands(rows.refs.len()),
+        style::thousands(app.processes.len()),
+        style::integer(threads),
+        app.latest("cpu").map(|v| style::percent(v, 0)).unwrap_or_default()
+    )
+    .into();
     // The buttons act on every process chosen (Inspect on the first).
     let bw = 96.0;
     let actions = [("Inspect", "inspect"), ("Quit", "quit"), ("Force Quit…", "force-quit")];
@@ -529,21 +749,37 @@ pub fn view(app: &mut Activity, width: f32, cx: &mut Cx<Activity>) -> Element {
     let mut foot =
         if beside { div().flex().flex_row().items_center().justify_between().gap(px(m::SPACING)).child(summary) } else { div().flex().flex_col().gap(px(m::TIGHT)).child(summary.wrap(true)) };
     if beside || !short {
-        let sel = app.chosen_pids();
-        let pids = pids_text(&sel);
+        let sel = app.chosen();
+        let ids = ids_text(&sel);
         let buttons = actions.map(|(label, cmd)| {
-            let command = format!("{cmd}:{pids}");
-            Button::new(label).min_width(bw).enabled(!sel.is_empty()).on_click(cx.listener(move |a: &mut Activity, _: &ClickEvent, cx| a.run(&command, cx)))
+            let command = format!("{cmd}:{ids}");
+            Button::new(label).min_width(bw).enabled(!sel.is_empty() && app.route.allows(&command)).on_click(cx.listener(move |a: &mut Activity, _: &ClickEvent, cx| a.run(&command, cx)))
         });
         foot = foot.child(div().flex().flex_row().flex_wrap().justify_end().gap(px(m::SPACING)).children(buttons));
     }
-    let list = list(app, cx);
+    let list = list(app, rows, cx);
     div().size_full().flex().flex_col().gap(px(m::SPACING)).child(controls).child(div().flex_1().min_h_0().child(list)).child(foot.flex_shrink_0()).into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_pid_cannot_inherit_the_selection() {
+        use olo_kit::list::ListState;
+        let [old, new, kept] = [Id::new(41, 5), Id::new(41, 11), Id::new(42, 7)];
+        let mut state = ListState { multiple: true, ..Default::default() };
+        let mut selected = vec![old, kept];
+        sync_selection(&mut state, &mut selected, &[], &[old, kept], true);
+        assert_eq!(state.single(), Some(0));
+        sync_selection(&mut state, &mut selected, &[old, kept], &[kept, new], false);
+        assert_eq!(selected, [kept]);
+        assert_eq!((state.cursor(), state.anchor), (Some(0), Some(0)));
+        sync_selection(&mut state, &mut selected, &[kept, new], &[new], false);
+        assert!(selected.is_empty());
+        assert_eq!((state.cursor(), state.anchor), (None, None));
+    }
 
     #[test]
     fn times() {

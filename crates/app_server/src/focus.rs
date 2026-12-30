@@ -1,5 +1,7 @@
 use std::{borrow::Cow, sync::Arc};
 
+pub(crate) mod entry;
+
 pub use smithay::{
     backend::input::{InputTime, KeyState},
     desktop::{LayerSurface, PopupKind},
@@ -120,16 +122,16 @@ impl PointerFocusTarget {
 
 impl<BackendData: Backend> PointerTarget<AnvilState<BackendData>> for PointerFocusTarget {
     fn enter(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, event: &MotionEvent) {
+        // The wheel may have turned while no surface had focus.
+        data.wheel_axes = Default::default();
+        let moved = data.moving_pointer == Some(event.serial);
+        if !moved && let Self::WlSurface(surface) = self {
+            entry::stationary(surface, event.serial);
+        }
         self.inner_pointer_target().enter(seat, data, event);
-        // Brought there (a hand's move, an agent's): told with a move to
-        // where it came in, right after it came, which a surface that the
-        // pointer came into as it appeared under it, still, doesn't get
-        // (`repointing`). Olo's apps guard what appeared under a still
-        // pointer from the second press of a double click aimed at what
-        // was there before, and press at once what the pointer was
-        // brought to (the kit's `PlatformInput::PointerArrived`; Astra's
-        // and Neon's reviews, 2026-11-29).
-        if !data.repointing && matches!(self, Self::WlSurface(_)) {
+        // Older Olo clients recognise a deliberate entry by a motion at
+        // the same position immediately after enter.
+        if moved && matches!(self, Self::WlSurface(_)) {
             self.inner_pointer_target().motion(seat, data, event);
         }
     }
@@ -140,6 +142,14 @@ impl<BackendData: Backend> PointerTarget<AnvilState<BackendData>> for PointerFoc
         self.inner_pointer_target().relative_motion(seat, data, event)
     }
     fn button(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, event: &ButtonEvent) {
+        if event.state == smithay::backend::input::ButtonState::Pressed
+            && data.popup_grab.is_some()
+            && let Self::WlSurface(surface) = self
+            && smithay::wayland::compositor::get_role(surface) == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE)
+            && let Some(client) = surface.client()
+        {
+            data.menus.press(client.id(), event.serial);
+        }
         self.inner_pointer_target().button(seat, data, event)
     }
     fn axis(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, frame: AxisFrame) {
@@ -160,7 +170,7 @@ impl<BackendData: Backend> PointerTarget<AnvilState<BackendData>> for PointerFoc
                             data.window_for_surface(&root).map(|win| smithay::desktop::space::SpaceElement::geometry(&win).size.h)
                         })
                         .flatten();
-                    let mut frame = crate::scroll::adjust(frame, toolkit, height);
+                    let mut frame = crate::scroll::adjust_for_surface(frame, toolkit, height, &mut data.wheel_axes);
                     // (What a wheel's notch became, for `Reply::Frames`.)
                     if matches!(frame.source, Some(smithay::backend::input::AxisSource::Wheel | smithay::backend::input::AxisSource::WheelTilt))
                         && let Some((n, _)) = data.last_wheel.as_mut()
@@ -185,6 +195,8 @@ impl<BackendData: Backend> PointerTarget<AnvilState<BackendData>> for PointerFoc
         self.inner_pointer_target().frame(seat, data)
     }
     fn leave(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, serial: Serial, time: InputTime) {
+        // A fraction of a wheel turn belongs to the surface that received it.
+        data.wheel_axes = Default::default();
         self.inner_pointer_target().leave(seat, data, serial, time)
     }
     fn gesture_swipe_begin(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, event: &GestureSwipeBeginEvent) {
@@ -236,7 +248,28 @@ impl<BackendData: Backend> KeyboardTarget<AnvilState<BackendData>> for KeyboardF
         }
     }
     fn key(&self, seat: &Seat<AnvilState<BackendData>>, data: &mut AnvilState<BackendData>, key: KeysymHandle<'_>, state: KeyState, serial: Serial, time: InputTime) {
+        if state == KeyState::Pressed
+            && let Self::Popup(popup) = self
+            && let Some(client) = popup.wl_surface().client()
+        {
+            data.menus.press(client.id(), serial);
+        }
         if let Some(target) = self.inner_keyboard_target() {
+            // Only the final recipient of a forwarded command press gets
+            // its modifiers. The keyboard event itself stays unchanged.
+            if state == KeyState::Pressed
+                && data.keymap.command_held()
+                && !data.keymap.captured()
+                && let Self::Window(window) = self
+                && !key.modified_sym().is_modifier_key()
+                && let Some(code) = key.raw_code().raw().checked_sub(8)
+                && data.keymap.is_held(&[code])
+                && window.alive()
+                && matches!(WindowElement(window.clone()).app_id().as_str(), "olo.terminal" | "olo.rex")
+                && let Some(surface) = window.wl_surface()
+            {
+                crate::chord::cancel::terminal_command(&surface, serial.into(), code, data.keymap.chord_now(0));
+            }
             target.key(seat, data, key, state, serial, time)
         }
     }

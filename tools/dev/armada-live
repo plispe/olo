@@ -21,9 +21,9 @@ they should be tested live with claude/codex/agy".
                                                      cases made for it (no daemon, no harness)
 
   run's options: --bin DIR   olo-armadad and oa already built there (no build)
-                 --carried   the static daemon a release carries, as the tree built it
-                             (`jato build -p olo-armada`): what a host runs
-                 --no-slot   build without the host's `build` slot
+                 --carried   the static daemon and oa from a release build
+                 --build-slot
+                             ask the host for its Armada build slot before compiling
                  --keep      leave its daemon and folders running, for a look (end it after)
                  --keep-bin  keep its copy of olo-armadad and oa (`bin`) once it ends, for a
                              failure to run again by hand (removed otherwise: 117 MiB a run)
@@ -33,9 +33,10 @@ they should be tested live with claude/codex/agy".
                              road gives by its file), not all four
 
 What it holds to:
-- Its own daemon, built from the tree (a dev build, in the host's `build` slot), with its
-  state, socket and runtime folder in the run's folder: never this host's daemon, its
-  socket or its state. It has no Token Manager and asks none (a daemon whose state folder
+- The run builds its own daemon with `tools/dev/dev-build -p olo-armadad`.
+  Only --build-slot asks the host daemon for a build slot. The test daemon
+  keeps its state, socket and runtime folder in the run's folder.
+  It has no Token Manager and asks none (a daemon whose state folder
   isn't the account's own never reaches the account's pool: HACKING, "A daemon that isn't
   the account's own has no Token Manager"), and the tool calls neither `oa pool` nor `oa
   provider`. The pool's road for the cases' Claude Code is the account's settings, below,
@@ -137,6 +138,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import shlex
 import signal
@@ -147,6 +149,7 @@ import threading
 import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+BUILD_APP = "tools/dev/dev-build -p olo-armada"
 ROOT = pathlib.Path("/var/tmp/olo-armada-live")
 HOME = pathlib.Path.home()
 SCRATCH = HOME / ".cache/olo-armada-live"
@@ -448,19 +451,25 @@ def case(*harnesses, probe=False, asks_model=True, makes_lead=False):
 # --- the run: its daemon, its agents, its folders ---------------------------------------
 
 
+def dev_bin():
+    return runpy.run_path(REPO / "tools/dev/dev-build")["bin_dir"]()
+
+
 def built(cmd, log, slot, env):
-    """`cmd` run in the tree, its output in `log`, in a build slot of this computer's daemon
-    (`oa slot exec build`) where `slot`; ended in words where it fails, or where it never
-    ran because the slot wasn't had, in the slot's own words (`oa`'s, all `log` holds then:
-    the command marks that it started, as its first act under the slot)."""
+    """Return the directory dev-build reported. The marker distinguishes
+    a slot refusal from a compiler error when the host limits concurrent builds."""
     started = log.with_name(log.name + ".started")
     started.unlink(missing_ok=True)
     if slot:
         cmd = ["oa", "slot", "exec", "build", "--", "sh", "-c", ': > "$0" && exec "$@"', str(started), *cmd]
-    with open(log, "w") as out:
-        r = subprocess.run(cmd, cwd=REPO, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=3600)
+    with open(log, "wb") as out:
+        r = subprocess.run(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=out, timeout=3600)
+        out.write(r.stdout)
     if r.returncode == 0:
-        return
+        lines = r.stdout.splitlines()
+        if not lines or not os.path.isabs(lines[-1]):
+            raise SystemExit(f"armada-live: dev-build didn't report its output directory. See {log}")
+        return pathlib.Path(os.fsdecode(lines[-1]))
     if slot and not started.exists():
         said = " ".join(log.read_text(errors="replace").split()) or f"`oa slot exec` ended {r.returncode}, saying nothing"
         raise SystemExit(f"armada-live: it could not take a build slot, so nothing was built: {said}")
@@ -520,6 +529,9 @@ class Run:
             HOME=str(HOME),
             OLO_ARMADA_STATE_DIR=str(self.state),
             OLO_ARMADA_SOCK=str(self.sock),
+            REX_SERVER=f"unix://{self.runtime}/no-rex-server.sock",
+            REX_SERVER_SOCKET=str(self.runtime / "no-rex-server.sock"),
+            OLO_REX_AGENTS_DIR=str(self.runtime / "rex-agents"),
             OLO_ARMADA_TEMP_ROOT=str(self.temp),
             XDG_RUNTIME_DIR=str(self.runtime),
         )
@@ -527,22 +539,29 @@ class Run:
 
     def build(self, bin_dir, slot):
         self.bin.mkdir(parents=True, exist_ok=True)
+        programs = ("olo-armadad", "oa")
         if bin_dir is None:
             # (What it is built from, said in its last line: its copy is removed as it ends.)
             head, changed = tree_now(REPO)
             self.built_from = f"its daemon built from {REPO} at commit {head}" + (f", {changed} files there changed from it" if changed else ", nothing changed from it")
         else:
-            made = time.strftime("%m-%d %H:%M", time.localtime(min((pathlib.Path(bin_dir) / exe).stat().st_mtime for exe in ("olo-armadad", "oa"))))
+            bin_dir = pathlib.Path(bin_dir)
+            made = time.strftime("%m-%d %H:%M", time.localtime(min((bin_dir / exe).stat().st_mtime for exe in programs)))
             self.built_from = f"its daemon given in {bin_dir} (made {made}), not built by this run"
         (self.dir / "built-from.txt").write_text(self.built_from + "\n")
         if bin_dir is None:
-            cmd, slot = ["nice", "-n", "10", "jato", "build", "-p", "olo-armadad"], slot and shutil.which("oa")
+            if slot and not shutil.which("oa"):
+                raise SystemExit("armada-live: --build-slot requires oa on PATH")
+            cmd = ["nice", "-n", "10", str(REPO / "tools/dev/dev-build"), "-p", "olo-armadad"]
             say(f"building olo-armadad and oa ({' '.join(cmd)}{', in a build slot' if slot else ''})")
-            built(cmd, self.dir / "build.log", slot, dict(os.environ, CARGO_BUILD_JOBS="24"))
-            bin_dir = REPO / "target/debug"
-        for exe in ("olo-armadad", "oa"):
+            env = os.environ.copy()
+            env.setdefault("CARGO_BUILD_JOBS", "24")
+            bin_dir = built(cmd, self.dir / "build.log", slot, env)
+        for exe in programs:
+            if not (bin_dir / exe).is_file():
+                raise SystemExit(f"armada-live: {exe} is missing from {bin_dir}")
             # (A copy of the run's own, so a build meanwhile changes nothing under it.)
-            subprocess.run(["cp", "--reflink=auto", str(pathlib.Path(bin_dir) / exe), str(self.bin / exe)], check=True)
+            subprocess.run(["cp", "--reflink=auto", bin_dir / exe, self.bin / exe], check=True)
 
     def start_daemon(self, trace, home_read_only=False):
         """Its daemon, started under `strace -f` writing `trace`: every file its processes
@@ -1699,6 +1718,41 @@ def trust_own_repository(c):
     return "answered; at its prompt"
 
 
+@contextlib.contextmanager
+def app_desktop(name, *options):
+    """Keep this case's display, menu sockets and cleanup in the same private folder."""
+    paths = runpy.run_path(REPO / "tools/dev/tsession-paths")
+    root = paths["check_root"](name)
+    desks, _ = paths["paths"](os.getuid(), root)
+    home, rt = pathlib.Path(root) / "app-home", pathlib.Path(root) / "app-rt"
+    # Only the app gets this run's agent and pool settings.
+    plain = {k: v for k, v in os.environ.items() if k not in POOL_VARS and not k.startswith(("OLO_ARMADA_", "OLO_POOL"))}
+    plain["TSESSION_DIR"] = root
+
+    def ts(*args, timeout=120, check=False):
+        return subprocess.run([sys.executable, str(REPO / "tools/dev/tsession"), *args], env=plain, capture_output=True, text=True, timeout=timeout, check=check)
+
+    try:
+        home.mkdir()
+        rt.mkdir(mode=0o700)
+        started = ts("start", name, *options, "--home", str(home), "--owner", str(os.getpid()))
+        if started.returncode:
+            raise Failed(f"its test desktop didn't start: {started.stderr.strip()[-300:]}")
+        said = json.loads((pathlib.Path(desks) / name / "env.json").read_text())
+        yield ts, home, rt, said
+    finally:
+        stopped = ts("stop", name)
+        if stopped.returncode:
+            raise Failed(f"couldn't stop the test desktop in {root}: {stopped.stderr.strip()[-300:]}")
+        shutil.rmtree(root)
+
+
+def start_app_desktop(c, name):
+    stack = contextlib.ExitStack()
+    c.cleanups.append(stack.close)
+    return stack.enter_context(app_desktop(name, "2560x1600"))
+
+
 @case("claude")
 def mark_turns(c):
     """An agent at work, as the app shows it (Ben's request 58: "the status icons for the
@@ -1711,22 +1765,12 @@ def mark_turns(c):
     for the pictures could not be tried, and isn't asked again but by a person."""
     from PIL import Image, ImageChops
 
-    app = REPO / "target/debug/olo-armada"
-    if not (app.exists() and (REPO / "target/debug/olo-app-server").exists()):
-        raise NotTried(f"the app or app_server isn't built in {REPO / 'target/debug'}: jato build -p olo-armada -p app_server")
+    app = dev_bin() / "olo-armada"
+    if not (app.exists() and (app.parent / "olo-app-server").exists()):
+        raise NotTried(f"the app or app_server isn't built in {app.parent}. Run `{BUILD_APP} -p app_server`.")
     h = c.start()
     desk = f"armlive-{os.getuid()}-{os.getpid()}"
-    # (tsession itself with nothing of an agent's or the pool's: the app is given the run's.)
-    plain = {k: v for k, v in os.environ.items() if k not in POOL_VARS and not k.startswith(("OLO_ARMADA_", "OLO_POOL"))}
-    ts = lambda *a: subprocess.run([sys.executable, str(REPO / "tools/dev/tsession"), *a], env=plain, capture_output=True, text=True, timeout=120)
-    home, rt = c.dir / "app-home", c.dir / "app-rt"
-    home.mkdir(exist_ok=True)
-    rt.mkdir(mode=0o700, exist_ok=True)
-    started = ts("start", desk, "2560x1600", "--home", str(home))
-    if started.returncode != 0:
-        raise Failed(f"its test desktop didn't start: {started.stderr.strip()[-300:]}")
-    c.cleanups.append(lambda: (ts("stop", desk), shutil.rmtree(pathlib.Path("/var/tmp/olo-dev") / desk, ignore_errors=True), shutil.rmtree(rt, ignore_errors=True), shutil.rmtree(home, ignore_errors=True)))
-    said = json.loads((pathlib.Path("/var/tmp/olo-dev") / desk / "env.json").read_text())
+    ts, home, rt, said = start_app_desktop(c, desk)
     # (The display by its whole path: the app's runtime folder is the run's, not the
     # desktop's. On the Vault tab: no terminal of the agent's drawn as it writes. A made-up
     # person's, armada-lint's: its pictures, kept, don't carry the account's name.)
@@ -2211,25 +2255,17 @@ def term_copy(c):
     app draws (`OLO_ARMADA_TERM_DUMP`) takes the other client's size, then its own, and at
     the turn's end has the rows and the size of the daemon's screen. Claude Code asked for a
     long answer and no tool; Codex on the mock, its answer as long."""
-    app = REPO / "target/debug/olo-armada"
-    if not (app.exists() and (REPO / "target/debug/olo-app-server").exists()):
-        raise NotTried(f"the app or app_server isn't built in {REPO / 'target/debug'}: jato build -p olo-armada -p app_server")
+    app = dev_bin() / "olo-armada"
+    if not (app.exists() and (app.parent / "olo-app-server").exists()):
+        raise NotTried(f"the app or app_server isn't built in {app.parent}. Run `{BUILD_APP} -p app_server`.")
     numbers = "\n".join(f"{n}. the number {n} written out" for n in range(1, 301))
     h = c.start(script={"turns": [{"work": 4, "say": numbers}]}) if c.harness == "codex" else c.start()
     before = c.run.cursor()
     c.run.type(h, "Without using any tool, write the numbers from one to three hundred in words, one per line, and nothing else.")
     c.run.until(h, lambda a: a["state"].get("kind") == "working" or None, 90, "its turn begun")
     desk = f"armlive-{os.getuid()}-{os.getpid()}"
-    plain = {k: v for k, v in os.environ.items() if k not in POOL_VARS and not k.startswith(("OLO_ARMADA_", "OLO_POOL"))}
-    ts = lambda *a: subprocess.run([sys.executable, str(REPO / "tools/dev/tsession"), *a], env=plain, capture_output=True, text=True, timeout=120)
-    home, rt, dump = c.dir / "app-home", c.dir / "app-rt", c.dir / "copy.json"
-    home.mkdir(exist_ok=True)
-    rt.mkdir(mode=0o700, exist_ok=True)
-    started = ts("start", desk, "2560x1600", "--home", str(home))
-    if started.returncode != 0:
-        raise Failed(f"its test desktop didn't start: {started.stderr.strip()[-300:]}")
-    c.cleanups.append(lambda: (ts("stop", desk), shutil.rmtree(pathlib.Path("/var/tmp/olo-dev") / desk, ignore_errors=True), shutil.rmtree(rt, ignore_errors=True), shutil.rmtree(home, ignore_errors=True)))
-    said = json.loads((pathlib.Path("/var/tmp/olo-dev") / desk / "env.json").read_text())
+    ts, home, rt, said = start_app_desktop(c, desk)
+    dump = c.dir / "copy.json"
     ts("run", desk, f"HOME={home}", f"XDG_RUNTIME_DIR={rt}", "USER=dana", "LOGNAME=dana", f"WAYLAND_DISPLAY={said['XDG_RUNTIME_DIR']}/{said['WAYLAND_DISPLAY']}", f"OLO_ARMADA_STATE_DIR={c.run.state}", f"OLO_ARMADA_SOCK={c.run.sock}", f"OLO_ARMADA_TERM_DUMP={dump}", str(app), "--agent", h)
 
     def copy():
@@ -3642,7 +3678,7 @@ def full_permissions_asked(c):
         raise Failed(f"its box raised for a person though its hook was asked ({len(allowed)} allow, its words the {box.get('words_from')!r}): {box.get('summary')!r} ({made()})")
     no = [e for e in auto_answered(c, h, before) if (e.get("payload") or {}).get("answer") == "no" and (e.get("payload") or {}).get("kept_prompt")]
     if not allowed and not no:
-        raise NotTried(f"Claude Code asked no one of the command its ask rule names: no box kept, and its hook not asked; the rule not honoured with Full Permissions ({made()})")
+        raise NotTried(f"Claude Code asked no one of the command its ask rule names: no box kept, and its hook not asked; the rule not honored with Full Permissions ({made()})")
     if not allowed:
         raise Failed(f"Auto Approve's No told {len(no)} times with no allow of its hook's: {no[0]['summary'][:120]}")
     if len(allowed) != 1 or KEPT not in json.dumps(allowed[0].get("payload") or {}):
@@ -6137,11 +6173,8 @@ class PersonsApp:
     """The person's app in its session ([`persons_app`]): its window, what it shows (its
     tree, as an agent of the desktop reads it), a click in it and a picture of it."""
 
-    def __init__(self, tsession, name, home, rt):
-        self.tsession, self.name, self.home, self.rt = tsession, name, home, rt
-
-    def ts(self, *args):
-        return subprocess.run([*self.tsession, *args], capture_output=True, text=True, timeout=120)
+    def __init__(self, ts, name, home, rt):
+        self.ts, self.name, self.home, self.rt = ts, name, home, rt
 
     def window(self):
         listed = json.loads(self.ts("ipc", self.name, json.dumps({"type": "list_windows"})).stdout or "{}").get("windows", [])
@@ -6192,11 +6225,26 @@ class PersonsApp:
         w = self.window()
         env = dict(kv.split(b"=", 1) for kv in pathlib.Path(f"/proc/{w['pid']}/environ").read_bytes().split(b"\0") if b"=" in kv)
         home = pathlib.Path(os.fsdecode(env.get(b"HOME", b"")))
-        cfg = env.get(b"XDG_CONFIG_HOME")
-        dirs = (pathlib.Path(os.fsdecode(cfg)) if cfg else home / ".config") / "user-dirs.dirs"
-        said = re.search(r'^XDG_DOWNLOAD_DIR="?([^"\n]+)"?', dirs.read_text(), re.M) if dirs.is_file() else None
-        named = pathlib.Path(said.group(1).replace("$HOME", str(home))) if said else None
-        return named if named and named.is_dir() else home / "Downloads"
+        cfg = pathlib.Path(os.fsdecode(env.get(b"XDG_CONFIG_HOME", b"")))
+        dirs = (cfg if cfg.is_absolute() else home / ".config") / "user-dirs.dirs"
+        # Match olo_xdg::user_dir_in. An unreadable, oversized or invalid
+        # UTF-8 file leaves Downloads in its usual place.
+        fallback = home / "Downloads"
+        try:
+            if not dirs.is_file():
+                return fallback
+            limit = 128 * 1024
+            with os.fdopen(os.open(dirs, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                raw = f.read(limit + 1)
+            if len(raw) > limit:
+                return fallback
+            key = "XDG_DOWNLOAD_DIR="
+            value = next((line[len(key):] for line in map(str.strip, raw.decode().split("\n")) if line.startswith(key)), "")
+            value = value.strip().strip('"')
+            named = home / value[5:].lstrip("/") if value.startswith("$HOME") else pathlib.Path(value)
+            return named if named.is_absolute() and named != home and named.is_dir() else fallback
+        except (OSError, UnicodeDecodeError):
+            return fallback
 
 
 @contextlib.contextmanager
@@ -6208,26 +6256,18 @@ def persons_app(c):
     project the run is in now (`run.tree`), as the state an in-place upgrade hands over
     says it (`OLO_RESTORE`): left to itself it shows the first, the run's, and a case in a
     project of its own found its pin missing ("0 pins")."""
-    app = REPO / "target" / "debug" / "olo-armada"
+    app = dev_bin() / "olo-armada"
     if not app.exists():
-        raise Failed(f"the app isn't built here ({app}): `jato build -p olo-armada`")
-    tsession = ["/usr/bin/python3", str(REPO / "tools" / "dev" / "tsession")]
+        raise Failed(f"the app isn't built here ({app}). Run `{BUILD_APP}`.")
     name = f"al-pin-{os.getpid()}"
-    home, rt = c.dir / "app-home", c.dir / "app-rt"
-    home.mkdir(parents=True, exist_ok=True)
-    rt.mkdir(mode=0o700, exist_ok=True)
-    subprocess.run([*tsession, "start", name, "1400x900", "--scale", "2", "--light", "--home", str(home), "--owner", str(os.getpid())], capture_output=True, text=True, timeout=120, check=True)
-    try:
+    with app_desktop(name, "1400x900", "--scale", "2", "--light") as (ts, home, rt, said):
         # (As a person made up for it, as armada-lint runs it: the run's People, its events
         # and any picture of the session carry no account's name. The display by its whole
         # path: the app's runtime folder, where its sockets go, is the run's.)
-        said = json.loads((pathlib.Path("/var/tmp/olo-dev") / name / "env.json").read_text())
         restore = c.dir / "app-restore.json"
         restore.write_text(json.dumps({"host_id": "local", "tree_id": c.run.tree, "agent_handle": None, "tab": "pins", "sidebar_width": None, "sidebar_collapsed": False}))
-        subprocess.run(
-            [*tsession, "run", name, f"HOME={home}", f"XDG_RUNTIME_DIR={rt}", "USER=dana", "LOGNAME=dana", f"WAYLAND_DISPLAY={said['XDG_RUNTIME_DIR']}/{said['WAYLAND_DISPLAY']}", f"OLO_ARMADA_STATE_DIR={c.run.state}", f"OLO_ARMADA_SOCK={c.run.sock}", f"OLO_RESTORE={restore}", str(app), "--tab", "pins"],
-            capture_output=True,
-            text=True,
+        ts(
+            "run", name, f"HOME={home}", f"XDG_RUNTIME_DIR={rt}", "USER=dana", "LOGNAME=dana", f"WAYLAND_DISPLAY={said['XDG_RUNTIME_DIR']}/{said['WAYLAND_DISPLAY']}", f"OLO_ARMADA_STATE_DIR={c.run.state}", f"OLO_ARMADA_SOCK={c.run.sock}", f"OLO_RESTORE={restore}", str(app), "--tab", "pins",
             timeout=60,
             check=True,
         )
@@ -6237,9 +6277,7 @@ def persons_app(c):
             time.sleep(0.5)
         if "nobody is connected" in c.run.oa("who", c.run.tree):
             raise Failed("the app never came to the run's daemon (90 s)")
-        yield PersonsApp(tsession, name, home, rt)
-    finally:
-        subprocess.run([*tsession, "stop", name], capture_output=True, text=True, timeout=60)
+        yield PersonsApp(ts, name, home, rt)
 
 
 def removes_its_pin(name):
@@ -7632,17 +7670,14 @@ def board_dismiss_told(c):
 # --- the command ------------------------------------------------------------------------
 
 
-def carried_bin(root):
-    """The static (musl) daemon and `oa` a release carries, as tree `root` built them
-    (`jato build -p olo-armada`): what a host runs, whose libc differs from a build's own
-    (a glibc build's `Metadata::created()` gives a time, the static one's never did).
-    Refused in words where they aren't built."""
+def carried_bin(target):
+    """Find the static musl daemon and oa that olo-armada carries to a host."""
     arch = os.uname().machine
     triple = f"{arch}-unknown-linux-musl"
-    at = pathlib.Path(root) / "target/armadad" / triple / triple / "release"
+    at = target / "armadad" / triple / triple / "release"
     missing = [exe for exe in ("olo-armadad", "oa") if not (at / exe).is_file()]
     if missing:
-        raise SystemExit(f"armada-live: the static daemon a release carries isn't built here ({', '.join(missing)} not in {at}): `jato build -p olo-armada` builds it")
+        raise SystemExit(f"armada-live: --carried needs a release build ({', '.join(missing)} missing in {at}). Use --bin DIR for a separate build.")
     return str(at)
 
 
@@ -7675,6 +7710,8 @@ def run_cases(args):
             break
         except FileExistsError:
             continue
+    else:
+        raise SystemExit("armada-live: all 99 run names for this second are taken")
     say(f"armada-live {name}: {len(wanted)} cases; records in {run.dir}")
     if any(n in wanted and "claude" in hs and args.harness in (None, "claude") for n, hs, _, _ in CASES):
         run.claude_way = ClaudeWay()
@@ -7689,7 +7726,7 @@ def run_cases(args):
         (run.dir / "began").write_text(f"{time.time()}\n")
         if args.carried and args.bin:
             raise SystemExit("armada-live: --carried is the tree's static daemon's --bin: give one of them")
-        run.build(carried_bin(REPO) if args.carried else args.bin, slot=not args.no_slot)
+        run.build(carried_bin(dev_bin().parent) if args.carried else args.bin, slot=args.build_slot)
         # (The daemon alone first: nothing of its may change the account's HOME.)
         (written, unplaced), refused, others = run.daemon_alone()
         (run.dir / "daemon-alone.txt").write_text(
@@ -8063,7 +8100,7 @@ def self_test_kept(scratch):
         ("(i) kept", [("working", None, [], []), ("waiting_approval", "hook", [], []), ("waiting_approval", "hook", [allow(5033)], []), ("waiting_approval", "hook", [no], []), ("working", None, [], ["after.txt"]), ("idle", None, [idle], [])], [called, told], "PASS", "its hook asked and allowed after its countdown, 5.0 s, its box kept all the same"),
         ("(ii) run 1208-230332", [("working", None, [], []), ("waiting_approval", "hook", [], []), ("working", None, [allow(5033)], ["kept.txt", "after.txt"]), ("idle", None, [idle], [])], [called], "PASS", "with Full Permissions, Claude Code asked of a command; Auto Approve allowed it through its hook after its countdown, 5.0 s; it ran; nobody was raised"),
         ("(ii) allowed early", [("working", None, [], []), ("waiting_approval", "hook", [], []), ("working", None, [allow(3000)], ["kept.txt", "after.txt"]), ("idle", None, [idle], [])], [called], "FAIL", "Auto Approve's allow given 3.00 s after its call, before its countdown (5 s"),
-        ("(iii) asked no one", [("working", None, [], []), ("working", None, [], ["kept.txt", "after.txt"]), ("idle", None, [idle], [])], [], "NOT-TRIED", "no box kept, and its hook not asked; the rule not honoured with Full Permissions (kept.txt made)"),
+        ("(iii) asked no one", [("working", None, [], []), ("working", None, [], ["kept.txt", "after.txt"]), ("idle", None, [idle], [])], [], "NOT-TRIED", "no box kept, and its hook not asked; the rule not honored with Full Permissions (kept.txt made)"),
         ("(iv) a box, no hook", [("working", None, [], []), ("waiting_approval", "hook_silent", [], []), ("waiting_approval", "hook_silent", [needed], [])], [], "NOT-TRIED", "its hook never asked of it"),
     ]
     for n, (name, steps, transcript, verdict, words) in enumerate(ways):
@@ -8497,7 +8534,7 @@ def self_test_tidy(scratch):
         ends = {}
         for keep_bin in (False, True):
             before = set(ROOT.iterdir())
-            args = types.SimpleNamespace(long_sizes=None, times=1, cases=["codex-trusts-own-folder"], harness="codex", keep=False, keep_bin=keep_bin, carried=False, bin=str(given), no_slot=True)
+            args = types.SimpleNamespace(long_sizes=None, times=1, cases=["codex-trusts-own-folder"], harness="codex", keep=False, keep_bin=keep_bin, carried=False, bin=str(given), build_slot=False)
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
                     run_cases(args)
@@ -8721,17 +8758,17 @@ def self_test():
         failed += not ok
         others += 1
         # `--carried`: the tree's static daemon, refused in words where it isn't built.
-        tree = scratch / "carried"
+        target = scratch / "carried" / "target"
         try:
-            carried_bin(tree)
+            carried_bin(target)
             refused = None
         except SystemExit as why:
             refused = str(why)
-        made = tree / "target/armadad" / f"{os.uname().machine}-unknown-linux-musl" / f"{os.uname().machine}-unknown-linux-musl" / "release"
+        made = target / "armadad" / f"{os.uname().machine}-unknown-linux-musl" / f"{os.uname().machine}-unknown-linux-musl" / "release"
         made.mkdir(parents=True)
         for exe in ("olo-armadad", "oa"):
             (made / exe).write_text("")
-        ok = bool(refused) and "jato build -p olo-armada" in refused and carried_bin(tree) == str(made)
+        ok = bool(refused) and "--carried needs a release build" in refused and carried_bin(target) == str(made)
         say(f"{'ok  ' if ok else 'FAIL'} --carried: the tree's static daemon where it is built, refused in words where not ({refused})")
         failed += not ok
         others += 1
@@ -8742,7 +8779,15 @@ def self_test():
         # updater off and no other variable, `NO_UPDATER`: dismiss-claude.)
         asked, upserted = [], []
         fake = types.SimpleNamespace(dir=scratch / "f2", scratch=scratch / "f2-scratch", cursor=lambda: 0, claude_way=None, remember=lambda **_: None, oa=lambda *a, **_: asked.append([str(x) for x in a]) or "", rpc=lambda method, params, _person: upserted.append((method, params)) or {}, agent=lambda h: {})
-        given = Case(fake, "claude", "skipped")
+        class ManifestCase(Case):
+            # This checks the manifest without launching an agent. A real
+            # case also checks the repositories its harness can discover.
+            def folder(self, where):
+                path = self.run.scratch / self.name / "work"
+                path.mkdir(parents=True)
+                return path
+
+        given = ManifestCase(fake, "claude", "skipped")
         given.start(**KEPT_START)
         manifest = upserted[-1][1]["manifest"] if upserted and upserted[-1][0] == "agent_upsert" else {}
         flags = manifest.get("flags") or []
@@ -8758,7 +8803,7 @@ def self_test():
         refusals = []
         for harness, kw in (("claude", {}), ("codex", {"full_permissions": True, "script": []}), ("claude", {"full_permissions": True, "flags": [*HARNESSES["claude"]["flags"], "--settings", "{}"]})):
             try:
-                Case(fake, harness, f"refused-{len(refusals)}").start(at_prompt=False, warning_skipped=True, **kw)
+                ManifestCase(fake, harness, f"refused-{len(refusals)}").start(at_prompt=False, warning_skipped=True, **kw)
                 refusals.append(None)
             except Failed as why:
                 refusals.append(str(why))
@@ -8889,12 +8934,16 @@ def main():
     ap = argparse.ArgumentParser(prog="armada-live", description="Olo Agent Armada with the real harnesses (see the head of this file).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
-    r = sub.add_parser("run")
+    r = sub.add_parser("run", description=(
+        "For prebuilt apps, set CARGO_TARGET_DIR to the target directory "
+        "and TSESSION_PROFILE to the profile containing the programs."))
     r.add_argument("--harness", choices=sorted({h for _, hs, _, _ in CASES for h in hs} | {"codex", "agy"}))
-    r.add_argument("--bin")
+    r.add_argument("--bin", metavar="DIR", help="use olo-armadad and oa from DIR without compiling")
     # (The static daemon a release carries, as this tree built it: `--bin` of it.)
-    r.add_argument("--carried", action="store_true")
-    r.add_argument("--no-slot", action="store_true")
+    r.add_argument("--carried", action="store_true", help="use the static binaries from a release build")
+    slots = r.add_mutually_exclusive_group()
+    slots.add_argument("--build-slot", action="store_true", help="ask the host for its Armada build slot before compiling")
+    slots.add_argument("--no-slot", dest="build_slot", action="store_false", default=False, help=argparse.SUPPRESS)
     # (Claude Code's model for the run's cases: what a model does with a message given in
     # the middle of its turn differs by model, Haiku's the default.)
     r.add_argument("--claude-model")

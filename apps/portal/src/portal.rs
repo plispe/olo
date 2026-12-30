@@ -12,6 +12,7 @@
 //! RemoteDesktop (`remote.rs`) shares the sessions: one may share screens
 //! and control the computer.
 
+use olo_kit::words::tr;
 use olo_sync::Mutex;
 use std::{
     collections::HashMap,
@@ -119,7 +120,7 @@ pub(crate) enum Shown {
 pub(crate) type Sessions = Arc<Mutex<HashMap<OwnedObjectPath, Session>>>;
 
 /// Tell Deskbar what is shared now.
-pub(crate) fn publish(sessions: &HashMap<OwnedObjectPath, Session>) {
+pub(crate) fn publish(sessions: &HashMap<OwnedObjectPath, Session>) -> bool {
     let mut shares: Vec<olo_protocol::sharing::Share> = sessions
         .iter()
         .filter(|(_, s)| !s.shares.is_empty() || s.controls != 0)
@@ -138,10 +139,12 @@ pub(crate) fn publish(sessions: &HashMap<OwnedObjectPath, Session>) {
     windows.sort_unstable();
     windows.dedup();
     let state = olo_protocol::SharingState { pid: std::process::id(), shares };
-    if let Err(e) = state.save() {
+    let saved = state.save();
+    if let Err(e) = &saved {
         tracing::warn!("portal: can't say what is shared: {e}");
     }
     tell_shared_windows(windows);
+    saved.is_ok()
 }
 
 /// Tell app_server which windows are shared (the last told, kept: a
@@ -260,12 +263,14 @@ impl Shared {
         };
         let sources: Vec<olo_capture::Source> = picked.iter().map(|s| s.source.clone()).collect();
         let (to_ui, path, running) = (self.to_ui.clone(), session_handle.to_string(), lifetime.clone());
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = ready.clone();
         let started = blocking::unblock(move || {
             sources
                 .into_iter()
                 .map(|source| {
                     let (to_ui, path, running) = (to_ui.clone(), path.clone(), running.clone());
-                    stream::run(source, cursor, move || to_ui(ToUi::Lost(path, running)))
+                    stream::run_when_ready(source, cursor, start.clone(), move || to_ui(ToUi::Lost(path, running)))
                 })
                 .collect::<Result<Vec<_>, String>>()
         })
@@ -295,6 +300,39 @@ impl Shared {
                 (share.node, props)
             })
             .collect();
+        // Publish first, without letting a reader take the first frame.
+        // Close can still cancel the session while the desktop answers.
+        let first = shares.first().ok_or(FAILED)?.stop.clone();
+        let saved = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(s) = sessions.get_mut(&session_handle).filter(|s| s.lifetime.same(&lifetime)) else { return Err(CANCELLED) };
+            s.nodes = shares.iter().zip(&picked).map(|(share, p)| (share.node, shown(p))).collect();
+            s.shares = shares;
+            s.app_name = crate::app_name(&s.app);
+            s.labels = picked.iter().map(|p| p.label.clone()).collect();
+            s.windows = picked.iter().filter(|p| p.window).filter_map(|p| p.key.strip_prefix("window:")?.parse().ok()).collect();
+            s.since = now();
+            s.controls = control;
+            publish(&sessions)
+        };
+        let quiet = if saved { blocking::unblock(olo_kit_base::notify::before_sharing).await } else { Err("sharing status was not saved".into()) };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(s) = sessions.get_mut(&session_handle).filter(|s| s.lifetime.same(&lifetime) && s.shares.first().is_some_and(|share| Arc::ptr_eq(&share.stop, &first))) else {
+                return Err(CANCELLED);
+            };
+            if let Err(error) = quiet {
+                tracing::warn!("portal: can't start sharing: {error}");
+                s.shares.clear();
+                s.nodes.clear();
+                s.windows.clear();
+                s.labels.clear();
+                s.controls = 0;
+                publish(&sessions);
+                return Err(FAILED);
+            }
+            ready.store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut results = HashMap::from([("streams".to_owned(), value(streams))]);
         if remember {
             *self.last.lock().unwrap() = Some((app, Instant::now(), chosen.clone()));
@@ -303,21 +341,6 @@ impl Shared {
                 results.insert("restore_data".into(), restore_data(output));
             }
         }
-        let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get_mut(&session_handle).filter(|s| s.lifetime.same(&lifetime)) {
-            Some(s) => {
-                s.nodes = shares.iter().zip(&picked).map(|(share, p)| (share.node, shown(p))).collect();
-                s.shares = shares;
-                s.app_name = crate::app_name(&s.app);
-                s.labels = picked.iter().map(|p| p.label.clone()).collect();
-                s.windows = picked.iter().filter(|p| p.window).filter_map(|p| p.key.strip_prefix("window:")?.parse().ok()).collect();
-                s.since = now();
-                s.controls = control;
-            }
-            // Closed while the picker was up: the shares stop as they drop.
-            None => return Err(CANCELLED),
-        }
-        publish(&sessions);
         Ok(results)
     }
 
@@ -333,24 +356,7 @@ impl Shared {
         server: &zbus::ObjectServer,
     ) -> Result<Results, u32> {
         let name = crate::app_name(app);
-        let who = if name.is_empty() { "an app".to_owned() } else { name.clone() };
-        let answer = lifetime
-            .ask(server, &handle, &self.to_ui, |reply| {
-                ToUi::Access(crate::access::Ask {
-                    request: handle.to_string(),
-                    parent: parent_window,
-                    title: format!("Allow {who} to control this computer?"),
-                    subtitle: format!("It can use your {} as you do: type, click and move the pointer, until you stop it.", crate::remote::devices_said(control)),
-                    body: "Deskbar shows it while it does, with Stop.".into(),
-                    deny: "Don’t Allow".into(),
-                    grant: "Allow".into(),
-                    icon: String::new(),
-                    choices: Vec::new(),
-                    reply,
-                })
-            })
-            .await
-            .flatten();
+        let answer = lifetime.ask(server, &handle, &self.to_ui, |reply| ToUi::Access(control_question(&name, control, handle.to_string(), parent_window, reply))).await.flatten();
         if answer.is_none() {
             return Err(CANCELLED);
         }
@@ -361,6 +367,24 @@ impl Shared {
         s.controls = control;
         publish(&sessions);
         Ok(Results::new())
+    }
+}
+
+/// The permission dialog for the program called `name` (empty where it
+/// has no name) to use `devices`.
+fn control_question(name: &str, devices: u32, request: String, parent: String, reply: async_channel::Sender<Option<Vec<(String, String)>>>) -> crate::access::Ask {
+    crate::access::Ask {
+        request,
+        parent,
+        title: if name.is_empty() { tr("Allow an app to control this computer?").into() } else { olo_kit::tr!("Allow {} to control this computer?", name) },
+        subtitle: crate::remote::what_it_can_do(devices).into(),
+        body: tr("To stop it, click the sharing icon in Deskbar and choose Stop Remote Control.").into(),
+        deny: tr("Don’t Allow").into(),
+        grant: tr("Allow").into(),
+        remote_control: true,
+        icon: String::new(),
+        choices: Vec::new(),
+        reply,
     }
 }
 
@@ -475,31 +499,36 @@ impl RequestObject {
 }
 
 /// Serve the backend on the session bus (or `address`, a test's), taking
-/// the name; until the connection drops.
-pub fn serve(address: Option<&str>, to_ui: impl Fn(ToUi) + Send + Sync + 'static) -> zbus::Result<zbus::blocking::Connection> {
-    let builder = match address {
+/// the name until the connection drops.
+pub fn serve(address: Option<&str>, to_ui: impl Fn(ToUi) + Send + Sync + 'static, grants: crate::Grants) -> zbus::Result<zbus::blocking::Connection> {
+    let crate::Grants { holds, shortcuts } = grants;
+    let mut builder = match address {
         Some(a) => zbus::blocking::connection::Builder::address(a)?,
         None => zbus::blocking::connection::Builder::session()?,
     };
     let registry = Registry::default();
     let shared = Shared { registry: registry.clone(), sessions: Arc::default(), to_ui: Arc::new(to_ui), last: Arc::default() };
-    // Nothing is shared yet (a file a crashed portal left goes).
-    publish(&HashMap::new());
+    let sessions = shared.sessions.clone();
     let to_ui = shared.to_ui.clone();
     let access = crate::access::Access { to_ui: to_ui.clone() };
     let account = crate::account::Account { to_ui: to_ui.clone() };
     let files = crate::files::FileChooser { to_ui: to_ui.clone() };
     let chooser = crate::chooser::AppChooser { to_ui: to_ui.clone() };
     let wallpaper = crate::wallpaper::Wallpaper { to_ui: to_ui.clone() };
-    let shortcuts = crate::shortcuts::GlobalShortcuts::new(to_ui.clone(), registry.clone());
     let print = crate::print::Print { to_ui: to_ui.clone(), tokens: Arc::default(), next: Default::default() };
     let remote = crate::remote::RemoteDesktop::new(shared.clone());
     let settings = crate::settings::Settings::default();
     let notification = crate::notification::Notification::default();
+    let inhibit = crate::inhibit::Inhibit { registry: registry.clone(), holds: holds.clone() };
+    let saver = crate::inhibit::ScreenSaver(holds.clone());
+    let taken = holds.cookies();
+    for (request, held) in holds.requests() {
+        builder = builder.serve_at(request, held)?;
+    }
     let conn = builder
         .serve_at(PATH, ScreenCast { shared })?
         .serve_at(PATH, remote)?
-        .serve_at(PATH, crate::inhibit::Inhibit(registry.clone()))?
+        .serve_at(PATH, inhibit)?
         .serve_at(PATH, crate::shot::Screenshot)?
         .serve_at(PATH, access)?
         .serve_at(PATH, account)?
@@ -508,24 +537,33 @@ pub fn serve(address: Option<&str>, to_ui: impl Fn(ToUi) + Send + Sync + 'static
         .serve_at(PATH, crate::background::Background)?
         .serve_at(PATH, crate::email::Email)?
         .serve_at(PATH, wallpaper)?
-        .serve_at(PATH, shortcuts)?
         .serve_at(PATH, print)?
         .serve_at(PATH, settings.clone())?
         .serve_at(PATH, notification.clone())?
         .build()?;
-    let saver = crate::inhibit::ScreenSaver::default();
-    crate::inhibit::watch_owners(&conn, saver.clone(), registry)?;
-    crate::settings::follow(conn.clone(), settings);
-    crate::notification::follow(conn.clone(), notification);
+    crate::inhibit::watch_owners(&conn, holds.clone(), registry.clone())?;
+    // A caller can use our unique name as soon as we join the bus.
+    // Watch for departures before accepting or restoring shortcuts.
+    let keys = crate::shortcuts::GlobalShortcuts::new(to_ui, registry, shortcuts);
+    let restored = zbus::block_on(keys.restore(conn.inner()));
+    conn.object_server().at(PATH, keys.clone())?;
     let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
     match conn.request_name_with_flags(NAME, flags)? {
         zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner => {}
         _ => return Err(zbus::Error::NameTaken),
     }
+    // Only the owner can clear a crashed portal's file. A session
+    // may have started while the bus was returning the name reply.
+    publish(&sessions.lock().unwrap());
+    crate::settings::follow(conn.clone(), settings);
+    crate::notification::follow(conn.clone(), notification);
     // Wake locks the older way, unless something else has it.
     if let Err(e) = crate::inhibit::serve_screensaver(&conn, saver) {
         tracing::info!("portal: not serving org.freedesktop.ScreenSaver: {e}");
+        holds.end_programs(&taken);
     }
+    holds.resume(conn.inner(), taken);
+    keys.resume(conn.inner(), restored);
     Ok(conn)
 }
 
@@ -543,6 +581,33 @@ pub fn end(conn: &zbus::blocking::Connection, session: &str, expected: Option<Li
 #[cfg(test)]
 mod tests {
     use super::*;
+    use olo_protocol::remote::{KEYBOARD, POINTER, TOUCHSCREEN};
+
+    /// The permission dialog names the devices asked for and no other,
+    /// and in every language it sends the person to the command that
+    /// Deskbar's menu has.
+    #[test]
+    fn control_is_asked_about_in_the_persons_language() {
+        let asked = |name: &str, devices| control_question(name, devices, String::new(), String::new(), async_channel::bounded(1).0);
+        crate::test_language::in_language("de", || {
+            assert_eq!(asked("Studio", KEYBOARD).title, "Studio erlauben, diesen Computer zu steuern?");
+            assert_eq!(asked("", KEYBOARD).title, "Einer App erlauben, diesen Computer zu steuern?");
+            for devices in 1..=(KEYBOARD | POINTER | TOUCHSCREEN) {
+                let says = asked("Studio", devices).subtitle;
+                for (device, does) in [(KEYBOARD, "tippen"), (POINTER, "den Zeiger bewegen"), (POINTER, "klicken"), (TOUCHSCREEN, "den Bildschirm berühren")] {
+                    assert_eq!(says.contains(does), devices & device != 0, "{devices}: {says}");
+                }
+            }
+            for language in &olo_kit::words::LANGUAGES {
+                olo_kit::words::set(language.code);
+                let (says, stop) = (asked("Studio", KEYBOARD).body, tr("Stop Remote Control"));
+                assert!(says.contains(stop), "{}: {says}", language.code);
+                if language.code != "en" {
+                    assert!(stop != "Stop Remote Control" && !says.starts_with("To stop it"), "{} has it in English: {says}", language.code);
+                }
+            }
+        });
+    }
 
     #[test]
     fn restore_data_comes_back() {

@@ -37,6 +37,9 @@ use serde_json::{Value, json};
 
 use crate::{links::parse_localhost_url, settings::HostBridgePolicy};
 
+#[cfg(test)]
+pub(crate) static TEST_OPEN: std::sync::OnceLock<Box<dyn Fn(&Target) -> std::io::Result<()> + Send + Sync>> = std::sync::OnceLock::new();
+
 // (A coding agent the skill is put for, and how the skill stands for one
 // on a host: the Host page's, which Preferences draws too.)
 pub use olo_rex_panels::records::{Agent, SkillFor};
@@ -68,22 +71,27 @@ pub fn ensure_local_bin_dir() -> Option<PathBuf> {
             }
         }
     }
-    let write_if_changed = |name: &str, body: &str, exec: bool| {
+    let write_if_changed = |name: &str, body: &str, exec: bool| -> std::io::Result<()> {
         let path = dir.join(name);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(body) {
-            let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
-            if std::fs::write(&tmp, body).is_ok() {
+            let tmp = dir.join(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+            let install = || {
+                std::fs::write(&tmp, body)?;
                 if exec {
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
                 }
-                let _ = std::fs::rename(&tmp, &path);
-            }
+                std::fs::rename(&tmp, &path)
+            };
+            install().inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
         } else if exec {
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         }
+        Ok(())
     };
-    write_if_changed("olo", SKILL_OLO, true);
-    write_if_changed("olo.lua", SKILL_LUA, false);
+    // The shell leaves stdin alone on invalid switches. Lua must know to reject them.
+    let ready = write_if_changed("olo.lua", SKILL_LUA, false).and_then(|()| write_if_changed("olo", SKILL_OLO, true)).is_ok();
     // Olo's helper beside it: `olo agent` asks this computer's agents
     // service through it (`bridge_olo.sh`), as on any host.
     if let Some(helper) = crate::activity_watch::local_helper_path() {
@@ -100,7 +108,8 @@ pub fn ensure_local_bin_dir() -> Option<PathBuf> {
     // person's own HOME: one of them repointed `~/.local/bin/olo` at its folder on a host that
     // thirty agents were using `olo` on, and stopping it would have left the link hanging,
     // 2026-11-26.)
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|home| dir.starts_with(home)) {
+    // Keep a working launcher if either half of the new command failed.
+    if ready && let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|home| dir.starts_with(home)) {
         let local_bin = home.join(".local/bin");
         let link = local_bin.join("olo");
         let target = dir.join("olo");
@@ -203,59 +212,153 @@ pub struct OpCarry {
     /// The host's path for each file the command writes, and where it
     /// is written here.
     pub outputs: Vec<(String, PathBuf)>,
+    writes_output: bool,
     pub dir: PathBuf,
+    _files: Option<OpFiles>,
+}
+
+/// Own only the directory this request created. The caller can cancel
+/// the task while op waits for Passwords to answer.
+struct OpFiles(PathBuf);
+
+impl Drop for OpFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// `op`'s flags that read a file, and those that write one.
 const OP_READS: [&str; 4] = ["i", "in-file", "template", "env-file"];
 const OP_WRITES: [&str; 2] = ["o", "out-file"];
+/// Switches and optional recipes never consume the next argument (apps/op's Args::parse).
+const OP_STANDALONE: &[&str] = &[
+    "reveal",
+    "otp",
+    "force",
+    "f",
+    "no-newline",
+    "n",
+    "no-masking",
+    "raw",
+    "help",
+    "h",
+    "version",
+    "v",
+    "debug",
+    "no-color",
+    "iso-timestamps",
+    "cache",
+    "include-archive",
+    "all",
+    "favorite",
+    "long",
+    "dry-run",
+    "archive",
+    "no-warning",
+    "strict",
+    "generate-password",
+    "ssh-generate-key",
+];
 
 impl OpCarry {
     pub fn of(args: &[String], payload: &Value, dir: PathBuf) -> Result<OpCarry, String> {
         use base64::Engine as _;
         let decode = |b64: &str| base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|e| format!("a file sent oddly: {e}"));
-        // (Any `run` before `--`, which flags' values may stand before:
-        // `olo-op` refuses it exactly too, knowing its own flags.)
-        if args.iter().take_while(|a| *a != "--").any(|a| a == "run") {
-            return Err("`op run` isn't carried to the Olo desktop: its command would run there. Run the command here with the values from `olo op read` or `olo op inject`.".into());
-        }
-        let stdin = match payload.get("stdin").and_then(Value::as_str) {
-            Some(b64) => Some(decode(b64)?),
-            None => None,
-        };
         let files = payload.get("files").and_then(Value::as_object);
-        let (mut out, mut outputs, mut made) = (Vec::with_capacity(args.len()), Vec::new(), false);
-        let mut it = args.iter().peekable();
+        let mut out = Vec::with_capacity(args.len());
+        let mut paths = Vec::new();
+        let (mut last_input, mut last_template) = (None, None);
+        let mut words = Vec::new();
+        let (mut help, mut strict) = (false, false);
+        let mut it = args.iter();
         while let Some(a) = it.next() {
-            let flag = a.strip_prefix("--").or_else(|| a.strip_prefix('-').filter(|f| !f.is_empty()));
-            let (name, attached) = match flag.map(|f| f.split_once('=').map_or((f, None), |(k, v)| (k, Some(v)))) {
-                Some((name, attached)) if OP_READS.contains(&name) || OP_WRITES.contains(&name) => (name, attached),
-                _ => {
-                    out.push(a.clone());
-                    continue;
-                }
-            };
-            let Some(value) = attached.map(str::to_owned).or_else(|| it.next().cloned()) else {
-                return Err(format!("{a} needs a file"));
-            };
-            if !made {
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
-                made = true;
+            if a == "--" {
+                out.push(Some(a.clone()));
+                out.extend(it.cloned().map(Some));
+                break;
             }
-            let here = dir.join(format!("{}-{}", if OP_READS.contains(&name) { "in" } else { "out" }, out.len()));
+            let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-').filter(|f| !f.is_empty())) else {
+                if words.is_empty() && a == "run" {
+                    return Err("`op run` isn't carried to the Olo desktop: its command would run there. Run the command here with the values from `olo op read` or `olo op inject`.".into());
+                }
+                words.push(a.as_str());
+                out.push(Some(a.clone()));
+                continue;
+            };
+            let (name, attached) = flag.split_once('=').map_or((flag, None), |(k, v)| (k, Some(v)));
+            if matches!(name, "config" | "encoding" | "session") {
+                return Err(format!("Olo's op does not support --{name}."));
+            }
+            if OP_STANDALONE.contains(&name) {
+                if matches!(name, "help" | "h") {
+                    help = attached.is_none_or(|v| v.eq_ignore_ascii_case("true"));
+                } else if name == "strict" {
+                    strict = attached.is_none_or(|v| v.eq_ignore_ascii_case("true"));
+                }
+                out.push(Some(a.clone()));
+                continue;
+            }
+            // A value can itself look like a file option or the end of options.
+            let value = attached.or_else(|| it.next().map(String::as_str));
+            if !OP_READS.contains(&name) && !OP_WRITES.contains(&name) {
+                // Only the host file gets the requested mode. Leave invalid modes
+                // for op to diagnose on commands that use them.
+                if name == "file-mode" && value.is_some_and(|v| u32::from_str_radix(v.trim_start_matches("0o"), 8).is_ok_and(|mode| mode <= 0o777)) {
+                    out.push(Some("--file-mode=0600".into()));
+                } else {
+                    out.push(Some(a.clone()));
+                    if attached.is_none()
+                        && let Some(value) = value
+                    {
+                        out.push(Some(value.to_owned()));
+                    }
+                }
+                continue;
+            }
+            // Wait for the final spelling of each input flag before
+            // asking for the host's copy. Keep the argument position.
+            let index = out.len();
+            match name {
+                "i" | "in-file" => last_input = Some(index),
+                "template" => last_template = Some(index),
+                _ => {}
+            }
+            paths.push((index, name, value));
+            out.push(None);
+        }
+        let skip_files = help || matches!(words.as_slice(), [] | ["help"]) || (strict && words.as_slice() == ["inject"]);
+        let stdin = if skip_files { None } else { payload.get("stdin").and_then(Value::as_str).map(decode).transpose()? };
+        let (mut outputs, mut folder) = (Vec::new(), None);
+        for (index, name, value) in paths {
+            if skip_files || (matches!(name, "i" | "in-file") && last_input != Some(index)) || (name == "template" && last_template != Some(index)) {
+                continue;
+            }
+            let Some(value) = value else {
+                return Err(format!("--{name} needs a file name"));
+            };
+            if value.is_empty() {
+                out[index] = Some(format!("--{name}="));
+                continue;
+            }
+            if folder.is_none() {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+                folder = Some(OpFiles(dir.clone()));
+            }
+            let here = dir.join(format!("{}-{index}", if OP_READS.contains(&name) { "in" } else { "out" }));
             if OP_READS.contains(&name) {
-                let b64 = files.and_then(|f| f.get(&value)).and_then(Value::as_str).ok_or_else(|| format!("the host's file {value} wasn't sent with the request"))?;
+                let b64 = files.and_then(|f| f.get(value)).and_then(Value::as_str).ok_or_else(|| format!("the host's file {value} wasn't sent with the request"))?;
                 use std::os::unix::fs::OpenOptionsExt;
                 let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&here).map_err(|e| e.to_string())?;
                 std::io::Write::write_all(&mut f, &decode(b64)?).map_err(|e| e.to_string())?;
             } else {
-                outputs.push((value, here.clone()));
+                outputs.push((value.to_owned(), here.clone()));
             }
-            out.push(format!("--{name}={}", here.display()));
+            out[index] = Some(format!("--{name}={}", here.display()));
         }
-        Ok(OpCarry { args: out, stdin, outputs, dir })
+        // Only these commands call Output::claim, and only the last -o wins.
+        let writes_output = !skip_files && matches!(words.as_slice(), ["inject"] | ["read", _] | ["document", "get", _] | ["item", "template", "get", _]);
+        Ok(OpCarry { args: out.into_iter().flatten().collect(), stdin, outputs, writes_output, dir, _files: folder })
     }
 }
 
@@ -415,29 +518,44 @@ async fn run_op(op: &Path, carry: &OpCarry, host_label: &str) -> BridgeResponse 
     if carry.dir.is_dir() {
         command.current_dir(&carry.dir);
     }
-    command.stdin(if carry.stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    command.kill_on_drop(true).stdin(if carry.stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return BridgeResponse::err(format!("failed to invoke olo-op: {e}")),
     };
-    if let (Some(input), Some(mut pipe)) = (&carry.stdin, child.stdin.take()) {
-        let input = input.clone();
-        tokio::spawn(async move {
-            let _ = pipe.write_all(&input).await;
-        });
-    }
-    let o = match child.wait_with_output().await {
+    let pipe = child.stdin.take();
+    let send = async move {
+        if let (Some(input), Some(mut pipe)) = (&carry.stdin, pipe) {
+            let _ = pipe.write_all(input).await;
+        }
+    };
+    let (output, ()) = tokio::join!(child.wait_with_output(), send);
+    let o = match output {
         Ok(o) => o,
         Err(e) => return BridgeResponse::err(format!("failed to invoke olo-op: {e}")),
     };
-    let mut carried: Vec<Carried> = carry.outputs.iter().filter_map(|(to, here)| Some(Carried { path: to.clone(), to: Some(to.clone()), stdout: false, bytes: std::fs::read(here).ok()? })).collect();
-    let stdout = match String::from_utf8(o.stdout) {
+    let mut carried = Vec::new();
+    let mut stdout = match String::from_utf8(o.stdout) {
         Ok(text) => Some(text),
         Err(e) => {
             carried.push(Carried { path: "stdout".into(), to: None, stdout: true, bytes: e.into_bytes() });
             None
         }
     };
+    if o.status.success()
+        && carry.writes_output
+        && let Some((to, here)) = carry.outputs.last()
+    {
+        let bytes = match std::fs::read(here) {
+            Ok(bytes) => bytes,
+            Err(e) => return BridgeResponse::err(format!("{}{to}: {e}\n", String::from_utf8_lossy(&o.stderr))),
+        };
+        // read and inject print the path they wrote. Never search arbitrary output for paths.
+        if stdout.as_deref().and_then(|s| s.strip_suffix('\n')) == Some(here.to_string_lossy().as_ref()) {
+            stdout = Some(format!("{to}\n"));
+        }
+        carried.push(Carried { path: to.clone(), to: Some(to.clone()), stdout: false, bytes });
+    }
     BridgeResponse { ok: o.status.success(), stdout, stderr: Some(String::from_utf8_lossy(&o.stderr).into_owned()), data: Some(json!({ "code": o.status.code() })), carried }
 }
 
@@ -500,10 +618,32 @@ pub async fn handle_bridge_request(
             if !policy.allow_open_url {
                 return BridgeResponse::refused(format!("Olo Bridge: URL opening is disabled for host '{host_label}' (see Preferences ▸ Olo Rex Client)"));
             }
-            let Some(target) = req.args.first().cloned() else {
-                return BridgeResponse::err("missing URL/path argument");
+            let [target] = req.args.as_slice() else { return BridgeResponse::err("expected one URL or file path") };
+            if target.contains('\0') || target.trim().is_empty() {
+                return BridgeResponse::err("expected a URL or an absolute file path");
+            }
+            // The host sends its files as absolute paths. A relative name
+            // here would open a file in the desktop client's working folder.
+            let opened = if crate::links::is_file_url(target) || target.starts_with('/') {
+                let path = match resolve_desktop_path(target) {
+                    Ok(path) => path,
+                    Err(e) => return BridgeResponse::err(e),
+                };
+                open_target(Target::Path(path), target.clone()).await
+            } else {
+                let valid = target.trim() == target
+                    && !target.chars().any(char::is_control)
+                    && url::Url::parse(target).is_ok_and(|parsed| match parsed.scheme() {
+                        "http" | "https" | "mailto" => olo_kit::links::Policy::WebAndMail.allows(target),
+                        "file" | "rex" => false,
+                        _ => target.contains("://"),
+                    });
+                if !valid {
+                    return BridgeResponse::err("expected a URL or an absolute file path");
+                }
+                open_remote_pane_url_with_autoforward(target, policy.allow_localhost_autoforward, Some(forward_localhost)).await
             };
-            match open_url_with_autoforward(&target, policy.allow_localhost_autoforward, Some(forward_localhost)).await {
+            match opened {
                 Ok(opened) => BridgeResponse { ok: true, stdout: Some(format!("Opened {opened}\n")), stderr: None, data: Some(json!({ "opened": opened })), carried: Vec::new() },
                 Err(e) => BridgeResponse::err(e),
             }
@@ -520,14 +660,10 @@ pub async fn handle_bridge_request(
             };
             let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
             let dir = runtime.join(format!("olo-rex-op-{}", uuid::Uuid::new_v4().simple()));
-            let carry = match OpCarry::of(&req.args, &req.payload, dir) {
-                Ok(c) => c,
-                Err(e) => return BridgeResponse::err(format!("Olo Bridge: {e}")),
-            };
-            let answer = run_op(&op_bin, &carry, host_label).await;
-            // (Its folder, with what the host sent, gone with the run.)
-            let _ = std::fs::remove_dir_all(&carry.dir);
-            answer
+            match OpCarry::of(&req.args, &req.payload, dir) {
+                Ok(carry) => run_op(&op_bin, &carry, host_label).await,
+                Err(e) => BridgeResponse::err(format!("Olo Bridge: {e}")),
+            }
         }
         "screen" => {
             if !policy.allow_agent_screens {
@@ -598,36 +734,42 @@ fn bridge_screen_command(screen_bin: &std::path::Path, args: &[String]) -> tokio
     cmd
 }
 
-/// Resolve a desktop path given by a remote agent (`rex://local/…`, `file://…`,
-/// `~/…`, or `/…`) into an absolute local [`PathBuf`] on this desktop.
+fn bridge_rex_path(raw: &str) -> Result<olo_kit_base::tracker::RexPath, String> {
+    let invalid = || "invalid rex:// URI".to_owned();
+    // Tracker accepts links as typed. A request must identify an exact
+    // file, so reject bytes that would decode to a replacement character.
+    let decoded = crate::links::percent_decode_bytes_strict(raw).ok_or_else(invalid)?;
+    if raw.trim() != raw || raw.chars().any(char::is_control) || decoded.contains(&0) || std::str::from_utf8(&decoded).is_err() {
+        return Err(invalid());
+    }
+    let path = olo_kit_base::tracker::RexPath::parse(raw).filter(|path| !path.host.trim().is_empty()).ok_or_else(invalid)?;
+    if path.is_local() && (path.path == "~" || path.path.starts_with("~/")) && olo_xdg::home_dir().is_none() {
+        return Err("the desktop home folder is unavailable".into());
+    }
+    Ok(path)
+}
+
+/// Resolve an exact desktop filename or a local file or Rex URI.
 pub fn resolve_desktop_path(raw: &str) -> Result<PathBuf, String> {
-    let t = raw.trim();
-    if t.is_empty() {
-        return Err("missing desktop path or `rex://local/…` URI".into());
+    if raw.contains('\0') || raw.trim().is_empty() {
+        return Err("expected a desktop file path".into());
     }
-    if t.starts_with(olo_kit_base::tracker::REX_SCHEME) {
-        let rp = olo_kit_base::tracker::RexPath::parse(t).ok_or_else(|| format!("invalid rex:// URI: {t}"))?;
-        return rp.local_path().ok_or_else(|| format!("`{t}` is on host `{}` — `olo get` / `olo ls` access files on this desktop (`rex://local/…`)", rp.host));
+    if raw.starts_with(olo_kit_base::tracker::REX_SCHEME) {
+        let rp = bridge_rex_path(raw)?;
+        return rp.local_path().ok_or_else(|| format!("Use a rex://local/ path to read desktop files. This path is on {}.", rp.host));
     }
-    if let Some(rest) = t.strip_prefix("file://") {
-        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
-        if path_part.starts_with('/') {
-            let decoded = olo_kit_base::tracker::RexPath::parse(&format!("rex://local{path_part}")).and_then(|r| r.local_path());
-            return decoded.ok_or_else(|| format!("invalid file:// URI: {t}"));
-        }
-        return Err(format!("invalid file:// URI: {t}"));
+    if crate::links::is_file_url(raw) {
+        let (_, path) = crate::links::parse_file_url(raw).filter(|(host, _)| crate::links::is_local_hostname(host)).ok_or("expected a local file URI")?;
+        return Ok(PathBuf::from(path));
     }
-    if t == "~" {
-        return Ok(std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")));
+    if raw == "~" || raw.starts_with("~/") {
+        let home = olo_xdg::home_dir().ok_or("the desktop home folder is unavailable")?;
+        return Ok(home.join(raw[1..].trim_start_matches('/')));
     }
-    if let Some(rest) = t.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
-        return Ok(home.join(rest));
+    if raw.starts_with('/') {
+        return Ok(PathBuf::from(raw));
     }
-    if t.starts_with('/') {
-        return Ok(PathBuf::from(t));
-    }
-    Err(format!("expected a `rex://local/…` URI or absolute path on the desktop, got `{t}`"))
+    Err(format!("expected a `rex://local/…` URI or absolute path on the desktop, got `{raw}`"))
 }
 
 async fn handle_get_local_file(host_label: &str, policy: &HostBridgePolicy, args: &[String]) -> BridgeResponse {
@@ -672,8 +814,11 @@ async fn handle_get_local_file(host_label: &str, policy: &HostBridgePolicy, args
     };
     if meta.is_dir() {
         let mut resp = list_desktop_dir(&path, false, as_json).await;
-        if resp.ok && !as_json {
-            let uri = olo_kit_base::tracker::RexPath::local(&path).to_uri();
+        if resp.ok
+            && !as_json
+            && let Some(local) = olo_kit_base::tracker::RexPath::local(&path)
+        {
+            let uri = local.to_uri();
             let note = format!("\n(Directory on desktop: run `olo get {uri}/<name>` to fetch a file, or `olo ls {uri}` to list.)\n");
             resp.stdout.get_or_insert_default().push_str(&note);
         }
@@ -685,11 +830,14 @@ async fn handle_get_local_file(host_label: &str, policy: &HostBridgePolicy, args
     if meta.len() > FILE_MOST {
         return BridgeResponse::err(format!("olo get: {} is {} bytes (exceeds the {} MiB bridge limit; use `olo sync --to-host` for large files)", path.display(), meta.len(), FILE_MOST >> 20));
     }
+    let Some(abs) = path.to_str() else {
+        return BridgeResponse::err("olo get: the desktop path isn't valid UTF-8");
+    };
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(e) => return BridgeResponse::err(format!("olo get: couldn't read {}: {e}", path.display())),
     };
-    let abs = path.to_string_lossy().into_owned();
+    let abs = abs.to_owned();
     let size = bytes.len();
     let stdout = if as_json { format!("{}\n", json!({ "ok": true, "kind": "file", "path": abs, "size": size })) } else { format!("{abs}\n") };
     BridgeResponse { ok: true, stdout: Some(stdout), stderr: None, data: Some(json!({ "kind": "file", "size": size })), carried: vec![Carried { path: abs, to: dest, stdout: false, bytes }] }
@@ -719,31 +867,38 @@ async fn handle_ls_local_dir(host_label: &str, policy: &HostBridgePolicy, args: 
 }
 
 async fn list_desktop_dir(path: &Path, show_all: bool, as_json: bool) -> BridgeResponse {
+    let Some(directory) = olo_kit_base::tracker::RexPath::local(path) else {
+        return BridgeResponse::err("olo ls: this desktop folder cannot be named by a rex://local URI");
+    };
     let mut rd = match tokio::fs::read_dir(path).await {
         Ok(r) => r,
         Err(e) => return BridgeResponse::err(format!("olo ls: {}: {e}", path.display())),
     };
     let mut rows: Vec<(bool, String, u64, String)> = Vec::new();
-    while let Ok(Some(ent)) = rd.next_entry().await {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if !show_all && name.starts_with('.') {
+    let mut omitted_names = 0;
+    while rows.len() + omitted_names < 500 {
+        let ent = match rd.next_entry().await {
+            Ok(Some(ent)) => ent,
+            Ok(None) => break,
+            Err(e) => return BridgeResponse::err(format!("olo ls: {}: {e}", path.display())),
+        };
+        if !show_all && ent.file_name().as_encoded_bytes().starts_with(b".") {
             continue;
         }
         let full = ent.path();
+        let Some(local) = olo_kit_base::tracker::RexPath::local(&full) else {
+            omitted_names += 1;
+            continue;
+        };
         let meta = tokio::fs::metadata(&full).await.ok();
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let size = if is_dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) };
-        let uri = olo_kit_base::tracker::RexPath::local(&full).to_uri();
-        rows.push((is_dir, name, size, uri));
-        if rows.len() >= 500 {
-            break;
-        }
+        rows.push((is_dir, local.file_name().to_owned(), size, local.to_uri()));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     if as_json {
         let items: Vec<Value> = rows.iter().map(|(is_dir, name, size, uri)| json!({ "name": name, "kind": if *is_dir { "dir" } else { "file" }, "size": size, "uri": uri })).collect();
-        let dir_uri = olo_kit_base::tracker::RexPath::local(path).to_uri();
-        let out = format!("{}\n", json!({ "ok": true, "kind": "dir", "uri": dir_uri, "entries": items }));
+        let out = format!("{}\n", json!({ "ok": true, "kind": "dir", "uri": directory.to_uri(), "entries": items, "omitted_names": omitted_names }));
         return BridgeResponse { ok: true, stdout: Some(out), stderr: None, data: Some(json!({ "kind": "dir", "count": rows.len() })), carried: Vec::new() };
     }
     let mut out = String::new();
@@ -754,7 +909,12 @@ async fn list_desktop_dir(path: &Path, show_all: bool, as_json: bool) -> BridgeR
             out.push_str(&format!("-  {:>10}  {uri}\n", size));
         }
     }
-    BridgeResponse { ok: true, stdout: Some(out), stderr: None, data: Some(json!({ "kind": "dir", "count": rows.len() })), carried: Vec::new() }
+    let stderr = match omitted_names {
+        0 => None,
+        1 => Some("Skipped one name that cannot be written as a UTF-8 rex://local URI.\n".into()),
+        n => Some(format!("Skipped {n} names that cannot be written as UTF-8 rex://local URIs.\n")),
+    };
+    BridgeResponse { ok: true, stdout: Some(out), stderr, data: Some(json!({ "kind": "dir", "count": rows.len() })), carried: Vec::new() }
 }
 
 /// An `olo-screen look NAME [PATH]` from a host: its arguments without
@@ -821,7 +981,15 @@ async fn open_with_autoforward(raw: &str, autoforward: bool, forward_localhost: 
         raw.to_owned()
     };
 
-    let parsed = target(&final_target);
+    open_target(target(&final_target), final_target).await
+}
+
+async fn open_target(parsed: Target, final_target: String) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(open) = TEST_OPEN.get() {
+        open(&parsed).map_err(|e| e.to_string())?;
+        return Ok(final_target);
+    }
     let target_clone = final_target.clone();
     tokio::task::spawn_blocking(move || olo_xdg::open::open(&parsed)).await.map_err(|e| format!("open task failed: {e}"))?.map_err(|e| format!("failed to open {target_clone}: {e}"))?;
     Ok(final_target)
@@ -972,13 +1140,14 @@ mkdir -p "$SKILL_DIR"
 cat <<'OLO_SKILL_EOF' > "$SKILL_DIR/.SKILL.md.tmp.$$"
 {SKILL}OLO_SKILL_EOF
 mv -f "$SKILL_DIR/.SKILL.md.tmp.$$" "$SKILL_DIR/SKILL.md"
+cat <<'OLO_SKILL_EOF' > "$SKILL_DIR/.olo.lua.tmp.$$"
+{SKILL_LUA}OLO_SKILL_EOF
+[ ! -d "$SKILL_DIR/olo.lua" ]
+mv -f "$SKILL_DIR/.olo.lua.tmp.$$" "$SKILL_DIR/olo.lua"
 cat <<'OLO_SKILL_EOF' > "$SKILL_DIR/.olo.tmp.$$"
 {SKILL_OLO}OLO_SKILL_EOF
 chmod +x "$SKILL_DIR/.olo.tmp.$$"
 mv -f "$SKILL_DIR/.olo.tmp.$$" "$SKILL_DIR/olo"
-cat <<'OLO_SKILL_EOF' > "$SKILL_DIR/.olo.lua.tmp.$$"
-{SKILL_LUA}OLO_SKILL_EOF
-mv -f "$SKILL_DIR/.olo.lua.tmp.$$" "$SKILL_DIR/olo.lua"
 mkdir -p "$HOME/.local/bin"
 if [ ! -e "$HOME/.local/bin/olo" ] || [ -L "$HOME/.local/bin/olo" ]; then
   ln -sf "$SKILL_DIR/olo" "$HOME/.local/bin/olo"
@@ -1055,17 +1224,18 @@ pub fn install_commands_script() -> String {
         r#"set -eu
 DIR="$HOME/{COMMANDS_DIR}"
 mkdir -p "$DIR"
-cat <<'OLO_COMMANDS_EOF' > "$DIR/.olo.tmp.$$"
-{SKILL_OLO}OLO_COMMANDS_EOF
-chmod +x "$DIR/.olo.tmp.$$"
-mv -f "$DIR/.olo.tmp.$$" "$DIR/olo"
 cat <<'OLO_COMMANDS_EOF' > "$DIR/.olo.lua.tmp.$$"
 {SKILL_LUA}OLO_COMMANDS_EOF
+[ ! -d "$DIR/olo.lua" ]
 mv -f "$DIR/.olo.lua.tmp.$$" "$DIR/olo.lua"
 cat <<'OLO_COMMANDS_EOF' > "$DIR/.olo-desktop-command.tmp.$$"
 {SHIM}OLO_COMMANDS_EOF
 chmod +x "$DIR/.olo-desktop-command.tmp.$$"
 mv -f "$DIR/.olo-desktop-command.tmp.$$" "$DIR/olo-desktop-command"
+cat <<'OLO_COMMANDS_EOF' > "$DIR/.olo.tmp.$$"
+{SKILL_OLO}OLO_COMMANDS_EOF
+chmod +x "$DIR/.olo.tmp.$$"
+mv -f "$DIR/.olo.tmp.$$" "$DIR/olo"
 mkdir -p "$HOME/.local/bin"
 if [ ! -e "$HOME/.local/bin/olo" ] || [ -L "$HOME/.local/bin/olo" ]; then
   ln -sf "$DIR/olo" "$HOME/.local/bin/olo"
@@ -1106,10 +1276,38 @@ pub fn open_folder_in_tracker(path: &Path) {
 pub fn open_uri_in_tracker(uri: &str) {
     let target = uri.to_owned();
     let _ = std::thread::Builder::new().name("rex-tracker".into()).spawn(move || {
-        if let Err(e) = olo_kit_base::tracker::open_uri(&target) {
+        if let Err(e) = launch_tracker(&target) {
             tracing::warn!("open {target} in Tracker failed: {e}");
         }
     });
+}
+
+fn launch_tracker(target: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(open) = TEST_OPEN.get() {
+        return open(&Target::Url(target.to_owned()));
+    }
+    olo_kit_base::tracker::open_uri(target)
+}
+
+/// A host waiting for `olo open` needs to know whether Tracker took the request.
+pub(crate) async fn reveal_bridge_uri(target: String) -> BridgeResponse {
+    let mut shown = match bridge_rex_path(&target) {
+        Ok(path) => path,
+        Err(e) => return BridgeResponse::err(e),
+    };
+    let uri = target;
+    let target = if let Some(name) = olo_kit_base::tracker::reveal_name(&shown.host) {
+        shown.host = name.to_owned();
+        shown.to_uri()
+    } else {
+        uri.clone()
+    };
+    match tokio::task::spawn_blocking(move || launch_tracker(&uri)).await {
+        Ok(Ok(())) => BridgeResponse { ok: true, stdout: Some(format!("Opening {target} in Tracker\n")), ..Default::default() },
+        Ok(Err(e)) => BridgeResponse::err(format!("Tracker couldn’t open {target}: {e}")),
+        Err(e) => BridgeResponse::err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1285,11 +1483,296 @@ mod tests {
         assert_eq!(to, "out.json");
         assert!(here.starts_with(&dir) && c.args.contains(&format!("--o={}", here.display())));
     }
+
+    #[test]
+    fn only_the_last_input_option_needs_a_file_from_the_host() {
+        use base64::Engine as _;
+        let scratch = crate::test_dir::new("op-inputs-");
+        for (i, argv) in [
+            &["item", "edit", "ID", "--template=old", "--template", "chosen"][..],
+            &["inject", "--in-file", "old", "-i=chosen"],
+            &["item", "create", "--template=old", "--help"],
+            &["inject", "--strict", "-i", "old"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = scratch.path().join(i.to_string());
+            let payload = json!({"files":{"chosen":base64::engine::general_purpose::STANDARD.encode(b"dummy")}});
+            let carry = OpCarry::of(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &payload, dir.clone()).unwrap();
+            if i < 2 {
+                let copy = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+                assert_eq!(std::fs::read(&copy).unwrap(), b"dummy");
+                assert!(carry.args.iter().any(|a| a.ends_with(copy.to_str().unwrap())));
+            } else {
+                assert!(!dir.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canceling_a_forwarded_op_stops_its_helper_and_removes_its_inputs() {
+        use tokio::{io::AsyncReadExt as _, time::timeout};
+
+        // Run this test binary as the waiting helper. Its private socket
+        // closes when the helper exits, even if it never got an answer.
+        if std::env::var("OLO_REX_REMOTE_HOST").as_deref() == Ok("waiting-op-fixture") {
+            let mut peer = tokio::net::UnixStream::connect("../ready").await.unwrap();
+            let _ = timeout(Duration::from_secs(10), peer.read(&mut [0])).await;
+            return;
+        }
+        let scratch = crate::test_dir::with_limit("op-cancel-", 99);
+        let listener = tokio::net::UnixListener::bind(scratch.path().join("ready")).unwrap();
+        let dir = scratch.path().join("input");
+        let mut carry = OpCarry::of(&["inject".into(), "-i".into(), "from".into()], &json!({"files":{"from":"e30="}}), dir.clone()).unwrap();
+        carry.args = vec!["--exact".into(), "bridge::tests::canceling_a_forwarded_op_stops_its_helper_and_removes_its_inputs".into()];
+        let task = tokio::spawn(async move { run_op(&std::env::current_exe().unwrap(), &carry, "waiting-op-fixture").await });
+        let (mut peer, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let closed = matches!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await, Ok(Ok(0)));
+        drop(peer);
+        assert_eq!((closed, dir.exists()), (true, false));
+    }
+
+    #[test]
+    fn op_only_carries_files_named_by_options() {
+        let scratch = crate::test_dir::new("op-flags-");
+        let carry = |args: &[&str]| OpCarry::of(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &Value::Null, scratch.path().join("carry"));
+        for args in [&["inject", "--", "-i", "from", "--out-file=to"][..], &["--account", "-i", "inject", "--vault", "--template"], &["--account", "--file-mode=0200", "inject", "--", "-o"]] {
+            let c = carry(args).unwrap();
+            assert_eq!(c.args, args);
+            assert!(c.outputs.is_empty());
+        }
+        for flag in ["--strict=false", "-f", "--no-warning", "--generate-password", "--ssh-generate-key"] {
+            assert!(carry(&["inject", flag, "-i", "missing"]).is_err(), "{flag}");
+        }
+        assert!(carry(&["--account", "--", "run", "--", "id"]).is_err());
+        assert!(carry(&["inject", "--file-mode=888"]).unwrap().args.contains(&"--file-mode=888".into()));
+    }
+
+    #[tokio::test]
+    async fn op_carries_only_the_final_output_in_a_readable_private_file() {
+        if !crate::test_isolated::here(op_carries_only_the_final_output_in_a_readable_private_file) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = crate::test_dir::new("op-draft-");
+        let op = scratch.path().join("op");
+        // Like op, set the requested mode while the writer still has the file open.
+        std::fs::write(
+            &op,
+            r#"#!/bin/sh
+set -eu
+mode=600
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --file-mode) shift; mode=$1 ;;
+        --file-mode=*) mode=${1#*=} ;;
+        --o=*|--out-file=*) file=${1#*=} ;;
+    esac
+    shift
+done
+{ chmod "$mode" "$file"; printf 'payload'; } > "$file"
+printf '%s\n' "$file"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (i, args) in
+            [vec!["inject", "-o", "result", "--file-mode=0200"], vec!["read", "REF", "-o", "ignored", "--file-mode", "000", "--out-file=result", "--file-mode", "+644"]].into_iter().enumerate()
+        {
+            let c = OpCarry::of(&args.into_iter().map(String::from).collect::<Vec<_>>(), &Value::Null, scratch.path().join(i.to_string())).unwrap();
+            let r = run_op(&op, &c, "test").await;
+            assert!(r.ok, "{r:?}");
+            assert_eq!(r.carried.len(), 1, "{r:?}");
+            assert_eq!(r.carried[0].to.as_deref(), Some("result"));
+            assert_eq!(r.carried[0].bytes, b"payload");
+            assert_eq!(r.stdout.as_deref(), Some("result\n"));
+            assert_eq!(std::fs::metadata(&c.outputs.last().unwrap().1).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn op_reports_a_missing_output_only_when_the_command_writes_one() {
+        let scratch = crate::test_dir::new("op-missing-");
+        for (command, expected) in [("inject", false), ("read REF -h=false", false), ("document get ID", false), ("item template get login", false), ("inject -h", true), ("item list", true)] {
+            let args = format!("{command} -o result").split_whitespace().map(String::from).collect::<Vec<_>>();
+            let c = OpCarry::of(&args, &Value::Null, scratch.path().join("carry")).unwrap();
+            let r = run_op(Path::new("/bin/true"), &c, "test").await;
+            assert_eq!(r.ok, expected, "{command}: {r:?}");
+            if !expected {
+                assert!(r.stderr.unwrap().contains("result"));
+            }
+            let failure = run_op(Path::new("/bin/false"), &c, "test").await;
+            assert_eq!(failure.data.unwrap()["code"], 1);
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "../../../crates/rex/tests/scratch/mod.rs"]
+mod bridge_scratch;
+
+#[cfg(test)]
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod bridge_invocation;
 
 #[cfg(test)]
 mod present_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_local_bridge_update_keeps_the_working_launcher() {
+        let test = "bridge::present_tests::a_failed_local_bridge_update_keeps_the_working_launcher";
+        let invocation = bridge_invocation::Invocation { marker: "OLO_BRIDGE_INSTALL_TEST", test, args: &["--exact", test] };
+        if invocation.is_child() {
+            let _ = ensure_local_bin_dir();
+            return;
+        }
+        let scratch = crate::test_dir::new("bridge-install-");
+        let home = scratch.path();
+        let installed = home.join("state/olo/rex/bin");
+        let launcher = home.join(".local/bin/olo");
+        let previous = home.join(".local/share/olo/rex-commands/olo");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        std::fs::write(&previous, "previous").unwrap();
+        symlink(&previous, &launcher).unwrap();
+        let install = || {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear().env("HOME", home).env("XDG_STATE_HOME", home.join("state")).env("PATH", home).env(crate::activity_watch::LOCAL_HELPER_ENV, &previous).current_dir(home);
+            invocation.prepare(&mut cmd);
+            async move {
+                let out = tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::from(cmd).kill_on_drop(true).output()).await.unwrap().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+        };
+        for name in ["olo.lua", "olo"] {
+            let blocked = installed.join(name);
+            std::fs::create_dir_all(&blocked).unwrap();
+            install().await;
+            assert_eq!(std::fs::read_link(&launcher).unwrap(), previous, "{name}");
+            std::fs::remove_dir(blocked).unwrap();
+        }
+        install().await;
+        assert_eq!(std::fs::read_link(&launcher).unwrap(), installed.join("olo"));
+        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), SKILL_OLO);
+        assert_eq!(std::fs::read_to_string(installed.join("olo.lua")).unwrap(), SKILL_LUA);
+    }
+
+    // Run the shipped scripts on a private server. Only this test
+    // answers olo.op. No Passwords service or personal session is used.
+    #[tokio::test]
+    async fn desktop_requests_keep_the_sender_when_rex_has_several_sessions() -> bridge_scratch::Result {
+        use olo_rex_client::{ControlEvent, KeymapAction};
+        use tokio::time::timeout;
+
+        let Some(server) = bridge_scratch::Scratch::start().await? else { return Ok(()) };
+        let old_client = "client:11111111-1111-7111-8111-111111111112";
+        let stream = tokio::net::UnixStream::connect(&server.sock).await?;
+        let identity = olo_rex_client::ClientIdentity::olo_rex(Some(old_client.into()));
+        let (desktop, mut events) = olo_rex_client::ControlClient::connect_unix(stream, identity).await?;
+        let actions = [KeymapAction { name: "olo.op".into(), kind: Some("client".into()), args: Some(json!({"type":"object"})), ..Default::default() }];
+        desktop.client_keymap(&actions, &[], &[]).await?;
+        let (first, _, _) = server.session(&desktop, "First").await?;
+        let (second, _, block) = server.session(&desktop, "Second").await?;
+        desktop.session_attach(&first).await?;
+        desktop.session_attach(&second).await?;
+        let (send, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let client = desktop.clone();
+        let _answers = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let ControlEvent::ClientPerformRequested(req) = event.event else { continue };
+                let id = req.call_id.clone();
+                let refused = req.args.as_ref().is_some_and(|a| a["args"] == json!(["inject", "--strict"]));
+                send.send(req).unwrap();
+                let reply = if refused { json!({"ok":false,"data":{"code":69}}) } else { json!({"ok":true,"stdout":"test desktop"}) };
+                client.client_reply_ok(&id, reply).await.unwrap();
+            }
+        });
+
+        let dir = &server.dir;
+        std::fs::write(dir.join("olo"), SKILL_OLO)?;
+        std::fs::write(dir.join("olo.lua"), SKILL_LUA)?;
+        if let Some(rex) = std::env::var_os("OLO_REX_TEST_BIN") {
+            symlink(rex, dir.join("rex"))?;
+        }
+        let op = |bid: &str, sid: Option<&str>, client: Option<&str>, args: &[&str]| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg(dir.join("olo"))
+                .arg("op")
+                .args(args)
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", dir.display()))
+                .env("HOME", dir.join("home"))
+                .env("XDG_RUNTIME_DIR", dir.join("run"))
+                .env("TMPDIR", dir.join("tmp"))
+                .env("REX_SERVER", format!("unix://{}", server.sock.display()))
+                .env("REX_SERVER_SOCKET", &server.sock)
+                .env("REX_BLOCK", bid)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            if let Some(sid) = sid {
+                cmd.env("REX_SESSION", sid);
+            }
+            if let Some(client) = client {
+                cmd.env("REX_CLIENT", client);
+            }
+            async move { timeout(Duration::from_secs(8), cmd.output()).await.expect("the private bridge didn't answer").unwrap() }
+        };
+        let run = |bid: &str, sid: Option<&str>, client: Option<&str>| op(bid, sid, client, &["--version"]);
+        let stale = "block:11111111-1111-7111-8111-111111111111";
+        for (bid, sid) in [(stale, None), (block.as_str(), Some(second.as_str()))] {
+            let out = run(bid, None, None).await;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let request = calls.try_recv().unwrap();
+            assert_eq!(request.requester.principal.kind, "peer");
+            assert_eq!((request.session_id.as_deref(), request.block_id.as_deref()), (sid, Some(bid)));
+        }
+        assert_eq!(run(&block, Some(&first), None).await.status.code(), Some(69));
+        let unavailable = run(&block, None, Some(old_client)).await;
+        assert_eq!(unavailable.status.code(), Some(69), "{}", String::from_utf8_lossy(&unavailable.stderr));
+        assert!(calls.try_recv().is_err(), "an old desktop ID matched another desktop’s label");
+        // Only this fixture's desktop receives these requests. A file
+        // that the command will not read need not exist on the host.
+        std::fs::write(dir.join("chosen"), b"dummy")?;
+        for (args, carries) in [
+            (&["inject", "-i", "missing", "--help"][..], false),
+            (&["item", "edit", "ID", "--template=missing", "-h"], false),
+            (&["item", "create", "--template", "missing", "--template=chosen"], true),
+            (&["inject", "-i=missing", "--in-file", "chosen", "--strict=false"], true),
+            (&["--vault", "--help", "item", "create", "--template=chosen"], true),
+        ] {
+            let out = op(&block, None, None, args).await;
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let sent = calls.try_recv()?.args.unwrap();
+            assert_eq!(sent.get("files").cloned(), carries.then(|| json!({"chosen":"ZHVtbXk="})), "{args:?}");
+            assert!(!sent.to_string().contains("missing"), "{sent}");
+        }
+        // A refusal lets the host use its own op, even with --strict.
+        let denied = op(&block, None, None, &["inject", "-i", "missing", "--strict"]).await;
+        assert_eq!(denied.status.code(), Some(69));
+        assert!(calls.try_recv()?.args.unwrap().get("files").is_none());
+        for (args, option) in [(&["--session=fixture"][..], "--session"), (&["--encoding", "fixture"], "--encoding"), (&["--config"], "--config")] {
+            let out = op(&block, None, None, args).await;
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(error.contains(option) && error.contains("support") && !error.contains("fixture"), "{error}");
+            assert!(calls.try_recv().is_err());
+        }
+        let (other, _events) = server.connect().await?;
+        other.client_keymap(&actions, &[], &[]).await?;
+        other.session_attach(&second).await?;
+        assert_eq!(run(stale, None, None).await.status.code(), Some(69));
+        assert_eq!(run(&block, None, None).await.status.code(), Some(69));
+        assert!(calls.try_recv().is_err());
+        let out = run(&block, None, Some(desktop.client_id().unwrap())).await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(calls.try_recv()?.session_id, Some(second));
+        Ok(())
+    }
 
     /// The Host window says how the skill stands for each coding agent
     /// from what the host's own shell answers: asked here, in a scratch
@@ -1298,6 +1781,9 @@ mod present_tests {
     /// read: Ben, 2026-12-01.)
     #[test]
     fn the_skill_is_asked_about_for_each_agent_on_a_host() {
+        if !crate::test_isolated::here(the_skill_is_asked_about_for_each_agent_on_a_host) {
+            return;
+        }
         use SkillFor::*;
         let scratch = crate::test_dir::new("agents-");
         let home = scratch.path().to_owned();
@@ -1349,6 +1835,9 @@ mod present_tests {
     /// in a scratch home. The shims of before are seen and taken off.
     #[test]
     fn a_host_is_asked_what_it_has_and_the_skill_is_what_it_finds() {
+        if !crate::test_isolated::here(a_host_is_asked_what_it_has_and_the_skill_is_what_it_finds) {
+            return;
+        }
         let scratch = crate::test_dir::new("present-");
         let home = scratch.path().to_owned();
         std::fs::create_dir_all(home.join(".local/share/olo-rex-bridge/bin")).unwrap();
@@ -1423,27 +1912,52 @@ mod present_tests {
         let rex = home.join("fake-rex");
         std::fs::write(&rex, "#!/bin/sh\necho \"rex: $*\"\necho \"cmd=$OLO_BRIDGE_CMD argc=$OLO_BRIDGE_ARGC\"\ni=1; while [ $i -le \"$OLO_BRIDGE_ARGC\" ]; do eval \"printf '[%s]\\\\n' \\\"\\$OLO_BRIDGE_ARG_$i\\\"\"; i=$((i + 1)); done\n").unwrap();
         std::fs::set_permissions(&rex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let said = std::process::Command::new(home.join(".claude/skills/olo-rex-bridge/olo"))
-            .args(["screen", "type", "agent", "two words", "it's \"quoted\" $HOME", "", "a\nb"])
-            .env("HOME", &home)
-            .env("OLO_BRIDGE_REX", &rex)
-            .env("TMPDIR", home.join("tmp"))
-            .output()
-            .unwrap();
+        let bridge = |path: &str| {
+            let mut command = std::process::Command::new(home.join(path));
+            command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).env("OLO_BRIDGE_REX", &rex).env("TMPDIR", home.join("tmp")).env("XDG_RUNTIME_DIR", home.join("tmp"));
+            command
+        };
+        for (arg, expected) in [
+            ("notes here ", home.join("notes here ").display().to_string()),
+            ("https://example.org/test?q=a%20b#section", "https://example.org/test?q=a%20b#section".into()),
+            ("mailto:me@example.org", "mailto:me@example.org".into()),
+            ("rex://local/a%20b", "rex://local/a%20b".into()),
+        ] {
+            let asked = bridge(".local/bin/olo").current_dir(&home).args(["open", arg]).output().unwrap();
+            let said = String::from_utf8(asked.stdout).unwrap();
+            assert!(asked.status.success() && said.ends_with(&format!("cmd=open argc=1\n[{expected}]\n")), "{arg:?} became {said:?}");
+        }
+        let said = bridge(".claude/skills/olo-rex-bridge/olo").args(["screen", "type", "agent", "two words", "it's \"quoted\" $HOME", "", "a\nb"]).output().unwrap();
         let lua = home.join(".claude/skills/olo-rex-bridge/olo.lua");
         assert_eq!(String::from_utf8_lossy(&said.stdout), format!("rex: --timeout 60s do {}\ncmd=screen argc=6\n[type]\n[agent]\n[two words]\n[it's \"quoted\" $HOME]\n[]\n[a\nb]\n", lua.display()));
         // Running via the `~/.local/bin/olo` symlink resolves symlinks (`readlink -f`) and finds `olo.lua`.
-        let via_path = std::process::Command::new(home.join(".local/bin/olo"))
-            .args(["agent", "watch", "--all", "--since", "0"])
-            .env("HOME", &home)
-            .env("OLO_BRIDGE_REX", &rex)
-            .env("TMPDIR", home.join("tmp"))
-            .output()
-            .unwrap();
+        let via_path = bridge(".local/bin/olo").args(["agent", "watch", "--all", "--since", "0"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&via_path.stdout), format!("rex: --timeout 3660s do {}\ncmd=agent argc=4\n[watch]\n[--all]\n[--since]\n[0]\n", lua.display()));
+        // An old helper accepts a qualified reference but ignores its
+        // host. The wrapper must refuse before it can deliver locally.
+        let helper = home.join("test-link");
+        std::fs::write(&helper, "#!/bin/sh\nif [ \"$2\" = --protocol ]; then echo \"${MODE:-1}\"; else echo \"$2\"; fi\n").unwrap();
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let tell = |reference: &str, mode: &str| bridge(".local/bin/olo").env("OLO_REX_LINK", &helper).env("MODE", mode).args(["agent", "tell", reference, "Hello"]).output().unwrap();
+        let old = tell("rex-agent://other/block:here", "1");
+        assert_eq!(old.status.code(), Some(69));
+        assert!(old.stdout.is_empty());
+        assert_eq!(tell("block:here", "1").stdout, b"tell\n");
+        assert_eq!(tell("rex-agent://other/block:here", "routed-tell").stdout, b"tell\n");
+        let ui = |args: &[&str]| {
+            let out = bridge(".local/bin/olo").arg("ui").args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(ui(&["next", "panel", "--wait"]), format!("rex: --timeout 3660s do {}\ncmd=ui argc=3\n[next]\n[panel]\n[--wait]\n", lua.display()));
+        assert_eq!(ui(&["next", "panel"]), format!("rex: --timeout 60s do {}\ncmd=ui argc=2\n[next]\n[panel]\n", lua.display()));
+        assert_eq!(
+            ui(&["open", "my panel.otalk", "--asset", "assets/a.png=a = b.png"]),
+            format!("rex: --timeout 60s do {}\ncmd=ui argc=4\n[open]\n[my panel.otalk]\n[--asset]\n[assets/a.png=a = b.png]\n", lua.display())
+        );
         // (Every action the skill names is one the app offers, and it
         // names every one the app offers.)
-        let offered: Vec<&str> = crate::keymap::bridge_catalog().iter().map(|a| a.id).collect();
+        let offered: Vec<&str> = crate::keymap::all_bridge_commands().iter().map(|a| a.id).collect();
         for action in &offered {
             assert!(SKILL.contains(&format!("rex do {action} ")), "the skill says how to ask for {action}");
         }
@@ -1458,8 +1972,31 @@ mod present_tests {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tools/dev/test_child.rs"]
+mod test_child;
+
+#[cfg(test)]
 mod commands_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_lua_update_keeps_the_previous_commands() {
+        for (dir, script) in [(".claude/skills/olo-rex-bridge", generate_remote_skill_install_script()), (COMMANDS_DIR, install_commands_script())] {
+            let home = crate::test_dir::new("op-install-");
+            let bin = home.path().join(dir);
+            std::fs::create_dir_all(&bin).unwrap();
+            for name in ["olo", "olo-desktop-command", "olo.lua"] {
+                std::fs::write(bin.join(name), "old").unwrap();
+            }
+            let fail = r#"mv() { case "$3" in */olo.lua) exit 23 ;; esac; command mv "$@"; }"#;
+            let result = std::process::Command::new("sh").arg("-c").arg(format!("{fail}\n{script}")).env("HOME", home.path()).env("PATH", "/usr/bin:/bin").output().unwrap();
+            assert_eq!(result.status.code(), Some(23));
+            for name in ["olo", "olo-desktop-command", "olo.lua"] {
+                assert!(std::fs::read(bin.join(name)).unwrap() == b"old", "{dir}/{name}");
+            }
+        }
+    }
 
     /// The desktop commands as a host has them: installed the way they
     /// are over SSH (into a scratch home, its shells' startup files
@@ -1528,6 +2065,9 @@ mod commands_tests {
     /// input's copy" is the caller's, and stays.
     #[test]
     fn a_refused_op_gives_the_hosts_own_its_input() {
+        if !crate::test_isolated::here(a_refused_op_gives_the_hosts_own_its_input) {
+            return;
+        }
         // (A folder of this run's own, made new: never one found there and emptied.)
         let scratch = crate::test_dir::new("shim-in-");
         let dir = scratch.path().to_owned();
@@ -1544,10 +2084,11 @@ mod commands_tests {
         std::fs::write(shims.join("olo.lua"), SKILL_LUA).unwrap();
         std::os::unix::fs::symlink("olo-desktop-command", shims.join("op")).unwrap();
         // (`rex`: says what the desktop would have been sent of the input, and answers REX_STATUS.)
-        // (And waits REX_WAITS seconds first, where it is to be cut off meanwhile.)
+        // For the interruption case stdout is a socket. Tell the test the
+        // request arrived and wait for its reply, however late it comes.
         exec(
             &dir.join("rex"),
-            "#!/bin/sh\nprintf 'sent: ' >> \"$LOG\"; [ -n \"$OLO_BRIDGE_STDIN\" ] && cat \"$OLO_BRIDGE_STDIN\" >> \"$LOG\"; echo >> \"$LOG\"; [ -n \"$REX_WAITS\" ] && sleep \"$REX_WAITS\"; exit ${REX_STATUS:-0}\n",
+            "#!/bin/sh\nprintf 'sent: ' >> \"$LOG\"; [ -n \"$OLO_BRIDGE_STDIN\" ] && cat \"$OLO_BRIDGE_STDIN\" >> \"$LOG\"; echo >> \"$LOG\"; if [ \"$REX_WAITS\" = reply ]; then printf '?'; read -r answer <&1; fi; exit ${REX_STATUS:-0}\n",
         );
         exec(&own.join("op"), "#!/bin/sh\nprintf 'own op %s: ' \"$*\" >> \"$LOG\"; cat >> \"$LOG\"; echo >> \"$LOG\"\n");
         let log = dir.join("log");
@@ -1595,8 +2136,10 @@ mod commands_tests {
         // While the desktop is asked, nothing of the input has a name on disk; and cut off there by a
         // kill no trap sees (all of it at once, as a session that is closed for good), nothing is left
         // and the host's own op isn't run.
-        use std::io::Write as _;
-        use std::os::unix::process::CommandExt as _;
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
         let _ = std::fs::remove_file(&log);
         let stand_in = |args: &[&str]| {
             let mut c = std::process::Command::new(shims.join("op"));
@@ -1614,17 +2157,25 @@ mod commands_tests {
             c
         };
         let logged = || std::fs::read_to_string(&log).unwrap_or_default();
-        let mut cut = stand_in(&["inject"]).env("REX_WAITS", "30").spawn().unwrap();
+        let (mut observer, desktop) = UnixStream::pair().unwrap();
+        observer.set_read_timeout(Some(olo_kit::lint::HANG_GUARD)).unwrap();
+        let mut cut = stand_in(&["inject"]).env("REX_WAITS", "reply").stdout(OwnedFd::from(desktop)).spawn().unwrap();
         cut.stdin.take().unwrap().write_all(template.as_bytes()).unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !logged().contains("sent: user") && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(logged().contains("sent: user"), "the desktop was sent it: {}", logged());
-        assert!(left().is_empty(), "no copy of the input has a name while the desktop is asked: {:?}", left());
-        let killed = std::process::Command::new("kill").args(["-KILL", &format!("-{}", cut.id())]).status().unwrap();
-        assert!(killed.success(), "the run was cut off");
-        assert!(!cut.wait().unwrap().success(), "and ended by that, not by itself");
+        let mut marker = [0];
+        let ready = observer.read_exact(&mut marker);
+        let sent = logged();
+        let during = left();
+        // SAFETY: process_group(0) made our child the group leader. It
+        // has not been reaped, so another process cannot reuse its PID.
+        let killed = unsafe { libc::killpg(cut.id() as libc::pid_t, libc::SIGKILL) };
+        drop(observer);
+        let status = cut.wait().unwrap();
+        ready.expect("the desktop never received the request");
+        assert_eq!(marker, *b"?");
+        assert_eq!(sent, format!("sent: {template}\n"));
+        assert!(during.is_empty(), "no copy of the input has a name while the desktop is asked: {during:?}");
+        assert_eq!(killed, 0, "the run was cut off");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "the run ended by itself");
         assert!(left().is_empty(), "cut off: {:?}", left());
         assert!(!logged().contains("own op"), "and the host's own op isn't run");
 
@@ -1634,11 +2185,7 @@ mod commands_tests {
         let mut look = stand_in(&["item", "get", "Production - DB"]).spawn().unwrap();
         let held_open = look.stdin.take().unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut ended = None;
-        while ended.is_none() && std::time::Instant::now() < until {
-            ended = look.try_wait().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let ended = test_child::wait_until(&mut look, until);
         if ended.is_none() {
             let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{}", look.id())]).status();
             let _ = look.wait();
@@ -1652,6 +2199,37 @@ mod commands_tests {
         inject.stdin.take().unwrap().write_all(template.as_bytes()).unwrap();
         assert!(inject.wait().unwrap().success());
         assert_eq!(logged(), format!("sent: {template}\n"));
+        // An edit reads a JSON template from the pipe unless --template names a file.
+        for (args, expected) in [
+            (&["item", "edit", "ID", "--dry-run"][..], "{}"),
+            (&["item", "edit", "ID", "--template", "file"], ""),
+            (&["item", "edit", "-", "--template=file"], ""),
+            (&["--vault", "--template", "item", "edit", "ID"], "{}"),
+            (&["item", "get", "-"], ""),
+            (&["item", "create", "-"], "{}"),
+            (&["item", "create", "name=x", "-"], ""),
+            (&["item", "delete", "-"], "{}"),
+            (&["document", "rm", "-"], "{}"),
+            (&["inject", "--strict"], ""),
+            (&["inject", "--strict", "--strict=false"], "{}"),
+            (&["inject", "-h"], ""),
+            (&["inject", "-h", "--help=false"], "{}"),
+            // A bad option must leave the pipe untouched, even if the writer keeps it open.
+            (&["inject", "--format", "--force=false"], ""),
+            (&["inject", "--format"], ""),
+            (&["item", "edit", "ID", "--format=invalid"], ""),
+            (&["inject", "--typo", "--force=false"], ""),
+            (&["inject", "--format", "JsOn"], "{}"),
+            (&["inject", "--format=HUMAN"], "{}"),
+            (&["inject", "--account", "--format=invalid"], "{}"),
+            (&["inject", "--", "--typo"], "{}"),
+        ] {
+            std::fs::write(&log, "").unwrap();
+            let mut child = stand_in(args).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(b"{}").unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(logged(), format!("sent: {expected}\n"), "{args:?}");
+        }
         // More than the desktop is sent (1 MiB): the host's own op, given all of it; the desktop isn't asked.
         let _ = std::fs::remove_file(&log);
         let big = "x".repeat(1_200_000);
@@ -1679,11 +2257,67 @@ mod commands_tests {
         assert_eq!(std::fs::read_to_string(&theirs).ok().as_deref(), Some("the caller's own"));
     }
 
+    #[test]
+    fn the_installed_op_alias_gets_the_original_input_and_owns_its_answer() {
+        if !crate::test_isolated::here(the_installed_op_alias_gets_the_original_input_and_owns_its_answer) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let scratch = crate::test_dir::new("op-alias-");
+        let root = scratch.path();
+        let (shims, bin, rex, other) = (root.join("shims"), root.join("bin"), root.join("state/olo/rex/bin"), root.join("other"));
+        for dir in [&shims, &bin, &rex, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let write = |path: PathBuf, script: &str| {
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        write(shims.join("olo-desktop-command"), SHIM);
+        symlink("olo-desktop-command", shims.join("op")).unwrap();
+        write(shims.join("olo"), "#!/bin/sh\necho desktop\n");
+        write(bin.join("olo-op"), "#!/bin/sh\n[ \"${0##*/}\" = op ] || exit 32\necho \"local $*\"\ncat\nexit \"$RESULT\"\n");
+        symlink("olo-op", bin.join("op")).unwrap();
+        symlink(bin.join("olo-op"), rex.join("op")).unwrap();
+        write(other.join("third-party"), "#!/bin/sh\necho other\n");
+        symlink("third-party", other.join("op")).unwrap();
+        let run = |first: &Path, args: &[&str], input: &[u8], status: i32| {
+            let mut child = Command::new(shims.join("op"))
+                .args(args)
+                .env_clear()
+                .env("HOME", root)
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("XDG_RUNTIME_DIR", root)
+                .env("PATH", format!("{}:{}:{}:/usr/bin:/bin", shims.display(), first.display(), bin.display()))
+                .env("REX_SESSION", "session:fixture")
+                .env("RESULT", status.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), input).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert_eq!(result.status.code(), Some(status));
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let read = ["--account", "fixture", "read", "op://test/item/field"];
+        assert_eq!(run(&bin, &read, b"", 69), "local --account fixture read op://test/item/field\n");
+        assert_eq!(run(&rex, &["inject"], b"lines\n\n", 0), "local inject\nlines\n\n");
+        assert_eq!(run(&bin, &["run", "--", "fixture"], b"", 0), "local run -- fixture\n");
+        assert_eq!(run(&other, &read, b"", 0), "desktop\n");
+        assert_eq!(run(&bin, &["item", "get", "fixture"], b"", 0), "desktop\n");
+    }
+
     /// What each command does, with stand-ins for `olo` (what it was
     /// asked, and the status it answers) and for the host's own
     /// commands (what they were given).
     #[test]
     fn each_asks_the_desktop_or_is_the_hosts_own() {
+        if !crate::test_isolated::here(each_asks_the_desktop_or_is_the_hosts_own) {
+            return;
+        }
         let scratch = crate::test_dir::new("shim-");
         let dir = scratch.path().to_owned();
         let (shims, own) = (dir.join("shims"), dir.join("own"));
@@ -1767,6 +2401,29 @@ mod commands_tests {
     }
 
     #[tokio::test]
+    async fn a_desktop_listing_never_points_a_raw_name_at_another_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = crate::test_dir::new("bridge-byte-names-");
+        let dir = scratch.path();
+        let literal = "note\u{fffd}.txt";
+        std::fs::write(dir.join(literal), b"the literal name").unwrap();
+        std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"note\xff.txt")), b"other").unwrap();
+        let allow = HostBridgePolicy { allow_send_files: true, ..Default::default() };
+        let uri = olo_kit_base::tracker::RexPath::local(dir).unwrap().to_uri();
+        let listing = handle_ls_local_dir("dev-box", &allow, &[uri.clone(), "--json".into()]).await;
+        let reply: Value = serde_json::from_str(listing.stdout.as_deref().unwrap()).unwrap();
+        let entries = reply["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["name"], literal);
+        assert_eq!(reply["omitted_names"], 1);
+        let get = handle_get_local_file("dev-box", &allow, &[entries[0]["uri"].as_str().unwrap().into()]).await;
+        assert_eq!(get.carried[0].bytes, b"the literal name");
+        let text = handle_ls_local_dir("dev-box", &allow, &[uri]).await;
+        assert_eq!(text.stdout.unwrap().matches("note%EF%BF%BD.txt").count(), 1);
+        assert!(text.stderr.unwrap().contains("UTF-8"));
+    }
+
+    #[tokio::test]
     async fn olo_get_and_ls_access_local_desktop_files_via_rex_local_uri() {
         let scratch = crate::test_dir::new("bridge-get-test-");
         let dir = scratch.path().to_owned();
@@ -1774,7 +2431,7 @@ mod commands_tests {
         let file = dir.join("my shot.txt");
         std::fs::write(&file, b"hello desktop").unwrap();
 
-        let uri = olo_kit_base::tracker::RexPath::local(&file).to_uri();
+        let uri = olo_kit_base::tracker::RexPath::local(&file).unwrap().to_uri();
         assert!(uri.starts_with("rex://local/"));
         assert!(uri.contains("my%20shot.txt"));
         assert_eq!(resolve_desktop_path(&uri).unwrap(), file);
@@ -1785,13 +2442,27 @@ mod commands_tests {
         assert!(!r_deny.ok);
 
         let allow = HostBridgePolicy { allow_send_files: true, ..Default::default() };
+        std::fs::create_dir(dir.join("sub/inbox")).unwrap();
+        std::os::unix::fs::symlink("sub/inbox", dir.join("desk")).unwrap();
+        std::fs::write(dir.join("sub/my shot.txt"), b"through the link").unwrap();
+        let parent_uri = olo_kit_base::tracker::RexPath::local(&dir).unwrap().join("desk/../my shot.txt").to_uri();
+        let through = handle_get_local_file("dev-box", &allow, &[parent_uri]).await;
+        assert_eq!(through.carried[0].bytes, b"through the link");
+        let spaced = dir.join("my shot.txt ");
+        std::fs::write(&spaced, b"separate file").unwrap();
+        let got = handle_get_local_file("dev-box", &allow, &[spaced.display().to_string()]).await;
+        assert_eq!(got.carried[0].bytes, b"separate file");
+        assert_eq!(resolve_desktop_path("file:///~/notes%20").unwrap(), Path::new("/~/notes "));
+        for invalid in ["file://elsewhere/notes", "file:///broken%2G", "rex://local/broken%00"] {
+            assert!(resolve_desktop_path(invalid).is_err(), "{invalid}");
+        }
         let r_get = handle_get_local_file("dev-box", &allow, &[uri.clone(), "/tmp/dest.txt".into()]).await;
         assert!(r_get.ok, "{:?}", r_get.stderr);
         assert_eq!(r_get.carried.len(), 1);
         assert_eq!(r_get.carried[0].bytes, b"hello desktop");
         assert_eq!(r_get.carried[0].to.as_deref(), Some("/tmp/dest.txt"));
 
-        let dir_uri = olo_kit_base::tracker::RexPath::local(&dir).to_uri();
+        let dir_uri = olo_kit_base::tracker::RexPath::local(&dir).unwrap().to_uri();
         let r_ls = handle_ls_local_dir("dev-box", &allow, &[dir_uri.clone(), "--json".into()]).await;
         assert!(r_ls.ok, "{:?}", r_ls.stderr);
         let ls_out = r_ls.stdout.unwrap_or_default();

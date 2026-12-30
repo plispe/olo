@@ -4,8 +4,7 @@
   damage-check [APP...] [--scales 1,1.5,2] [--keep DIR]
 
 APPs: styled-edit, tracker, terminal (all by default). For each app and
-scale, two headless sessions of their own (release builds: `cargo
-build --release -p app_server -p olo-styled-edit -p olo-tracker -p
+scale, two headless sessions of their own (release builds: `jato dev build --release -p app_server -p olo-styled-edit -p olo-tracker -p
 olo-terminal`), the same fixture home, the same steps: typing, Return,
 the wheel both ways, a selection, the pointer over rows; output
 overwriting a line (a spinner's), a drag and the scrollback in Terminal. In one the app
@@ -23,6 +22,7 @@ failure (an app that never opened).
 import json
 import os
 import random
+import runpy
 import shutil
 import subprocess
 import sys
@@ -158,8 +158,6 @@ def run(app, scale, damage, home, out):
         ts("shot", name, out, check=True)
     finally:
         ts("stop", name)
-        # (Its folder too: logs and a picture of no further use.)
-        shutil.rmtree(f"/var/tmp/olo-dev/{name}", ignore_errors=True)
 
 
 def main():
@@ -178,10 +176,9 @@ def main():
         else:
             sys.exit(__doc__)
     apps = apps or list(APPS)
-    work = f"/var/tmp/olo-dev/damage-check-{os.getpid()}"
-    os.makedirs(work, exist_ok=True)
     failed = []
-    try:
+    with runpy.run_path(os.path.join(ROOT, "tools/dev/tsession-paths"))["check_folders"]("dmg99999") as folders:
+        work = folders.work
         for app in apps:
             for scale in scales:
                 shots = []
@@ -214,8 +211,6 @@ def main():
                         shutil.copy(s, keep)
                     if box:
                         diff.point(lambda v: 255 if v else 0).save(os.path.join(keep, f"{app}-{scale}-diff.png"))
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
     sys.exit(1 if failed else 0)
 
 

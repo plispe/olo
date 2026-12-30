@@ -28,7 +28,7 @@ use olo_kit::{
     Painter, ParentElement as _, Pixels, Point, ScrollHandle, Styled as _, View, WindowCx, agent, canvas, div, fill, menu, point, px, size,
     style::{self, Align},
     theme, when,
-    widgets::{month::Day, Button, CheckBox, LinkButton, SCROLL_BAR, ScrollView, StringView, TextControl, TextField, TextFieldEvent, text_field},
+    widgets::{Button, CheckBox, LinkButton, SCROLL_BAR, ScrollView, StringView, TextControl, TextField, TextFieldEvent, month::Day, text_field},
 };
 use olo_kit_base::{masonry, metrics as m};
 use olo_protocol::NotificationSettings;
@@ -99,7 +99,7 @@ pub struct HistoryState {
     pub folded: BTreeSet<String>,
     /// Read while the window is open: they keep their places among the
     /// unread until it closes, so nothing moves from under the pointer.
-    pub held: HashSet<u32>,
+    pub held: HashSet<store::EntryKey>,
     /// Bring the selection into view at the next frame.
     reveal: bool,
     /// Showing the archive (View ▸ Archived), not the history.
@@ -791,14 +791,14 @@ impl HistoryWindow {
                 with(&shared, |n| n.toggle_read());
             }
             "read-all" => with(&shared, |n| {
-                let unread: Vec<u32> = n.history.entries.iter().filter(|e| e.unread).map(|e| e.id).collect();
+                let unread: Vec<_> = n.history.entries.iter().filter(|e| e.unread).map(store::EntryKey::of).collect();
                 n.view.held.extend(unread);
                 n.mark_all_read();
             }),
             // The selected note's.
             c if c == "pin" || c.starts_with("snooze:") => with(&shared, |n| {
-                if let Some(id) = n.selected_entry().filter(|_| !n.view.archived).map(|e| e.id) {
-                    n.note_command(id, c);
+                if let Some(key) = n.selected_entry().filter(|_| !n.view.archived).map(store::EntryKey::of) {
+                    n.entry_command(key, c);
                 }
             }),
             _ => {
@@ -1187,7 +1187,7 @@ impl HistoryWindow {
     /// Where the list's content starts in the window (it scrolls).
     fn list_origin(&self) -> Point<Pixels> {
         let b = self.scroll.bounds();
-        b.origin + self.scroll.offset()
+        b.origin + self.scroll.visual_offset()
     }
 
     fn press(&mut self, e: &MouseDownEvent, cx: &mut Cx<Self>) {
@@ -1251,7 +1251,7 @@ impl HistoryWindow {
                 Hit::Forget(_) | Hit::Dismiss(..) => n.forget(&taken, &order),
                 Hit::Fold(a) => n.fold(a),
                 Hit::MarkAllRead => {
-                    let unread: Vec<u32> = n.history.entries.iter().filter(|e| e.unread).map(|e| e.id).collect();
+                    let unread: Vec<_> = n.history.entries.iter().filter(|e| e.unread).map(store::EntryKey::of).collect();
                     n.view.held.extend(unread);
                     n.mark_all_read();
                 }
@@ -1400,7 +1400,6 @@ impl HistoryWindow {
                 return;
             }
             let Some(i) = n.listed().entries.iter().position(|x| key.matches(x)) else { return };
-            let id = key.id;
             match command {
                 "open" => {
                     n.set_selected(Some(n.listed().entries[i].uid));
@@ -1410,7 +1409,7 @@ impl HistoryWindow {
                 "put-back" if n.view.archived => n.put_back(i),
                 _ if n.view.archived => {}
                 "toggle-read" => {
-                    n.view.held.insert(id);
+                    n.view.held.insert(key);
                     let unread = n.history.entries[i].unread;
                     n.set_read_of(&key, unread);
                 }
@@ -1418,7 +1417,7 @@ impl HistoryWindow {
                     n.set_selected(Some(n.listed().entries[i].uid));
                     n.open_entry(Some(&**cx), i, Some(c["action:".len()..].to_owned()));
                 }
-                c => n.note_command(id, c),
+                c => n.entry_command(key, c),
             }
         });
     }
@@ -1452,7 +1451,7 @@ impl HistoryWindow {
 
         // What shows (not what is snoozed): unread (and what was read
         // while the window is open) first, newest first in each.
-        let first = |e: &store::Entry| e.unread || held.contains(&e.id);
+        let first = |e: &store::Entry| e.unread || held.contains(&store::EntryKey::of(e));
         let mut shown: Vec<usize> = (0..entries.len()).rev().filter(|&i| !entries[i].snoozed() && (!searching || found(&entries[i], &search_text))).collect();
         shown.sort_by_key(|&i| !first(&entries[i]));
         let unread = shown.iter().take_while(|&&i| first(&entries[i])).count();
@@ -1668,7 +1667,15 @@ fn paint_card(g: &mut Painter, r: Bounds<Pixels>, e: &store::Entry, laid: &CardL
         style::hline_above(g, r.left() + px(2.0), r.right() - px(2.0), r.top() + px(CARD_HEAD), style::tint(p.panel_background, 1.25));
         // (What a strip's cut end fades into: the card's ground as it is.)
         let ink = look::Ink { paper: ground, ..laid.ink.clone() };
-        look::paint(g, &entry_face(e, shown.picture), &laid.face, &ink, point(inner.left(), head.bottom() + px(CARD_HEAD_GAP)), f32::from(inner.size.width)).image
+        let face = entry_face(e, shown.picture);
+        let at = point(inner.left(), head.bottom() + px(CARD_HEAD_GAP));
+        if laid.face.title_cut {
+            // The pointer can reach the title without leaving this card.
+            let title = laid.face.title_at(at);
+            g.note_pointer_edge(title);
+            g.note_cut(face.title.to_owned().into(), title);
+        }
+        look::paint(g, &face, &laid.face, &ink, at, f32::from(inner.size.width)).image
     });
     // A picture that drags out as its file is the open hand, and the list
     // hears the pointer cross its edge (its frame lights): noted beside
@@ -1678,7 +1685,10 @@ fn paint_card(g: &mut Painter, r: Bounds<Pixels>, e: &store::Entry, laid: &CardL
         g.note_pointer_edge(picture);
     }
     let title = if e.summary.is_empty() { app_name(e) } else { &e.summary };
-    agent::record(g, agent::Node { role: "ListItem", name: Some(title.to_owned().into()), value: Some(time.into()), bounds: r, enabled: true, clickable: true, selected: Some(is_sel), ..Default::default() });
+    agent::record(
+        g,
+        agent::Node { role: "ListItem", name: Some(title.to_owned().into()), value: Some(time.into()), bounds: r, enabled: true, clickable: true, selected: Some(is_sel), ..Default::default() },
+    );
 }
 
 /// A heading or a group's line, in `r`.
@@ -1812,7 +1822,10 @@ fn paint_row(g: &mut Painter, r: Bounds<Pixels>, e: &store::Entry, laid: &RowLai
     if !is_sel && rule {
         style::hline_above(g, r.left() + px(x0 + TEXT_X), r.right(), r.bottom(), style::tint(p.document_background, 1.07));
     }
-    agent::record(g, agent::Node { role: "ListItem", name: Some(title_text.to_owned().into()), value: Some(meta), bounds: r, enabled: true, clickable: true, selected: Some(is_sel), ..Default::default() });
+    agent::record(
+        g,
+        agent::Node { role: "ListItem", name: Some(title_text.to_owned().into()), value: Some(meta), bounds: r, enabled: true, clickable: true, selected: Some(is_sel), ..Default::default() },
+    );
 }
 
 impl View for HistoryWindow {
@@ -2137,25 +2150,24 @@ impl View for HistoryWindow {
             .child(clear);
 
         // The status line.
+        use olo_kit::words::{count, tr};
         let (snoozed, all, unread_now) = (list.snoozed, list.all, list.unread);
         let mut status = if searching {
-            format!("{} of {all}", list.shown)
+            olo_kit::tr!("{} of {}", list.shown, all)
         } else if archived {
             // (What it is, and how long it's kept.)
             olo_kit::tr!("{} cleared · kept for {} days, the last {}", all, store::ARCHIVE_DAYS, store::ARCHIVE_KEEP)
-        } else if all == 1 {
-            "1 notification".into()
         } else {
-            format!("{all} notifications")
+            count(all as u64, "1 notification", "{n} notifications")
         };
         if unread_now > 0 && !searching {
-            status += &format!(", {unread_now} unread");
+            status = olo_kit::tr!("{}, {}", status, count(unread_now as u64, "1 unread", "{n} unread"));
         }
         if snoozed > 0 && !searching {
-            status += &format!(", {snoozed} snoozed");
+            status = olo_kit::tr!("{}, {}", status, count(snoozed as u64, "1 snoozed", "{n} snoozed"));
         }
         if quiet && !archived {
-            status += if !schedule_quiet { " · Do Not Disturb" } else { " · Quiet by schedule" };
+            status = olo_kit::tr!("{} · {}", status, if schedule_quiet { tr("Quiet by schedule") } else { tr("Do Not Disturb") });
         }
         // A status bar along the window's foot, as Tracker's count bar:
         // its own ground, its own insets. In it, the count at the left
@@ -2168,7 +2180,7 @@ impl View for HistoryWindow {
             let status = status.clone();
             move |g, b| {
                 let p = theme::palette();
-                let at = style::label(g, b.left(), b.center().y, Align::Left, status.clone(), style::DETAIL_SIZE, style::ui_font(FontWeight::NORMAL), style::disabled_text(&p));
+                let at = style::label_fit(g, b.left(), b.center().y, Align::Left, status.clone(), style::DETAIL_SIZE, style::ui_font(FontWeight::NORMAL), style::disabled_text(&p), b.size.width);
                 agent::record(g, agent::Node::label(status.clone(), at));
             }
         })
@@ -2178,7 +2190,7 @@ impl View for HistoryWindow {
         // (Back to the list: by its name alone; its unread are counted on
         // the bell and in its own foot, and another number here was one
         // more that agreed with neither.)
-        let other = if archived { "Notifications".to_owned() } else { format!("Cleared ({})", list.other) };
+        let other = if archived { tr("Notifications").to_owned() } else { olo_kit::tr!("{} ({})", tr("Cleared"), list.other) };
         // (Nothing cleared: no link, to nothing. Drawn as one that can't be
         // used, it was still a link's blue.)
         let has_other = archived || list.other > 0;
@@ -2337,7 +2349,7 @@ impl Notifications {
     /// its number), the banner leaves the screen too (`dropped`). An
     /// older one put back beside it is read alone.
     pub fn dropped_entry(&mut self, key: &store::EntryKey) {
-        if self.history.newest(key.id).is_some_and(|e| key.matches(e)) {
+        if !self.unsaved_banner(key.id) && self.history.newest(key.id).is_some_and(|e| key.matches(e)) {
             self.dropped(key.id);
         } else {
             self.set_read_of(key, true);
@@ -2362,7 +2374,7 @@ impl Notifications {
             return;
         }
         if let Some(key) = was.and_then(|w| self.history.entries.iter().find(|e| e.uid == w && e.unread)).map(store::EntryKey::of) {
-            self.view.held.insert(key.id);
+            self.view.held.insert(key);
             self.set_read_of(&key, true);
         }
     }
@@ -2441,9 +2453,7 @@ impl Notifications {
         // One in the archive: what it's about, if it said how to show
         // that; else its app.
         if self.view.archived {
-            if !crate::show_what(e.desktop_entry.as_deref(), &e.show) {
-                raise_app(e.desktop_entry.as_deref(), &e.app);
-            }
+            crate::act_or_raise(e.desktop_entry.as_deref(), &e.app, "default", &e.show);
             return;
         }
         self.open_note(window, e, key);
@@ -2460,24 +2470,19 @@ impl Notifications {
         // window, there's no place to keep: it sat among the unread,
         // read, when the window next opened.)
         if e.unread && self.history_win.is_some() && !self.view.archived {
-            self.view.held.insert(e.id);
+            self.view.held.insert(store::EntryKey::of(&e));
         }
-        // An older one, put back beside one sent again since with its
-        // number (no longer open at its app, nor on the screen): what it
-        // says it does itself, from what it holds, never by its number,
-        // which finds the newer one's (another file, another banner).
+        // An older entry can share its number with a newer saved note
+        // or with an unsaved banner. Use the entry's own actions and
+        // leave the replacement on its timer.
         let this = store::EntryKey::of(&e);
-        if !self.history.newest(e.id).is_none_or(|n| this.matches(n)) {
+        if self.unsaved_banner(e.id) || self.history.newest(e.id).is_some_and(|n| !this.matches(n)) {
             // (Checked against its key, file and receipt as it's run, as
             // `runs_of` checks a note's.)
             let checked = e.runs_for(&key).filter(|a| crate::relaunch_for(e.desktop_entry.as_deref(), &key, a, e.look.file.as_deref(), e.look.file_id));
             match checked {
-                Some(args) => {
-                    if !crate::act_what(e.desktop_entry.as_deref(), &key, args) {
-                        raise_app(e.desktop_entry.as_deref(), &e.app);
-                    }
-                }
-                None if key == "default" && crate::show_what(e.desktop_entry.as_deref(), &e.show) => {}
+                Some(args) => crate::act_or_raise(e.desktop_entry.as_deref(), &e.app, &key, args),
+                None if key == "default" => crate::act_or_raise(e.desktop_entry.as_deref(), &e.app, &key, &e.show),
                 None => raise_app(e.desktop_entry.as_deref(), &e.app),
             }
             self.set_read_of(&this, true);
@@ -2505,7 +2510,9 @@ impl Notifications {
             // app. (An agent's note clicked after the agent had gone on
             // brought Terminal forward as it was last left, not the
             // window and tab the note was about.)
-            if key != "default" || !crate::show_what(e.desktop_entry.as_deref(), &e.show) {
+            if key == "default" {
+                crate::act_or_raise(e.desktop_entry.as_deref(), &e.app, &key, &e.show);
+            } else {
                 raise_app(e.desktop_entry.as_deref(), &e.app);
             }
         }
@@ -2517,7 +2524,7 @@ impl Notifications {
             return false;
         }
         let Some((key, unread)) = self.selected_entry().map(|e| (store::EntryKey::of(e), e.unread)) else { return false };
-        self.view.held.insert(key.id);
+        self.view.held.insert(key);
         self.set_read_of(&key, unread);
         true
     }
@@ -2529,9 +2536,7 @@ impl Notifications {
 
     /// Show the history this way from now on.
     pub fn set_view(&mut self, view: HistoryView) {
-        self.refresh_settings();
-        self.settings.view = view;
-        self.save_settings();
+        self.save_settings(move |s| s.view = view);
         self.view.reveal = true;
     }
 }
@@ -2542,6 +2547,45 @@ mod tests {
 
     fn entry(id: u32, app: &str, summary: &str, time: u64) -> store::Entry {
         store::Entry { id, app: app.into(), summary: summary.into(), time, ..Default::default() }
+    }
+
+    #[test]
+    fn a_cut_filename_in_a_history_card_has_its_full_name_in_the_tip() {
+        use olo_kit::lint::{Lint, drawn};
+        crate::tests::with_banners(|_| {
+            let _program = Lint::new();
+            let mut n = Notifications::load(olo_kit::Proxy::new(|_| {}));
+            n.settings.view = HistoryView::Cards;
+            let name = format!("{}.png", "A long screenshot name ".repeat(6));
+            let path = std::env::temp_dir().join(&name);
+            image::RgbaImage::new(20, 10).save(&path).unwrap();
+            let mut shot = entry(1, "Screenshot", &name, now_secs());
+            shot.look.image = Some(path.to_string_lossy().into_owned());
+            shot.look.file = shot.look.image.clone();
+            n.history.put(shot);
+            let shared = std::sync::Arc::new(olo_sync::Mutex::new(n));
+            let window = olo_kit::open_window(olo_kit::WindowOptions::new("Notifications", 420.0, 460.0), move |cx| HistoryWindow::new(shared, cx));
+            let tips = drawn(&window, |cx| cx.cut_texts());
+            window.close();
+            assert!(tips.iter().any(|(_, full)| full.as_ref() == name), "{tips:?}");
+        });
+    }
+
+    #[test]
+    fn history_counts_read_unread_and_snoozed_notes_in_german() {
+        use olo_kit::lint::{Lint, drawn};
+        crate::tests::with_banners_in("de", |_| {
+            let _program = Lint::new();
+            let mut n = Notifications::load(olo_kit::Proxy::new(|_| {}));
+            n.history.put(entry(1, "Mail", "Read", now_secs()));
+            n.history.put(store::Entry { unread: true, ..entry(2, "Mail", "Unread", now_secs()) });
+            n.history.put(store::Entry { snoozed_until: Some(now_secs() + 3600), ..entry(3, "Mail", "Later", now_secs()) });
+            let shared = std::sync::Arc::new(olo_sync::Mutex::new(n));
+            let window = olo_kit::open_window(olo_kit::WindowOptions::new("Notifications", 640.0, 460.0), move |cx| HistoryWindow::new(shared, cx));
+            let labels = drawn(&window, |cx| agent::tree(cx).nodes.into_iter().filter_map(|node| node.name).collect::<Vec<_>>());
+            window.close();
+            assert!(labels.iter().any(|s| s == "2 Mitteilungen, 1 ungelesen, 1 zurückgestellt"), "{labels:?}");
+        });
     }
 
     #[test]

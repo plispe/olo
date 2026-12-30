@@ -1,6 +1,6 @@
 ---
 name: olo-rex-bridge
-description: Every `olo` command on this Rex host. (1) MESSAGE ANOTHER AGENT: `olo agent tell 'rex-agent://…' "TEXT"` delivers to any agent on this host, yours or not, and says whether it arrived (the reference is what the person pastes to you; never type into another agent's pane). (2) SUBAGENTS as child tabs of your own: `olo agent start|run|watch|send|approve|stop` (Claude Code, Codex, Antigravity or a command; needs no desktop; the way to run any subagent, reviewer or helper here). (3) THE PERSON'S OLO DESKTOP: a link or a local server's page in their browser (`olo open`), files both ways (`olo send`, `olo get`, `rex://local/…`), a secret from Olo Passwords (`olo op read`), a notification, the clipboard, and graphical apps or Chrome on a screen of your own (`olo screen`). Read it before using any `olo` command, when given a `rex-agent://`, `rex-screen://` or `rex://` reference, and when a task needs another agent, a browser, a GUI, a password or the person's eyes.
+description: Read this before using any `olo` command on a Rex host or handling a `rex-agent://`, `rex-screen://` or `rex://` reference. Find connected hosts, sessions and agent references with `olo agent targets`. Send a message with `olo agent tell` and check whether it arrived. Never type into another agent's pane. Use `olo agent` to manage named Rex child tabs running Claude Code, Codex, Antigravity or a command. If the project calls for native subagents, use the current harness even in a Rex terminal. This skill also covers opening links or local pages in the person's browser (`olo open`), file transfers (`olo send`, `olo get`), Olo Passwords (`olo op read`), notifications, the clipboard and graphical apps (`olo screen`).
 ---
 
 # The Olo desktop, from this host
@@ -21,17 +21,17 @@ a command that isn't allowed fails and says so (status 69, as when no
 Olo desktop is connected: then this host isn't open in Olo's Rex now, so
 say so).
 
-**`olo agent` is the exception: it needs no desktop.** The children of
-your tab are this host's own (below): started, read, answered and
-stopped by this host, whether or not an Olo desktop is connected.
+You can start, watch and stop Rex child tabs on this host without a
+desktop. The desktop resolves host names for messages between agents.
 
 ## What is here
 
 | You need to… | Use | Where |
 |---|---|---|
+| Find agents on connected hosts and sessions | `olo agent targets [--json]` | Messages between agents |
 | **Tell another agent something** (the person gave you a `rex-agent://…` reference, or a message you were sent carries one) | `olo agent tell 'REFERENCE' "TEXT"` | Messages between agents |
-| Run a subagent, a reviewer or a helper | `olo agent start`, `olo agent run` | Subagents in Rex |
-| Watch, answer, approve or stop your subagents | `olo agent watch`, `send`, `approve`, `stop` | Subagents in Rex |
+| Start a named agent in a Rex tab or run a single prompt there | `olo agent start`, `olo agent run` | Subagents in Rex |
+| Watch, answer, approve or stop agents in your Rex child tabs | `olo agent watch`, `send`, `approve`, `stop` | Subagents in Rex |
 | Show the person a link, or a page of a server you run here | `olo open URL` | Desktop integration commands |
 | Use a graphical app or a browser yourself | `olo screen …` | Desktop integration commands |
 | Read a secret from the person's Olo Passwords | `olo op read op://…` | Desktop integration commands |
@@ -41,18 +41,30 @@ stopped by this host, whether or not an Olo desktop is connected.
 
 ## Messages between agents (`olo agent tell`)
 
-**One command sends a message to any agent on this host:**
+Use the reference from **Copy Reference** in Rex Activity or from a
+message you received. Quote the whole reference, including its `?`.
 
+    olo agent targets --json
     olo agent tell 'rex-agent://HOST/block:ID?name=NAME' "TEXT"
     olo agent tell 'rex-agent://HOST/block:ID?name=NAME' --file /var/tmp/message.md
 
-- **The reference** is what the person pastes to you ("tell
-  rex-agent://… about the failing test": it is what **Copy Reference**
-  gives in Olo Rex Client's Activity), or what a message you were sent
-  names as its sender. Quote it: it has a `?` in it.
-- **Any agent on this host's Rex server**: one you started, your
-  parent, or one in another tab that the person started themselves. It
-  needs no desktop.
+- **Find an agent.** `olo agent targets` lists the hosts and sessions
+  connected to the Olo desktop, including empty sessions. It shows the
+  agents the desktop knows about and their references. With `--json`,
+  each entry in `hosts` includes its `sessions`, each with an `agents`
+  array. Use the exact `reference` for the agent you mean. Names can repeat.
+- **Send across hosts.** The sending host needs **Control Rex windows
+  and panes** in Preferences to list targets or message another host.
+  A child also needs `--desktop inherit`. The agent replying needs the
+  same permission on its host. The sender's helper reads `--file` here
+  and sends up to 128 KiB of text. It never opens the path on the recipient.
+- **Send on this server.** A bare `olo agent tell 'block:ID' "TEXT"`
+  reaches an agent in any session of this server, even offline. Use
+  that form only if you know the pane is here. A `rex-agent://`
+  address needs a connected desktop to verify the host. When Rex
+  refuses it, keep the host in the reference.
+- **Check the result.** If the answer is lost (exit 75), check with the
+  person before sending again. The message may already have arrived.
 - **It is checked, never blind.** The service finds the pane, checks
   that a coding agent runs there (never a shell, which would run your
   words), waits until it is not standing on a question or holding
@@ -84,58 +96,47 @@ stopped by this host, whether or not an Olo desktop is connected.
   showing an approval box, or a shell, by the time Return arrives, and
   your words would answer the one or run in the other. Don't go looking
   for its session id, its harness's queue or its files either. Where
-  `tell` says it can't reach it (an agent on another host is told from
-  that host; no agent in the pane), tell the person what you would have
-  said, and that it has to be passed on by them.
+  `tell` refuses a message, tell the person why and what you wanted to send.
 
-For your own children there are two more ways, by the child's id
-rather than a reference: `olo agent send ID "TEXT" --enter --paste
---verify` (with `--wait`, it prints the child's answer), and a child
-tells its parent with `olo agent escalate "TEXT"`, which is an event on
-the parent's watch. Both are under Subagents in Rex.
+To message your own Rex child tab by ID, use
+`olo agent send ID "TEXT" --enter --paste --verify`. Add `--wait` to print
+the child's answer. A child can send an event to its parent's watch
+with `olo agent escalate "TEXT"`. See Subagents in Rex.
 
-## Subagents in Rex (`olo agent`) — PREFERRED
+## Subagents in Rex (`olo agent`)
 
-**Always use `olo agent` to launch subagents when running inside Rex.**
-Because you are in an Olo Rex environment, the user strongly prefers
-this native Rex child-tab mechanism over any other subagent, background
-shell, or tmux mechanism: each subagent gets a real interactive Rex
-terminal tab nested cleanly under your current tab (visible in the tab's
-tree popover and the Activity sidebar, without cluttering the top tab
-bar, and allowing the person to click straight in and interact at any
-time).
+Follow the project's rules for delegation. If the project calls for
+native subagents, use the current harness's subagent tools even in a
+Rex terminal.
 
-**A tab you make with plain `rex` is shown under your tab too**
-(`rex run`, `rex window new`): Olo's service on this host reads who
-made it as it is made, and the person sees it nested under you in
-Activity, not at the top level. It is only a place in their tree: it
-is not a child of yours (`list`, `watch` and `send` know nothing of
-it, nothing tells you when it ends, and you close it as you made it,
-with `rex`). For anything you want to watch, answer or stop, start it
-with `olo agent start` (an agent, or `--command` for a program of
-your own).
+For a persistent named agent in Rex, use `olo agent start` with `--name`.
+Rex puts the agent in a child tab under yours. The person can open it
+from your tab's tree or the Activity sidebar and answer the agent
+directly. The child tab stays off the top tab bar.
 
-**While any child of yours runs, keep a watch going on them.** One
-`olo agent watch --all --since CURSOR --on question,approval,escalation,idle,done,error,exit --timeout 90 --json`
-as a background command of your harness (so its return wakes you),
-from the moment you start the first child until the last has ended:
+Tabs opened with `rex run` or `rex window new` also appear under your
+tab in Activity. Close them with `rex`. The agents service leaves them
+out of `list`, `watch` and `send`, so you get no event when they exit.
+To manage a program of your own through the service, start it with
+`olo agent start --command -- COMMAND [ARGUMENT…]`.
 
-- it returns at once when a child asks leave, asks a question, comes
-  to rest, fails or exits (exit code 0: read the event, act on it with
-  `status`, `read`, `approve` or `send`, then watch again from the
-  `cursor` it gave); with nothing to say it returns 124 when its time is
-  up: watch again from the same cursor. Nothing is polled meanwhile.
-- `CURSOR` is the `cursor` of your `start` (or of `list`): from there,
-  nothing that happened while you looked away is missed, and nothing is
-  said twice.
-- Never start children and go on with other work without one: a child
-  that asks waits on you unseen, for as long as you don't look. Never
-  wait with `sleep` and `read` in a loop instead.
-- Where a tool of the project starts the children for you (Olo's
-  `tools/dev/agents` and its front doors), its own `watch` is this watch
-  (it waits on `olo agent watch`): keep that one going instead.
+**Keep a watch running for your Rex child tabs.** Run the watch in the
+background so the harness wakes you when it returns. Start watching
+with the first Rex child and continue until the last one exits.
 
-**Give a child a minder when you will be busy** (`--minder`). A child
+    olo agent watch --all --since CURSOR --on question,approval,escalation,idle,done,error,exit --timeout 90 --json
+
+- Use the `cursor` from `start` or `list` for the first watch. After that,
+  advance `CURSOR` only from the result of `watch`.
+- The watch returns 0 as soon as a child asks permission, asks a
+  question, goes idle, finishes, fails or exits. Read the event, use
+  `status`, `read`, `approve` or `send` as needed, then resume the watch.
+- If the timeout expires without an event, the watch returns 124.
+  Resume from the same cursor. Avoid polling with `sleep` and `read`.
+- If a project tool already runs `olo agent watch` for these tabs, keep
+  that watch running.
+
+**A minder can answer for Rex child tabs** (`--minder`). A child
 that asks leave or asks a question waits for as long as you are in the
 middle of something else. A minder is a shared agent of its own that
 watches over all the children you assign to it (up to 12 live children
@@ -202,8 +203,8 @@ second one.
   sense.** A shared minder reaches only the children currently assigned
   to it (live or exited) and nothing else: it can list them, watch them,
   read them, say yes once or no (never a yes that is kept), answer
-  recognised non-approval questions or steer at rest (never approval
-  boxes, folder-trust prompts, or unrecognised dialogs), and escalate
+  recognized non-approval questions or steer at rest (never approval
+  boxes, folder-trust prompts, or unrecognized dialogs), and escalate
   (`mind escalate ID "TEXT"` for a child, or `mind escalate "TEXT"` for
   itself). It cannot start or stop anything, adopt records, reach
   siblings or unminded grandchildren, use `--wait`/`--out`/`--file`, or
@@ -275,7 +276,7 @@ monitor that ends after a time is started again from the last cursor
 it printed.) Olo itself never types into your pane.
 
 **Leave by a list: `--approve-all-but FILE`.** Where a child's asking
-leave needs no judgement, give it a list of what must *not* be done
+leave needs no judgment, give it a list of what must *not* be done
 without asking, and the service itself says "yes, once" to everything
 else, at once (no model, no wait, nobody woken):
 
@@ -293,6 +294,12 @@ rules don't see), e.g.
     \bsudo\b
     ^(Write|Edit): .*\.env\b
 
+For a Claude Code MCP call, a pattern can name the method or match
+the original arguments, including an anchored pattern such as
+`^url:`. The list also checks wrapped words. If someone changes the
+selection or sends input through `olo agent send`, the service leaves
+that question for review. Use `olo agent status NAME --json` to see it.
+
 What a pattern names is asked as before: of the child's minder if it
 has one, else on your watch. It is never a yes that is kept, and what
 couldn't be read off the screen whole is never allowed by a list. For
@@ -303,10 +310,9 @@ thing the service allowed (`did: "allowed"`, `by: "list"`). A list and
 a minder go together well: the list for leave, the minder for
 questions and steering.
 
-**It works with no Olo desktop connected.** Every `olo agent` command
-is answered by this host's own agents service (Olo's helper here, which
-`olo` runs: `olo-rex-link agent`), through this host's Rex server. The
-desktop is not asked and need not be there: children run, are watched,
+**Child tabs work offline.** This host's agents service
+(`olo-rex-link agent`) manages them through its Rex server.
+Children run, are watched,
 answered and stopped while the person's computer sleeps or is away, and
 the moment a desktop connects it shows every one of them, under the tab
 that started it. The service starts by itself at the first command and
@@ -352,7 +358,7 @@ model or reasoning effort is used.
       - **Never combine `--sandbox` with `--approve-for-me` (or `--auto`)**: Codex rejects both flags together at startup (exit code 2).
       - **`--add-dir DIR` requires a writable sandbox**: Codex rejects `--add-dir` at startup unless the effective sandbox is `workspace-write` or `danger-full-access`. Pass `--sandbox workspace-write` or `--sandbox danger-full-access` alongside `--add-dir` whenever `--no-auto` or `--approval …` is used without `--full-auto` (or when targeting a host whose `olo-rex-link` predates default auto mode).
       - **Disabling Codex's sandbox**: pass `--sandbox danger-full-access` (or `--sandbox danger-full-access -c 'approvals_reviewer="auto_review"'` to disable the sandbox while keeping automated approval review; or `--dangerously-skip-permissions` to pass `--dangerously-bypass-approvals-and-sandbox` and disable both sandboxing and approval prompts).
-    - `--trust`: the child's own folders (`--cwd`, every `--add-dir`) are trusted without anybody asked, whichever agent it is. For Claude Code they are written into `~/.claude.json` first (honouring `CLAUDE_CONFIG_DIR`); and where an agent asks all the same (Claude Code's "Is this a project you created or one you trust?", Codex's "Do you trust the contents of this directory?", Antigravity's "Do you trust the contents of this project?"), the question is answered with its yes, by where its mark is seen to stand, for those folders alone. A question about any other folder is left standing.
+    - `--trust`: the child's own folders (`--cwd`, every `--add-dir`) are trusted without anybody asked, whichever agent it is. For Claude Code they are written into `~/.claude.json` first (honoring `CLAUDE_CONFIG_DIR`); and where an agent asks all the same (Claude Code's "Is this a project you created or one you trust?", Codex's "Do you trust the contents of this directory?", Antigravity's "Do you trust the contents of this project?"), the question is answered with its yes, by where its mark is seen to stand, for those folders alone. A question about any other folder is left standing.
     - `--unset-env KEY` (repeatable): unsets additional environment variables before launch.
     - `--approve-for-me`: **Codex-only** (rejected on `claude` and `agy`; passed implicitly when auto mode is active for `codex` with no explicit `--sandbox`/`--approval`/`--full-auto`/`--no-auto`, and incompatible with `--sandbox`). Passes Codex's own `--approve-for-me` flag to route Codex approvals through Codex's automated review in the `workspace-write` sandbox.
   - Full CLI options supported: `--name` (unique among live children under your parent; target as `NAME` or `PARENT/NAME`), `--title`, `--role`, `--cwd`, `--prompt` / `--prompt-file PATH` (for prompts > 128 KiB, pass a file path in the prompt or paste via `send --file` after launch), `--env K=V`, `--unset-env K`, `--parent WINDOW_ID`, `--focus`, `--close-on-exit`, `--permission-mode`, `--approval`/`-a`, `--sandbox`/`-s`, `--mode`, `--full-auto`, `--approve-for-me` (Codex-only), `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--allowed-tools`, `--disallowed-tools` (variadic), `--add-dir`, `--worktree` / `--worktree=NAME`, `--agent`, `--session-id UUID` (Claude-only), `--profile`, `--config/-c K=V`, `--settings JSON_OR_FILE`, `--strict-mcp-config`, `--system-prompt`, `--append-system-prompt`, `--mcp-config`, `--project`, `--new-project`, `--remote-agent`, `--remote-control`, `--search`, `--enable`, `--disable`, `--image`, `--no-alt-screen`, `--no-daemon`, `--print`, `--stream`, `--input-format`, `--output-format`, plus `-- EXTRA_CLI_ARGS…` verbatim passthrough.
@@ -541,6 +547,62 @@ model or reasoning effort is used.
   but for the box's own key, `olo agent send NAME --key 0`, which sets
   it aside. Then send what you meant to.
 
+## Live OTalk panels in Rex
+
+Use a panel when the person wants to follow work, explore results or
+answer a question. Respect a request for text or links only. A panel
+needs an OTalk Rex window showing this pane and the host’s **Control
+Rex windows and panes** permission. Leave that permission to the person.
+
+Write one OTalk app in a file, such as `progress.otalk`.
+
+```otalk
+app Progress {
+    state checked = false
+    view {
+        Panel {
+            Bar(share: 0.5, name: "Build", id: "build")
+            Check(checked, label: "I reviewed the build", id: "review",
+                  change: value => checked = value)
+        }
+    }
+}
+```
+
+Run `olo ui open progress.otalk` in this terminal. The command runs a
+`rex do` script that calls `client.perform` with `olo.ui`. It prints
+one JSON object. Keep its `panel` ID private and use it from the same
+program and pane. No app installation or workspace edit is needed.
+
+To check the connection without sending panel data, use the exact
+client, session and block IDs for this terminal. The probe returns
+`{"ok":true}` when the client can accept a request.
+
+```sh
+rex do olo.ui -C "$client" -s "$session" -b "$REX_BLOCK" --args '{"request":"{\"op\":\"probe\"}"}' --json
+```
+
+- Run `olo ui update ID progress.otalk` after an edit. Keep the app
+  name and state types. Use constants for new measurements and state
+  for values the person edits. The panel keeps the previous revision
+  if the new source fails to compile or cannot restore the state.
+- Pass `--asset assets/progress.png=shot.png` on open and update to
+  supply the PNG for `Preview(token: "assets/progress.png", name: "Build", id: "shot")`.
+  Lists, charts and file browsers can use records you supply. The panel
+  has no access to desktop files, tasks or services.
+- Add `--mode form` or `--mode approval` when opening a question.
+  `olo ui next ID` reads one answer or reports `empty`.
+  `olo ui next ID --wait` waits for up to 61 minutes. Check the revision
+  and validate the fields. Collect the last answer within two minutes
+  of the window closing. Rex sends each answer at most once.
+  Only `sent` and `approved` carry `values`. A decline, close, error or
+  lost connection grants nothing. An answer goes to your program.
+  Desktop permission prompts still require the person’s decision.
+- Run `olo ui close ID` when finished. The client also closes the panel
+  when its program exits. **Save a Copy…** writes a local `.otpanel`
+  file. Opening that file with `olo ui open FILE.otpanel` creates a new
+  panel for the calling program.
+
 ## Desktop integration commands
 
 - **A link in the person's browser**: `olo open https://example.com`.
@@ -576,15 +638,13 @@ model or reasoning effort is used.
     one that is found is the one meant. `NAME` (percent-encoded) is what
     its row was called when it was copied. `HOST` (percent-encoded) is
     how the person's Rex names the computer the pane is on: `local` is
-    the person's own desktop, anything else one of their hosts by its
-    label there (`id%3AKEY` where a label is ambiguous). It is the
-    desktop's name for it, which may not be a name this computer knows.
-    - **To find it:** `rex capture -b block:ID` on the computer you run
-      on. If the pane is here, that prints its screen; if Rex says there
-      is no such block, it is on another computer (`HOST` says which, to
-      tell the person), and you cannot reach it from here: say so.
-    - **To read it:** that capture. Reading is all a reference lets you
-      do to a pane that is not yours.
+    the desktop. A remote host can have a unique label or the encoded
+    key `id%3AKEY`. The target list and reply addresses always use the
+    key for a remote host. Leave it as supplied.
+    - **To find it**, use `olo agent targets --json`. A host can
+      disconnect or a pane can close after you receive its reference.
+    - **To read it**, use `rex capture -b block:ID` only when you know the
+      pane is on this server. A reference does not grant remote screen access.
     - **To tell it something:** `olo agent tell 'REFERENCE' "TEXT"`
       (Messages between agents, above): it checks that an agent is at
       its prompt there and says whether your message arrived. **Never
@@ -600,7 +660,7 @@ model or reasoning effort is used.
     computer you run on; for any other host, you cannot reach it from
     here: say so.
   If what a reference names is not there, or you cannot tell which
-  computer it means, tell the person instead of guessing at a neighbour.
+  computer it means, tell the person instead of guessing at a neighbor.
 - **Local desktop files (`rex://local/…`)**: When the person pastes a file
   or folder path from their Olo desktop into a remote Rex terminal, Rex
   rewrites it as a `rex://local/ABS/PATH` URI (for example
@@ -657,6 +717,14 @@ model or reasoning effort is used.
   `-o`) are this host's; `olo op run` isn't done (its command would run
   on the desktop): read the values with `olo op read` or `olo op inject`
   and run the command here.
+- **Plain `op` on an Olo host.** Olo’s `op read` and `op inject` look
+  in the host’s vaults first. Only missing references go to the
+  connected desktop. A lock or refusal stops the lookup. An explicit
+  account or an Agent Screen keeps it local. `op run` looks up
+  references the same way and runs the program on this host.
+  Use `olo-op` for local Passwords only and `olo op` for the desktop.
+  If several Olo desktops are attached, set `REX_CLIENT` to the
+  client ID from `rex client ls --json`.
 - **A screen of your own on the desktop** (Olo Agent Screens: a
   headless desktop the person can watch), with `olo-screen`'s own
   command line (`olo-screen` itself works here too, with the desktop
@@ -764,8 +832,10 @@ model or reasoning effort is used.
   (Rex's Host window, "Desktop commands"): in a Rex session the usual
   commands already go to the desktop, so a program doesn't need to know
   of Olo: `xdg-open URL|FILE` (and `$BROWSER`), `notify-send`, `wl-copy`
-  and `wl-paste`, `xclip`, `xsel`, `op`. Where the desktop can't be
-  asked they are the host's own (`command -v wl-copy` shows which).
+  and `wl-paste`, `xclip`, `xsel`. Where the desktop can't be asked
+  they are the host's own (`command -v wl-copy` shows which). The
+  `op` command keeps the local lookup described above when the host
+  has Olo’s own `op` link.
 - **Remote Desktop**, only on the computer Olo itself runs on:
   `olo remote-desktop status` (`--json`) says whether it is on, the
   addresses it answers on, the device connected and the recent
@@ -798,10 +868,12 @@ person's browser or on your own screen there:
 
 Underneath the desktop's commands is Rex's own `rex do`, which you can
 use directly (`rex actions --json` lists the actions with their
-arguments). (`olo agent` is not underneath it: it asks this host's
-service. The `olo.agent.*` actions are the same commands asked through
-a connected desktop, which passes them to that service; use `olo
-agent`, which needs none.)
+arguments). Use `olo agent` for child tabs. The `olo.agent.*` actions
+pass requests to this host's agents service. The desktop handles
+`rex do olo.targets --args '{"json":true}'` and
+`rex do olo.tell --args '{"target":"rex-agent://HOST/block:ID","text":"…","wait":20,"json":true}'`.
+Use `olo agent tell` for messages so the helper picks one connected
+desktop and checks for a delivery answer.
 `rex do olo.agent.start --args '{"args":["claude","--model","…","--effort","…"]}'`,
 `rex do olo.agent.list --args '{"json":true}'`,
 `rex do olo.agent.status --args '{"target":"ID","json":true}'`,
@@ -818,7 +890,7 @@ agent`, which needs none.)
 '{"args":["5173"]}'`, `rex do olo.send --args '{"args":["/whole/path"]}'`,
 `rex do olo.sync --args '{"args":["/whole/path"]}'`,
 `rex do olo.run --args '{"args":["--","uname","-a"]}'` (streamed with
-`rex do olo.run.poll id=…` and cancelled with `rex do olo.run.cancel id=…`),
+`rex do olo.run.poll id=…` and canceled with `rex do olo.run.cancel id=…`),
 `rex do olo.notify title=…`,
 `rex do olo.clipboard.set text=…`, `rex do olo.clipboard.get --args
 '{}'`; an answer that says `pending` is

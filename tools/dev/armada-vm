@@ -7,7 +7,7 @@ distribution's cloud image under QEMU with KVM.
                              [--quic-port Q] [--memory MB] [--cpus N]
                              [--disk GB] [--share PATH[:ro]]…
                              [--packages NAME,…] [--attach KEPT:GB]…
-                             [--while-alive PID] [--disposable-disk]
+                             [--while-alive PID] [--disposable-disk] [--virtio-display]
   tools/dev/armada-vm ssh NAME [COMMAND…]     (as `sam`, who has sudo)
   tools/dev/armada-vm copy NAME FILE… DEST     (into the guest, as `sam`)
   tools/dev/armada-vm ssh-options NAME         (ssh's options for NAME, a word a line)
@@ -32,7 +32,7 @@ each machine takes:
   the machine reaches nothing of this computer the agent can't. Its disk is
   a qcow2 overlay of --disk GB over the image, written here (no qemu-img),
   which the guest's cloud-init grows its root into. Its seed is a folder
-  QEMU shows as a FAT drive labelled CIDATA (no ISO tool). The guest's host
+  QEMU shows as a FAT drive labeled CIDATA (no ISO tool). The guest's host
   key is made here and put in the seed, so `ssh` and `copy` know it before
   the first connection and take no other: its port is open to everything
   on this computer. Its forwards bind 127.0.0.1 alone. Its network is
@@ -114,6 +114,7 @@ import json
 import os
 import pwd
 import re
+import runpy
 import shlex
 import select
 import shutil
@@ -494,9 +495,20 @@ def container(name: str) -> str:
     return f"olo-armada-vm-{name}"
 
 
+def guest_login(port: int) -> list[str]:
+    # Only the VM's test key belongs here. Jato's user namespace maps
+    # the caller but not root, so OpenSSH rejects system config includes
+    # whose owner appears to be nobody. Ignore local profiles as well.
+    return [
+        "-F", "/dev/null", "-i", str(key()), "-p", str(port),
+        "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5",
+    ]
+
+
 def ssh_args(port: int) -> list[str]:
     """The podman road's (its machines' host keys are known by none)."""
-    return ["-i", str(key()), "-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={ROOT / 'known_hosts'}", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"]
+    return [*guest_login(port), "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={ROOT / 'known_hosts'}"]
 
 
 def options(name: str) -> list[str]:
@@ -507,10 +519,9 @@ def options(name: str) -> list[str]:
     if road_of(name) != "direct":
         return ssh_args(port_of(name))
     return [
-        "-i", str(key()), "-p", str(port_of(name)),
-        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={vm / 'known_hosts'}", "-o", "GlobalKnownHostsFile=/dev/null",
-        "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5",
+        *guest_login(port_of(name)),
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={vm / 'known_hosts'}",
+        "-o", "HostKeyAlgorithms=ssh-ed25519",
     ]
 
 
@@ -525,6 +536,8 @@ def up(a) -> None:
     which = road()
     if which == "podman":
         direct_only = [f"--{o}" for o, given, plain in (("cpus", a.cpus, 2), ("disk", a.disk, 20), ("share", a.share, []), ("packages", a.packages, ""), ("attach", a.attach, [])) if given != plain]
+        if a.virtio_display:
+            direct_only.append("--virtio-display")
         if a.image not in IMAGES:
             direct_only.append("--image (a prepared image)")
         if direct_only:
@@ -716,6 +729,7 @@ def up_direct(a, vm: Path) -> None:
         "-blockdev", f"driver=vvfat,node-name=seed,dir={vm / 'seed'},label=CIDATA,read-only=on", "-device", "virtio-blk-pci,drive=seed",
         *network(vm, a.ssh_port, a.quic_port),
         "-device", "virtio-net-pci,netdev=n0", *shares,
+        *(["-device", "virtio-vga"] if a.virtio_display else []),
         "-display", "none", "-serial", f"file:{vm / 'serial.log'}", "-monitor", "none",
         "-daemonize", "-pidfile", str(vm / "qemu.pid"),
     ]
@@ -823,39 +837,62 @@ def locked(disk: Path) -> bool:
 
 
 def goes_with(name: str, owner: int) -> None:
-    """Takes VM `name` down when process `owner` ends, however it ends.
+    """Take this VM down if its owner dies. Stop waiting if the VM goes first."""
+    import ctypes
 
-    (A test takes its VM down as it ends; killed, it never did, and its VMs ran on:
-    four of a run stopped on 2026-12-07, 2 GB each, for four hours. Waited for on a
-    pidfd, which is readable once the process has ended: nothing is done meanwhile.
-    Only the folder made for it is taken down: gone, or made again under the name,
-    it is left.)"""
     vm = vm_dir(name)
-    made = vm.stat().st_ino
-    try:
-        owner_fd = os.pidfd_open(owner)
-    except ProcessLookupError:
-        owner_fd = None
-    child = os.fork()
-    if child:
-        os.waitpid(child, 0)
-        return
-    # (Twice forked, in a session of its own: nothing of the caller's, its terminal or
-    # the group a stop is sent to, reaches it.)
-    os.setsid()
-    if os.fork():
-        os._exit(0)
-    quiet = os.open(os.devnull, os.O_RDWR)
-    for fd in (0, 1, 2):
-        os.dup2(quiet, fd)
-    if owner_fd is not None:
-        select.select([owner_fd], [], [])
-    try:
-        if vm.stat().st_ino != made or not (vm / "ssh-port").exists():
+
+    def same_vm() -> bool:
+        try:
+            return os.path.samestat(vm.lstat(), made) and (vm / "ssh-port").exists()
+        except FileNotFoundError:
+            return False
+
+    with contextlib.ExitStack() as opened:
+        # A caller can have stdin, stdout or stderr closed. Reserve those
+        # slots before pidfd_open or inotify can take one that dup2 replaces.
+        while True:
+            quiet = os.open(os.devnull, os.O_RDWR)
+            opened.callback(os.close, quiet)
+            if quiet > 2:
+                break
+        directory = os.open(vm, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        opened.callback(os.close, directory)
+        made = os.fstat(directory)
+        try:
+            owner_fd = runpy.run_path(HERE / "tsession-paths")["pidfd_open"](owner)
+        except ProcessLookupError:
+            owner_fd = None
+        else:
+            opened.callback(os.close, owner_fd)
+            # Set the watch before the fork so even an immediate `down` wakes the child.
+            libc = ctypes.CDLL(None, use_errno=True)
+            watch = libc.inotify_init1(os.O_CLOEXEC)
+            if watch >= 0:
+                opened.callback(os.close, watch)
+            IN_DELETE_SELF, IN_MOVE_SELF = 0x400, 0x800
+            if watch < 0 or libc.inotify_add_watch(watch, os.fsencode(vm), IN_DELETE_SELF | IN_MOVE_SELF) < 0:
+                sys.exit(f"armada-vm: can't watch {vm}: {os.strerror(ctypes.get_errno())}")
+
+        child = os.fork()
+        if child:
+            os.waitpid(child, 0)
+            return
+        # Keep the watcher alive if the caller's terminal or process group goes away.
+        os.setsid()
+        if os.fork():
             os._exit(0)
-    except FileNotFoundError:
-        os._exit(0)
-    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), "down", name])
+        for fd in (0, 1, 2):
+            os.dup2(quiet, fd)
+        if owner_fd is not None:
+            # The folder could have changed before inotify started watching it.
+            if not same_vm() or watch in select.select([owner_fd, watch], [], [])[0]:
+                os._exit(0)
+        if not same_vm():
+            os._exit(0)
+        # A second up can reuse the name while the new interpreter starts.
+        os.set_inheritable(directory, True)
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), "down", name, "--watch-fd", str(directory)])
 
 
 def ssh(a) -> None:
@@ -877,8 +914,34 @@ def ssh_options(a) -> None:
 
 def down(a) -> None:
     vm = vm_dir(a.name)
-    if not (vm / "ssh-port").exists():
+    try:
+        directory = os.open(vm, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if a.watch_fd is not None:
+            return
         sys.exit(f"armada-vm: no VM is called {a.name}")
+    try:
+        made = os.fstat(directory)
+        if a.watch_fd is not None and not os.path.samestat(made, os.fstat(a.watch_fd)):
+            return
+        # An explicit down and the owner watcher can arrive together.
+        # Only one can stop the machine and release its name.
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if a.watch_fd is not None:
+                return
+            sys.exit(f"armada-vm: {a.name} is already stopping")
+        if not (vm / "ssh-port").exists() or not os.path.samestat(vm.lstat(), made):
+            if a.watch_fd is not None:
+                return
+            sys.exit(f"armada-vm: no VM is called {a.name}")
+        stop_machine(a, vm)
+    finally:
+        os.close(directory)
+
+
+def stop_machine(a, vm: Path) -> None:
     if road_of(a.name) == "direct":
         return down_direct(a.name, vm)
     run("podman", "rm", "-f", "-t", "5", container(a.name), check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1050,6 +1113,7 @@ def main() -> None:
     u.add_argument("--quic-port", type=int, default=4431)
     u.add_argument("--memory", type=int, default=3072)
     u.add_argument("--cpus", type=int, default=2)
+    u.add_argument("--virtio-display", action="store_true", help="use a virtio display without 3D acceleration for compositor checks (direct QEMU only)")
     u.add_argument("--disk", type=int, default=20, metavar="GB", help="its disk's size (the guest's root grows into it)")
     u.add_argument("--share", action="append", default=[], metavar="PATH[:ro]", help="a folder here, mounted in the guest at its own path (9p)")
     u.add_argument("--packages", default="", metavar="NAME,…", help="installed in the guest as it first starts")
@@ -1083,6 +1147,7 @@ def main() -> None:
     o.set_defaults(fn=ssh_options)
     d = sub.add_parser("down")
     d.add_argument("name")
+    d.add_argument("--watch-fd", type=int, help=argparse.SUPPRESS)
     d.set_defaults(fn=down)
     sub.add_parser("list").set_defaults(fn=listed)
     sub.add_parser("road").set_defaults(fn=road_said)

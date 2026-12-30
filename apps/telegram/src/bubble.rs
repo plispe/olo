@@ -78,10 +78,9 @@ pub struct Look {
     pub ours_edge: Hsla,
     pub text: Hsla,
     pub dim: Hsla,
-    /// A time and ticks on what the person sent: lighter in the dark
-    /// look, where the blue under them is lighter than an incoming
-    /// bubble's grey (Phone's same grey was 3.2 : 1 there; Codex,
-    /// 2026-11-19).
+    /// What's quiet on what the person sent (its time and ticks, a file's
+    /// size, a poll's votes): at least 4.5 to 1 on its blue, which `dim`,
+    /// made for an incoming bubble and the ground, isn't.
     pub ours_dim: Hsla,
     pub link: Hsla,
     pub accent: Hsla,
@@ -96,6 +95,7 @@ impl Look {
         let dark = p.mode == olo_kit::palette::ThemeMode::Dark;
         let (_, card) = style::card_paper(p);
         let ours = olo_kit::palette::mix(card, p.keyboard_navigation, if dark { 0.30 } else { 0.15 });
+        let ours = olo_kit::palette::readable(ours, p.document_text, 4.5);
         let link = olo_kit::palette::mix(p.keyboard_navigation, p.document_text, if dark { 0.0 } else { 0.15 });
         Look {
             ground: ink.gutter,
@@ -105,7 +105,7 @@ impl Look {
             ours_edge: style::c(olo_kit::palette::mix(ours, p.keyboard_navigation, 0.35)),
             text: ink.text,
             dim: ink.dim,
-            ours_dim: if dark { ink.text.opacity(0.72) } else { ink.dim },
+            ours_dim: style::c(olo_kit::palette::readable(olo_kit::palette::mix(ours, p.document_text, if dark { 0.72 } else { 0.60 }), ours, 4.5)),
             link: style::c(link),
             accent: style::c(p.keyboard_navigation),
             pill: style::day_pill(p).0,
@@ -113,6 +113,12 @@ impl Look {
             dark,
         }
     }
+}
+
+/// The pill under a photo's time and a video's length, dark enough for
+/// white words where the picture is white.
+fn photo_pill() -> Hsla {
+    hsla(0.0, 0.0, 0.0, 140.0 / 255.0)
 }
 
 /// How a message sits with its neighbours.
@@ -269,6 +275,15 @@ pub fn short_count(n: u32) -> String {
 /// Room after the time for the read ticks (ours).
 const TICKS: f32 = 16.0;
 
+/// The eye before a channel's view count is 10 pt wide, with 4 pt before the digits.
+fn eye_space(m: &Message) -> f32 {
+    if m.views.is_some() { 14.0 } else { 0.0 }
+}
+
+fn time_pill_width(m: &Message, text: &Line) -> f32 {
+    eye_space(m) + text.w + 12.0 + if m.out { TICKS } else { 0.0 }
+}
+
 /// A message alone of one to three emoji, shown large.
 fn big_emoji(m: &Message) -> bool {
     let t = m.text.trim();
@@ -286,10 +301,12 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
     let normal = font(FontWeight::NORMAL);
     let bold = font(FontWeight::BOLD);
     let ours = m.out;
+    let quiet = if ours { look.ours_dim } else { look.dim };
     let left_room = if place.many && !ours { AVATAR + 8.0 } else { 0.0 };
     let max_w = (col - left_room - 48.0).clamp(120.0, MAX_WIDTH);
-    let meta_g = line(&meta_text(m, time), META, normal.clone(), if ours { look.ours_dim } else { look.dim }, None);
-    let meta_w = meta_g.w + if ours { TICKS + 2.0 } else { 0.0 };
+    let time_in = |ink: Hsla| line(&meta_text(m, time), META, normal.clone(), ink, None);
+    let mut meta_g = time_in(quiet);
+    let meta_w = eye_space(m) + meta_g.w + if ours { TICKS + 2.0 } else { 0.0 };
     let empty = |meta_g: Line| Laid {
         shape: Shape::Service,
         height: 0.0,
@@ -335,7 +352,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
             let g = line(m.text.trim(), size, normal.clone(), look.text, None);
             ((g.w, g.h), Some(g))
         };
-        let meta_size = (meta_g.w + 12.0 + if ours { TICKS } else { 0.0 }, meta_g.h + 4.0);
+        let meta_size = (time_pill_width(m, &meta_g), meta_g.h + 4.0);
         let h = content.1 + 4.0 + meta_size.1;
         let bw = content.0.max(meta_size.0);
         let x = if ours { col - bw } else { left_room };
@@ -349,7 +366,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
             height,
             bubble,
             media: big.is_none().then_some(media),
-            meta: (meta_g, meta_pos),
+            meta: (time_in(look.pill_text), meta_pos),
             meta_over: true,
             reactions,
             big_emoji: big.map(|g| (g, (media.x, media.y))),
@@ -422,7 +439,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
         }
         Some(Media::Voice { duration, .. }) => {
             let r = R::new(pad_x, y, inner.min(240.0), 40.0);
-            media_text = Some((line("", META, normal.clone(), look.text, None), line(&olo_tg::clock(*duration), META, normal.clone(), look.dim, None)));
+            media_text = Some((line("", META, normal.clone(), look.text, None), line(&olo_tg::clock(*duration), META, normal.clone(), quiet, None)));
             media = Some(r);
             y += r.h + 4.0;
             width = width.max(r.w);
@@ -434,7 +451,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
                 _ => olo_tg::bytes(*bytes),
             };
             let tg = line(&label, TEXT - 0.5, bold.clone(), look.text, Some(inner - 52.0));
-            let dg = line(&detail, META, normal.clone(), look.dim, Some(inner - 52.0));
+            let dg = line(&detail, META, normal.clone(), quiet, Some(inner - 52.0));
             let w = 52.0 + tg.w.max(dg.w);
             let r = R::new(pad_x, y, w.min(inner), 42.0);
             media_text = Some((tg, dg));
@@ -450,7 +467,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
             let qg = Para::plain(question, TEXT, bold.clone(), look.text, inner, None);
             let total: u32 = answers.iter().map(|a| a.1).sum::<u32>().max(1);
             let kind = format!("{}{} · {} votes", if *closed { "Final results · " } else { "" }, if *quiz { "Quiz" } else { "Poll" }, voters);
-            let kg = line(&kind, META, normal.clone(), look.dim, Some(inner));
+            let kg = line(&kind, META, normal.clone(), quiet, Some(inner));
             let head = R::new(pad_x, y, inner, qg.h);
             let mut py = y + qg.h + 4.0 + kg.h + 6.0;
             let mut rows = Vec::new();
@@ -476,7 +493,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
                 other => (other.label(), String::new()),
             };
             let tg = line(&label, TEXT - 0.5, bold.clone(), look.text, Some(inner));
-            let dg = line(&detail, META, normal.clone(), look.dim, Some(inner));
+            let dg = line(&detail, META, normal.clone(), quiet, Some(inner));
             let r = R::new(pad_x, y, tg.w.max(dg.w).min(inner), tg.h + dg.h + 2.0);
             media_text = Some((tg, dg));
             media = Some(r);
@@ -517,6 +534,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
     } else if photo_top && page.is_none() && poll.is_none() {
         // The time on the picture itself.
         meta_over = true;
+        meta_g = time_in(white());
         meta_y = y - pad_y - meta_g.h - 8.0;
         y -= pad_y;
     } else {
@@ -555,7 +573,7 @@ pub fn lay(m: &Message, place: Place, look: &Look, col: f32, time: &str, sender_
     let h = y + if meta_over { 0.0 } else { pad_y };
     let x = if ours { col - w } else { left_room };
     let bubble = R::new(x, 0.0, w, h);
-    let meta_x = bubble.right() - pad_x - meta_w + if meta_over { -6.0 } else { 0.0 };
+    let meta_x = bubble.right() - pad_x - meta_w + eye_space(m) + if meta_over { -6.0 } else { 0.0 };
     let reactions = lay_reactions(m, look, bubble.x, bubble.right(), bubble.bottom() + 4.0, max_w, if ours { Align::Right } else { Align::Left });
     let height = reactions.last().map_or(bubble.bottom(), |r| r.0.bottom());
     let at = |p: (f32, f32)| (p.0 + x, p.1);
@@ -665,6 +683,10 @@ pub struct Paint<'a> {
 }
 
 fn fill(gr: &mut Painter, b: Bounds<Pixels>, radius: impl Into<Corners<Pixels>>, color: Hsla) {
+    #[cfg(test)]
+    if let Some(fills) = gr.ext::<Vec<Bounds<Pixels>>>() {
+        fills.push(b);
+    }
     gr.paint_quad(quad(b, radius.into(), color, px(0.0), transparent_black(), BorderStyle::Solid));
 }
 
@@ -747,13 +769,15 @@ fn entity_hit(m: &Message, e: &Entity) -> Option<Hit> {
 /// large-emoji message (shared between painting, pointer edges, and hit-testing).
 pub fn bare_meta_rect(o: Point<Pixels>, m: &Message, laid: &Laid) -> Bounds<Pixels> {
     let (g, mp) = &laid.meta;
-    Bounds { origin: pt(o, *mp), size: size(px(g.w + 12.0 + if m.out { TICKS } else { 0.0 }), px(g.h + 4.0)) }
+    Bounds { origin: pt(o, *mp), size: size(px(time_pill_width(m, g)), px(g.h + 4.0)) }
 }
 
-/// Primary visible bounding box advertised for agent accessibility (`ListItem`)
-/// so `item_bounds(o, m, laid).center()` always falls inside `contains`.
-pub fn item_bounds(o: Point<Pixels>, m: &Message, laid: &Laid) -> Bounds<Pixels> {
-    match laid.shape {
+/// Give agents one visible target whose center hits the message.
+/// A sticker or a service notice can scroll out while its time or
+/// reactions are still on screen.
+pub fn item_bounds(o: Point<Pixels>, m: &Message, laid: &Laid, viewport: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let shown = |r: Bounds<Pixels>| viewport.intersects(&r).then(|| viewport.intersect(&r));
+    let primary = match laid.shape {
         Shape::Bare => {
             if let Some(r) = laid.media {
                 r.at(o)
@@ -764,7 +788,8 @@ pub fn item_bounds(o: Point<Pixels>, m: &Message, laid: &Laid) -> Bounds<Pixels>
             }
         }
         Shape::Bubble | Shape::Service => laid.bubble.at(o),
-    }
+    };
+    shown(primary).or_else(|| (laid.shape == Shape::Bare).then(|| bare_meta_rect(o, m, laid)).and_then(shown)).or_else(|| laid.reactions.iter().find_map(|(r, ..)| shown(r.at(o))))
 }
 
 /// Emit painted hit-region edges not already covered by [`hit_rects`] (which
@@ -886,7 +911,11 @@ pub fn paint(gr: &mut Painter, o: Point<Pixels>, m: &Message, laid: &Laid, pp: &
             let (g, _) = &laid.meta;
             let mr = style::snap(gr, bare_meta_rect(o, m, laid));
             fill(gr, mr, mr.size.height / 2.0, look.pill);
-            g.paint(gr, point(mr.origin.x + px(6.0), mr.origin.y + px(2.0)));
+            let mp = point(mr.origin.x + px(6.0 + eye_space(m)), mr.origin.y + px(2.0));
+            if m.views.is_some() {
+                eye(gr, point(mp.x - px(9.0), mr.center().y), look.pill_text);
+            }
+            g.paint(gr, mp);
             if m.out {
                 ticks(gr, point(mr.right() - px(6.0 + TICKS - 2.0), mr.center().y), pp.read, m.pending, look.pill_text);
             }
@@ -975,9 +1004,9 @@ pub fn paint(gr: &mut Painter, o: Point<Pixels>, m: &Message, laid: &Laid, pp: &
         look.dim
     };
     if laid.meta_over {
-        let mr = Bounds { origin: point(mp.x - px(6.0), mp.y - px(2.0)), size: size(px(g.w + 12.0 + if m.out { TICKS } else { 0.0 }), px(g.h + 4.0)) };
+        let mr = Bounds { origin: point(mp.x - px(6.0 + eye_space(m)), mp.y - px(2.0)), size: size(px(time_pill_width(m, g)), px(g.h + 4.0)) };
         let mr = style::snap(gr, mr);
-        fill(gr, mr, mr.size.height / 2.0, hsla(0.0, 0.0, 0.0, 110.0 / 255.0));
+        fill(gr, mr, mr.size.height / 2.0, photo_pill());
     }
     if m.views.is_some() {
         eye(gr, point(mp.x - px(9.0), mp.y + px(g.h / 2.0)), ink);
@@ -1069,7 +1098,7 @@ fn paint_media(gr: &mut Painter, r: Bounds<Pixels>, m: &Message, laid: &Laid, pp
                 triangle(gr, [(-6.0, -9.0), (-6.0, 9.0), (10.0, 0.0)], cc, white());
                 let g = line(&olo_tg::clock(*duration), META, font(FontWeight::NORMAL), white(), None);
                 let tr = Bounds { origin: point(rr.origin.x + px(6.0), rr.origin.y + px(6.0)), size: size(px(g.w + 10.0), px(g.h + 4.0)) };
-                fill(gr, tr, tr.size.height / 2.0, hsla(0.0, 0.0, 0.0, 120.0 / 255.0));
+                fill(gr, tr, tr.size.height / 2.0, photo_pill());
                 g.paint(gr, point(tr.origin.x + px(5.0), tr.origin.y + px(2.0)));
             }
             if let Some(f) = pp.progress {
@@ -1089,29 +1118,29 @@ fn paint_media(gr: &mut Painter, r: Bounds<Pixels>, m: &Message, laid: &Laid, pp
             if let Some(f) = pp.progress {
                 ring(gr, c, 18.0, f, white());
             }
-            // The waveform: bars of its samples, the part played in the
-            // accent; each on device pixels, two points wide, its height
-            // whole pixels standing on the same line.
+            // Count the bars at the same whole-pixel pitch we draw them
+            // with. At 1.5× each three-point step takes five pixels.
             let (left, top, right) = (r.origin.x + px(46.0), r.origin.y + px(4.0), r.right());
             let wh = 20.0;
-            let n = ((f32::from(right - left) / 3.0) as usize).max(1);
             let played = pp.playing.unwrap_or(0.0);
             let s = gr.scale_factor();
             let bottom = style::snap_coord(gr, top + px(wh));
-            let (w, step) = ((2.0 * s).round() / s, (3.0 * s).round() / s);
-            let x0 = style::snap_coord(gr, left);
+            let (w, step) = ((2.0 * s).round(), (3.0 * s).round());
+            let x0 = (f32::from(left) * s).round();
+            let span = (f32::from(right) * s).round() - x0;
+            let n = 1 + ((span - w) / step).max(0.0) as usize;
             for i in 0..n {
                 let v = if waveform.is_empty() { 4 } else { waveform[i * waveform.len() / n] } as f32;
                 let h = ((2.0 + v / 31.0 * wh).min(wh) * s).round().max(1.0) / s;
-                let x = x0 + px(i as f32 * step);
+                let x = x0 + i as f32 * step;
                 let ink = if (i as f32 / n as f32) < played { look.accent } else { look.accent.opacity(0.35) };
-                fill(gr, Bounds::from_corners(point(x, bottom - px(h)), point(x + px(w), bottom)), px(1.0), ink);
+                fill(gr, Bounds::from_corners(point(px(x / s), bottom - px(h)), point(px((x + w) / s), bottom)), px(1.0), ink);
             }
             let t = match pp.playing {
                 Some(f) => olo_tg::clock(f * duration),
                 None => olo_tg::clock(*duration),
             };
-            let g = line(&t, META, font(FontWeight::NORMAL), look.dim, None);
+            let g = line(&t, META, font(FontWeight::NORMAL), if m.out { look.ours_dim } else { look.dim }, None);
             g.paint(gr, point(left, bottom + px(3.0)));
         }
         Some(Media::Audio { .. }) | Some(Media::File { .. }) => {
@@ -1239,6 +1268,125 @@ pub fn ring(gr: &mut Painter, c: Point<Pixels>, radius: f32, fraction: f32, ink:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_voice_waveform_reaches_the_inset_without_leaving_the_bubble() {
+        use olo_kit::{Cx, Element, Styled as _, View, WindowOptions, canvas, lint};
+
+        struct Voice;
+        impl View for Voice {
+            type Message = ();
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                canvas(|gr, _| {
+                    let look = Look::of(&olo_kit::theme::palette());
+                    let place = Place { first: true, last: true, many: false };
+                    let m = Message { media: Some(Media::Voice { duration: 14., waveform: vec![16; 64], size: 23000 }), ..Default::default() };
+                    let laid = lay(&m, place, &look, 306., "3:31 PM", None, true);
+                    let style = Paint { look: &look, place, picture: None, sender_pic: None, progress: None, read: false, playing: None, selected: false };
+                    paint(gr, point(px(17.), px(10.)), &m, &laid, &style);
+                })
+                .size_full()
+            }
+        }
+        let _lint = lint::Lint::new();
+        let window = olo_kit::open_window(WindowOptions::new("Voice", 352., 112.), |_| Voice);
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            lint::drawn(&window, move |cx| cx.set_headless_scale(scale));
+            lint::settle(&window);
+            let gap = lint::drawn(&window, move |cx| {
+                assert_eq!(cx.scale_factor(), scale);
+                let before = cx.set_paint_ext(Some(Box::new(Vec::<Bounds<Pixels>>::new())));
+                cx.refresh();
+                assert!(cx.flush_now());
+                let fills = cx.set_paint_ext(before).unwrap().downcast::<Vec<Bounds<Pixels>>>().unwrap();
+                let right = |bars| fills.iter().filter(|r| (r.size.width <= px(3.)) == bars).map(|r| f32::from(r.right())).reduce(f32::max).unwrap();
+                right(false) - right(true)
+            });
+            assert!((PAD.0 - 0.5..=PAD.0 + 4.0).contains(&gap), "the final bar left {gap} points inside the bubble at {scale}×");
+        }
+        window.close();
+    }
+
+    /// Check the sent message as well as its time and ticks on the blue fill.
+    #[test]
+    fn the_time_on_ones_own_message_reads_in_every_look() {
+        use olo_kit::palette::{ThemeMode, contrast, looks, mix};
+        let rgba = |c: Hsla| {
+            let c = olo_kit::Rgba::from(c);
+            [c.r, c.g, c.b, c.a].map(|v| (v * 255.0).round() as u8)
+        };
+        let mut faults = Vec::new();
+        for theme in looks::THEMES {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let look = Look::of(&looks::palette(theme.id, mode));
+                let ground = rgba(look.ours);
+                for (what, ink) in [("message", look.text), ("time", look.ours_dim)] {
+                    let [r, g, b, a] = rgba(ink);
+                    let reads = contrast(mix(ground, [r, g, b, 255], f32::from(a) / 255.0), ground);
+                    if reads < 4.5 {
+                        faults.push(format!("{} {mode:?} {what}: {reads:.2}", theme.id));
+                    }
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// A time that lies on a pill of its own takes the colour made for that
+    /// pill, whoever sent it: under a sticker or a large emoji, and on a
+    /// photo, in every look. (Fault: it took a card's quiet grey, 1.1 to 1
+    /// on Classic's light pill, so a sticker's time couldn't be seen.)
+    #[test]
+    fn a_time_on_a_pill_takes_the_pills_colour() {
+        use olo_kit::palette::{ThemeMode, looks};
+        let sticker = Media::Sticker { emoji: "🚂".into(), animated: true, w: 512, h: 512 };
+        let photo = Media::Photo { w: 800, h: 600, thumb: None };
+        for theme in looks::THEMES {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let look = Look::of(&looks::palette(theme.id, mode));
+                let over = [("a sticker", "", Some(sticker.clone()), look.pill_text), ("a large emoji", "🎉", None, look.pill_text), ("a photo", "", Some(photo.clone()), white())];
+                for (what, text, media, ink) in over {
+                    let wanted = line("8:35 PM", META, font(FontWeight::NORMAL), ink, None);
+                    for out in [false, true] {
+                        let m = Message { out, text: text.into(), media: media.clone(), ..Message::default() };
+                        let laid = lay(&m, Place { first: true, last: true, many: false }, &look, 600.0, "8:35 PM", None, true);
+                        assert!(laid.meta_over, "{what}'s time lies on a pill");
+                        assert_eq!(format!("{:?}", laid.meta.0.shaped), format!("{:?}", wanted.shaped), "{what}'s time in {} {mode:?}, sent: {out}", theme.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A photo's white time, and a video's white length, read at 4.5 to 1 on
+    /// their pill where the picture is white. (Fault: 3.15 to 1 for the time.)
+    #[test]
+    fn a_photos_time_reads_on_a_white_photo() {
+        use olo_kit::palette::{contrast, mix};
+        let pill = olo_kit::Rgba::from(photo_pill());
+        let photo = [255, 255, 255, 255];
+        let ground = mix(photo, [pill.r, pill.g, pill.b, 1.0].map(|v| (v * 255.0).round() as u8), pill.a);
+        let reads = contrast([255, 255, 255, 255], ground);
+        assert!(reads >= 4.5, "{reads:.2} on {ground:?}");
+    }
+
+    #[test]
+    fn channel_view_count_keeps_its_eye_clear_of_the_last_word() {
+        let message = Message { text: "Morning update".into(), views: Some(18_204), ..Message::default() };
+        let look = Look::of(&olo_kit::theme::palette());
+        for col in [200., 440.] {
+            let laid = lay(&message, Place { first: true, last: true, many: false }, &look, col, "8:35 PM", None, true);
+            let (text, (x, y)) = laid.text.as_ref().unwrap();
+            let (_, (count, top)) = laid.meta;
+            // The eye is 10 pt wide and sits 4 pt before the number.
+            let left = count - 14.;
+            assert!(left >= laid.bubble.x + PAD.0, "view count outside its inset at {col}");
+            if top < y + text.h {
+                let edge = x + text.last_line().0;
+                assert!(left - edge >= 9.5, "text ends at {edge}, eye starts at {left}");
+            }
+        }
+    }
 
     #[test]
     fn a_link_preview_measures_and_hits_only_the_visible_rows() {
@@ -1389,6 +1537,32 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_part_of_a_message_has_an_agent_click_target() {
+        let look = Look::of(&olo_kit::theme::palette());
+        let o = point(px(16.0), px(40.0));
+        for message in [
+            Message { id: 1, media: Some(Media::Sticker { emoji: "🎉".into(), animated: false, w: 128, h: 140 }), ..Message::default() },
+            Message {
+                id: 2,
+                service: Some("Ann pinned a message".into()),
+                reactions_are_possible: true,
+                reactions: vec![olo_tg::Reaction { emoji: "👍".into(), count: 1, mine: false, custom_id: None }],
+                ..Message::default()
+            },
+        ] {
+            let laid = lay(&message, Place { first: true, last: true, many: true }, &look, 320.0, "8:10 PM", None, true);
+            let pill = if message.id == 1 { bare_meta_rect(o, &message, &laid) } else { laid.reactions[0].0.at(o) };
+            let viewport = Bounds::from_corners(point(px(0.), pill.center().y), point(px(360.), pill.bottom() + px(60.)));
+            let listed = item_bounds(o, &message, &laid, viewport).expect("the last pill is still visible");
+            assert!(listed.origin.y >= viewport.origin.y && listed.bottom() <= viewport.bottom(), "offscreen agent target {listed:?} in {viewport:?}");
+            assert!(contains(o, &message, &laid, listed.center()));
+            if message.id == 2 {
+                assert!(matches!(hit_at(o, &message, &laid, listed.center()), Some(Hit::Reaction(_))));
+            }
+        }
+    }
+
+    #[test]
     fn bare_narrow_wide_stickers_and_big_emoji_subrects_and_item_bounds() {
         let look = Look::of(&olo_kit::theme::palette());
         let o = point(px(16.0), px(40.0));
@@ -1405,14 +1579,23 @@ mod tests {
         for m in &cases {
             let laid = lay(m, Place { first: true, last: true, many: true }, &look, 360.0, "12:34 PM", None, true);
             assert_eq!(laid.shape, Shape::Bare);
-            let ib = item_bounds(o, m, &laid);
+            let ib = item_bounds(o, m, &laid, Bounds { origin: o, size: size(px(360.0), px(laid.height)) }).unwrap();
             assert!(contains(o, m, &laid, ib.center()), "item_bounds center must hit for bare message id={}", m.id);
             let meta = bare_meta_rect(o, m, &laid);
             assert!(contains(o, m, &laid, meta.center()), "timestamp pill center must hit for bare message id={}", m.id);
             let mut combined_edges = hit_rects(o, m, &laid);
             for_each_extra_pointer_edge(o, m, &laid, |r| combined_edges.push(r));
             assert!(combined_edges.contains(&meta), "combined pointer edges must include bare_meta_rect for id={}", m.id);
-            assert!(combined_edges.contains(&ib), "combined pointer edges must include primary media/emoji rect for id={}", m.id);
+            // Clipping reconstructs the width from the right edge. A fractional
+            // emoji width can round differently while all four edges still agree.
+            assert!(combined_edges.iter().any(|r| r.origin == ib.origin && r.bottom_right() == ib.bottom_right()), "pointer edges must match the agent target {ib:?} for id={}", m.id);
+            let c = ib.center();
+            for (d, inside) in [(px(0.5), true), (px(-0.5), false)] {
+                for q in [point(ib.left() + d, c.y), point(ib.right() - d, c.y), point(c.x, ib.top() + d), point(c.x, ib.bottom() - d)] {
+                    assert_eq!(contains(o, m, &laid, q), inside, "hover at {q:?} for id={}", m.id);
+                    assert_eq!(hit_at(o, m, &laid, q), (inside && m.media.is_some()).then_some(Hit::Media), "click at {q:?} for id={}", m.id);
+                }
+            }
             // Check empty horizontal strip beside whichever of content or timestamp is narrower.
             let b = laid.bubble.at(o);
             if meta.size.width + px(8.0) < b.size.width {

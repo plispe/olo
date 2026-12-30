@@ -4,7 +4,10 @@
 //! `--stop`, `--pause` and `--resume`, Deskbar's tray (a dot while
 //! recording, Pause and Stop Recording) and agents.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +15,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Going {
     pub pid: u32,
+    /// When that process started ([`crate::program::started`]): another
+    /// one may have its number once it has ended. 0: not said, as by a
+    /// recorder from before this was.
+    #[serde(default)]
+    pub start: u64,
     pub path: PathBuf,
     /// Seconds since the epoch.
     pub started: u64,
@@ -84,7 +92,8 @@ pub fn lock_path_for(display: &str) -> PathBuf {
 }
 
 /// Beside the status file while a recording is being discarded
-/// (`--discard`): the recorder, finishing, deletes what it made.
+/// (`--discard`): which recorder is to keep nothing of it, by its number
+/// and start ("12@8812"; empty, from an older `--discard`: the one going).
 pub fn discard_path_for(display: &str) -> PathBuf {
     path_for(display).with_extension("discard")
 }
@@ -105,10 +114,34 @@ pub fn path_for(display: &str) -> PathBuf {
     crate::runtime::state_dir().join(format!("recording-{display}.json"))
 }
 
-/// The recording going on `display`, if one is (its process alive).
+fn read_on(display: &str) -> io::Result<Option<Going>> {
+    let g: Going = serde_json::from_slice(&std::fs::read(path_for(display))?)?;
+    // A killed recorder keeps its PID and start time until its parent
+    // reaps it. Read the state and start together. The name can contain
+    // ')', so fields 3 and 22 are the first and twentieth after the last ')'.
+    let stat = std::fs::read(format!("/proc/{}/stat", g.pid))?;
+    let stat = String::from_utf8_lossy(&stat);
+    let (_, rest) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
+    let mut fields = rest.split_ascii_whitespace();
+    if matches!(fields.next(), Some("Z" | "X" | "x")) {
+        return Ok(None);
+    }
+    let start = fields.nth(18).and_then(|s| s.parse::<u64>().ok()).ok_or(io::ErrorKind::InvalidData)?;
+    Ok((g.start == 0 || g.start == start).then_some(g))
+}
+
+/// The recording on this program's display. A missing status or an exited
+/// recorder means there is none. Other read errors reach the caller.
+pub fn try_going() -> io::Result<Option<Going>> {
+    match read_on(&this_display()) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        result => result,
+    }
+}
+
+/// The live recording on `display`, if its status can be read.
 pub fn going_on(display: &str) -> Option<Going> {
-    let g: Going = serde_json::from_slice(&std::fs::read(path_for(display)).ok()?).ok()?;
-    Path::new(&format!("/proc/{}", g.pid)).exists().then_some(g)
+    read_on(display).ok().flatten()
 }
 
 /// The recording going on this program's display.

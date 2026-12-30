@@ -161,7 +161,10 @@ impl HostFixture {
                                 ResponseData::Agents(agents)
                             }
                             Request::BoardGet { .. } => ResponseData::Board(Vec::new()),
-                            Request::JobList { .. } if jobs => ResponseData::Jobs(vec![build(292)]),
+                            Request::JobList { .. } if jobs => {
+                                let stopped = JobRecord { status: JobStatus::Cancelled, exit_code: None, ..build(293) };
+                                ResponseData::Jobs(vec![stopped, build(292)])
+                            }
                             Request::JobHistory { before, .. } if jobs => {
                                 use olo_armada_proto::helm::{HistoryPage, Run};
                                 let last = before.map_or(291, |(at, _)| at - 1);
@@ -238,8 +241,16 @@ fn helm_opens_the_oldest_of_290_failures_without_merging_another_exit_or_host() 
         app.command("helm", cx);
         app.message(Msg::Helm(helm::Message::Page(helm::Page::History)), cx);
     });
-    assert!(comes_to_show(&window, "289 runs loaded"));
+    assert!(comes_to_show(&window, "290 runs loaded"));
     assert!(comes_to_show(&window, "Older hosts"));
+    for query in ["cancelled", "canceled", ""] {
+        ask(&window, move |app, cx| {
+            app.helm.search.update(cx, |field, cx| field.set_text(query.to_owned(), cx));
+            app.message(Msg::Helm(helm::Message::Search), cx);
+        });
+        assert!(comes_to_show(&window, if query.is_empty() { "290 runs loaded" } else { "1 run loaded" }));
+        assert!(comes_to_show(&window, "run-293"));
+    }
     let node = |words: &str| olo_kit::lint::nodes(&window).into_iter().find(|n| (n.role == "Row" || n.role == "Button") && n.name.as_deref().is_some_and(|s| s.contains(words))).unwrap();
     let click = |words: &str| {
         let row = node(words);
@@ -262,7 +273,7 @@ fn helm_opens_the_oldest_of_290_failures_without_merging_another_exit_or_host() 
     assert!(comes_to_show(&window, "Archive on Workshop"));
     assert_eq!(node("run-289").selected, Some(true));
     click("Load earlier runs");
-    assert!(comes_to_show(&window, "292 recent runs"));
+    assert!(comes_to_show(&window, "293 recent runs"));
     let chosen = node("run-289");
     assert_eq!((chosen.selected, chosen.y), (Some(true), y));
     assert!(comes_to_show(&window, "Show all 290 runs"));
@@ -282,6 +293,36 @@ fn helm_opens_the_oldest_of_290_failures_without_merging_another_exit_or_host() 
 
 fn send(stream: &mut UnixStream, frame: Frame) {
     writeln!(stream, "{}", serde_json::to_string(&frame).unwrap()).unwrap();
+}
+
+#[test]
+fn helm_lines_up_a_pin_without_an_agent_with_the_latest_activity_heading() {
+    use olo_armada_proto::helm::{Milestone, What};
+    use olo_kit::words::tr;
+
+    let _lint = olo_kit::lint::Lint::new();
+    let dir = crate::test_dir::TestDir::new("helm-activity");
+    let host = HostFixture::new("Office", "a", &dir.join("office.sock"));
+    let window = window_of(vec![host.entry.clone()]);
+    let mut watch = host.listing("office", "a", "First");
+    assert!(comes_saying(&window, "a", "Office", || ()));
+    ask(&window, |app, cx| app.command("helm", cx));
+    let project = Project {
+        tree: "t".into(),
+        name: "Shop".into(),
+        working: 1,
+        latest: Some(Milestone { seq: 1, at: 1, what: What::Pinned, by: String::new(), text: "Plan".into() }),
+        highlight: "Reading every landing".into(),
+        ..Default::default()
+    };
+    send(&mut watch, Frame { epoch: "office".into(), cursor: 1, host: None, projects: vec![project], removed: vec![] });
+    assert!(comes_to_show(&window, "Reading every landing"));
+    let lines = olo_kit::lint::drawn(&window, olo_kit::review::drawn_text);
+    window.close();
+    let left = |words: &str| lines.iter().find(|line| line.label == words).unwrap_or_else(|| panic!("missing {words:?} in {lines:?}")).left;
+    let heading = left(tr("Latest activity"));
+    assert_eq!(left(&olo_kit::tr!("{} pinned “{}”", tr("Someone"), "Plan")), heading);
+    assert_eq!(left("Reading every landing"), heading);
 }
 
 #[test]
@@ -580,6 +621,31 @@ fn a_held_project_refreshes_after_attach_or_its_deadline() {
         }
         while next() != "VaultList" {}
     }
+    window.close();
+}
+
+#[test]
+fn helm_opens_the_active_host_after_it_reconnects_in_the_background() {
+    use helm::{Key, Link, Message};
+    let _lint = olo_kit::lint::Lint::new();
+    let dir = crate::test_dir::TestDir::new("helm-reconnect");
+    let host = HostFixture::new("Office", "a", &dir.join("a.sock"));
+    let window = window_of(vec![host.entry.clone()]);
+    let _before = host.listing("before", "a", "Testing");
+    assert!(comes_saying(&window, "a", "Office", || ()));
+    // Leave Project between the lost connection and the host's next answer.
+    ask(&window, |app, cx| {
+        let generation = app.connections.generation("Office").unwrap();
+        app.message(Msg::HostLost("Office".into(), generation, String::new()), cx);
+        app.command("helm", cx);
+    });
+    let _after = host.listing("after", "a", "Packaging");
+    assert!(comes_to_show(&window, "Packaging"));
+    ask(&window, |app, cx| {
+        app.message(Msg::Helm(Message::Open(Key { host: "Office".into(), tree: "t".into(), link: Link::Project(Some("a".into())) })), cx);
+    });
+    olo_kit::lint::until_drawn(&window, "the visit to Office", |app, _| !app.navigation.waiting_for_test());
+    assert!(ask(&window, |app, _| !app.helm.active && app.conn.is_some() && app.current_agent_ref().is_some_and(|a| a.handle == "a")), "Project stayed disconnected");
     window.close();
 }
 
@@ -1028,6 +1094,61 @@ fn leads_all_tracks_arrivals_until_a_project_is_unchecked() {
 }
 
 #[test]
+fn a_cold_pane_can_paint_while_input_waits_for_a_numbered_base() {
+    use olo_armada_proto::helm_preview::{Appearance, Frame, Ink, Layout, Reply, Request, Row, Run, VERSION};
+    let _lint = olo_kit::lint::Lint::new();
+    let dir = crate::test_dir::TestDir::new("late-picture");
+    let host = HostFixture::serving("Office", "a", &dir.join("office.sock"), VERSION);
+    let window = window_of(vec![host.entry.clone()]);
+    let _listing = host.listing("first", "a", "Working");
+    assert!(comes_saying(&window, "c", "Office", || ()));
+    let (answer, held) = mpsc::channel();
+    *host.attach.lock().unwrap() = Some(held);
+    let (tx, writer) = mpsc::channel();
+    ask(&window, move |app, cx| {
+        app.pty_tx = tx;
+        app.unlocked_terminals.insert(app.agent_key("t", "c"));
+        app.message(Msg::ShowAgent("c".into()), cx);
+    });
+    while host.private.recv_timeout(WAIT).unwrap() != "Attach" {}
+    let (mut lines, mut out) = host.previews.recv_timeout(WAIT).unwrap();
+    let mut read = || serde_json::from_str::<Request>(&lines.next().unwrap().unwrap()).unwrap();
+    let Request::Terminals { watch, terminals } = read() else { panic!("no terminal watch") };
+    let tile = terminals.iter().position(|t| t.pty_id == "pty-2").unwrap() as u16;
+    while !matches!(read(), Request::Priority { visible, .. } if visible.contains(&tile)) {}
+    out.write_all(&Reply::Watching { watch }.encode().unwrap()).unwrap();
+    ask(&window, |app, cx| {
+        app.terminal.update(cx, |t, cx| {
+            t.redraw_time = Some(std::time::Instant::now());
+            t.paste_text("held".into(), cx);
+        });
+    });
+    let picture = |watch, revision, text: &str| Reply::Frame(Frame {
+        watch, tile, revision, seq: 1, frame_base: None,
+        source_cols: 80, source_rows: 1, top: 0, cols: 80, rows: 1, omitted_right: false,
+        layout: Some(Layout { cursor: None, alternate: false, wrapped: vec![], appearance: Some(Appearance {
+            own_colors: true, foreground: None, background: None, cursor: None, shape: 2, wide: false, blinking: false, password: false,
+        }) }),
+        changed: vec![Row { y: 0, runs: vec![Run { x: 0, width: text.len() as u16, text: text.into(), ink: Ink::default() }] }],
+    }).encode().unwrap();
+    out.write_all(&picture(watch - 1, 1, "stale")).unwrap();
+    out.write_all(&picture(watch, 2, "pending")).unwrap();
+    while !matches!(read(), Request::Consumed { revision: 2, applied: true, .. }) {}
+    // Consumed releases the sender before the window paints. Check
+    // input first so each frame has flushed before we read the painter.
+    assert!(ask(&window, |app, _| app.term_sync.input_pty().is_none()));
+    assert_eq!(ask(&window, |app, cx| app.terminal.read(cx).painted_line()), "pending");
+    assert!(writer.try_recv().is_err());
+    answer.send(ResponseData::PtyAttached { pty_id: "pty-2".into(), snapshot: b"Ready".to_vec(), cols: 80, rows: 24, seq: Some(2), ended: false }).unwrap();
+    assert_eq!(writer.recv_timeout(WAIT).unwrap().bytes, b"held");
+    out.write_all(&picture(watch, 3, "late")).unwrap();
+    while !matches!(read(), Request::Consumed { revision: 3, .. }) {}
+    assert!(ask(&window, |app, _| app.term_sync.attached_to("pty-2")));
+    assert_eq!(ask(&window, |app, cx| app.terminal.read(cx).painted_line()), "Ready");
+    window.close();
+}
+
+#[test]
 fn reconnecting_to_the_same_pty_discards_the_old_connections_typing() {
     use olo_armada_proto::helm_preview::{Appearance, Frame, Layout, Row, VERSION};
     let _lint = olo_kit::lint::Lint::new();
@@ -1052,14 +1173,26 @@ fn reconnecting_to_the_same_pty_discards_the_old_connections_typing() {
     attached();
     let second = block();
     ask(&window, |app, cx| {
-        let picture = Frame {
-            watch: 1, tile: 0, revision: 1, seq: 1, frame_base: None,
-            source_cols: 80, source_rows: 1, top: 0, cols: 80, rows: 1, omitted_right: false,
-            layout: Some(Layout { cursor: None, alternate: false, wrapped: vec![], appearance: Some(Appearance {
-                own_colors: true, foreground: None, background: None, cursor: None, shape: 2, wide: false, blinking: false, password: false,
-            }) }),
+        let picture = Arc::new(Frame {
+            watch: 1,
+            tile: 0,
+            revision: 1,
+            seq: 1,
+            frame_base: None,
+            source_cols: 80,
+            source_rows: 1,
+            top: 0,
+            cols: 80,
+            rows: 1,
+            omitted_right: false,
+            layout: Some(Layout {
+                cursor: None,
+                alternate: false,
+                wrapped: vec![],
+                appearance: Some(Appearance { own_colors: true, foreground: None, background: None, cursor: None, shape: 2, wide: false, blinking: false, password: false }),
+            }),
             changed: vec![Row { y: 0, runs: vec![] }],
-        };
+        });
         app.terminal.update(cx, |t, cx| {
             t.redraw_time = Some(std::time::Instant::now());
             t.begin_attach(Some("pty-2"), Some(&picture), cx);
@@ -1224,6 +1357,15 @@ fn a_full_watch_keeps_the_same_siblings_after_a_push_and_a_refresh() {
         (before, app.connections.watch_counts("Office"))
     });
     assert_eq!(before, after, "the refresh replaced a current watch");
+
+    // A bad parent link must not cost the first two agents their previews.
+    // Keep enough other terminals to fill the watch even if both are lost.
+    let mut listed: Vec<_> = (1..=MAX_TILES + 2).map(|n| sibling(&format!("w{n}"))).collect();
+    listed[0].parent_handle = Some("w2".into());
+    listed[1].parent_handle = Some("w1".into());
+    listed.reverse();
+    ask(&window, move |app, cx| app.apply_snapshot(listing(listed), false, cx));
+    assert_eq!(full_watch(), workers);
     window.close();
 }
 

@@ -111,14 +111,13 @@ pub enum Request {
     /// gives them (2 and 4: RSA with SHA-256 or SHA-512); once unlocked and
     /// the asking program's terminal session is allowed.
     SshSign { key: String, data: String, flags: u32 },
-    /// [`Request::SshKeys`] for a program on another machine (`origin`),
-    /// carried here by Rex for a host's terminals (SSH's agent
-    /// forwarding): answered to Rex alone.
+    /// Rex or Armada requests the public keys and item titles for a host.
+    /// Passwords checks the same host permission as [`Request::SshSignFor`]
+    /// and asks for approval on the first request if needed.
     SshKeysFor { origin: SshOrigin },
-    /// [`Request::SshSign`] for a program on another machine: once
-    /// unlocked and the person has allowed that machine (asked as a
-    /// terminal session is, by its name and address, and allowed
-    /// without asking while the tray says so). Answered to Rex alone.
+    /// Rex or Armada requests a signature for a host. Passwords asks by
+    /// name and address once unlocked, unless the host already has
+    /// permission or automatic approval covers this request.
     SshSignFor { origin: SshOrigin, key: String, data: String, flags: u32 },
     /// What's shared with agent screens (Agent Screens' Passwords tab and
     /// Shared with Every Screen), with every item it could share: once
@@ -246,6 +245,12 @@ pub enum CliQuery {
     /// `op://` references' values, in order.
     Resolve {
         references: Vec<String>,
+        /// A local lookup can leave missing references for the connected
+        /// desktop. Only a miss gives JSON null. A local attachment gives
+        /// `{"attachment":true}` so `op read` can ask FileGet for its bytes.
+        /// Older callers expect strings or a single error for the batch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        local_first: bool,
     },
     /// `op item create`: an item made in `vault` (else where new items
     /// go), or what it would be (`dry_run`), answered as `Item` is. Olo's
@@ -376,7 +381,9 @@ impl Assignment {
     /// (never in the value); the first period not escaped ends the
     /// section; the type is in brackets at the name's end.
     pub fn parse(text: &str) -> Result<Assignment, String> {
-        let bad = |why: &str| Err(format!("“{text}” isn’t an assignment statement ([section.]field[[type]]=value): {why}"));
+        // The value may be a password. Point to the mistake without
+        // quoting any part of the assignment.
+        let bad = |at: usize, why: &str| Err(format!("Invalid assignment at character {at} ({why}). Use [section.]field[[type]]=value."));
         // The name, read up to the first `=` not escaped; what's after
         // it is the value, as it is.
         let (mut name, mut value) = (Vec::<(char, bool)>::new(), None);
@@ -385,10 +392,10 @@ impl Assignment {
             match c {
                 '\\' => match chars.next() {
                     Some((_, e)) => name.push((e, true)),
-                    None => return bad("it ends with a backslash"),
+                    None => return bad(text.chars().count(), "it ends with a backslash"),
                 },
                 '=' => {
-                    value = Some(text[at + 1..].to_owned());
+                    value = Some(&text[at + 1..]);
                     break;
                 }
                 c => name.push((c, false)),
@@ -406,16 +413,18 @@ impl Assignment {
             Some(dot) => (Some(name[..dot].iter().map(|(c, _)| *c).collect::<String>()), name[dot + 1..].iter().map(|(c, _)| *c).collect::<String>()),
             None => (None, name.iter().map(|(c, _)| *c).collect()),
         };
+        // Count the backslashes too, as they appear in the input.
+        let after_name = || 1 + name.len() + name.iter().filter(|(_, escaped)| *escaped).count();
         if field.is_empty() {
-            return bad("no field named");
+            return bad(after_name(), "no field named");
         }
         if section.as_deref() == Some("") {
-            return bad("no section before the period");
+            return bad(1, "no section before the period");
         }
         if kind.as_deref() == Some("") {
-            return bad("no type in the brackets");
+            return bad(after_name() + 1, "no type in the brackets");
         }
-        Ok(Assignment { section, field, kind, value })
+        Ok(Assignment { section, field, kind, value: value.map(str::to_owned) })
     }
 }
 
@@ -1038,8 +1047,31 @@ pub fn rp_id_fits(rp_id: &str, url: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tools/dev/test_dir.rs"]
+mod test_dir;
+
+#[cfg(test)]
 mod tests {
     use super::Assignment;
+
+    #[test]
+    fn assignment_errors_never_echo_values() {
+        for (bad, at, reason) in [
+            ("=fixture", 1, "no field"),
+            ("section.=fixture", 9, "no field"),
+            (".field=fixture", 1, "no section"),
+            (r"section.key\=1[]=fixture=rest", 16, "no type"),
+            ("field[]=fixture\nsecond line", 7, "no type"),
+            ("clé[]=fixture", 5, "no type"),
+            (r"fixture\", 8, "backslash"),
+        ] {
+            let error = Assignment::parse(bad).unwrap_err();
+            assert!(!error.contains("fixture") && !error.contains("second line"));
+            assert!(error.contains(&format!("character {at}")), "{error}");
+            assert!(error.contains(reason) && error.contains("[section.]field[[type]]=value"), "{error}");
+        }
+    }
 
     /// Assignment statements as 1Password's `op` reads them.
     #[test]
@@ -1139,8 +1171,8 @@ mod tests {
 
     #[test]
     fn service() {
-        let dir = std::env::temp_dir().join(format!("keychain-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = super::test_dir::with_limit("keychain-test-", 107 - "/k.sock".len());
+        let dir = scratch.path();
         // SAFETY: tests in this module don't read the environment concurrently.
         unsafe { std::env::set_var("OLO_KEYCHAIN_SOCKET", dir.join("k.sock")) };
         serve(|incoming| {
@@ -1154,7 +1186,6 @@ mod tests {
         // The test binary isn't called olo-*, so it's refused.
         let r = call(&Request::Logins { url: "https://a.example/".into() });
         assert!(matches!(r, Ok(Response::Error { .. })), "{r:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

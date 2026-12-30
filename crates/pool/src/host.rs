@@ -16,11 +16,11 @@
 //! chose to a host (Sync from Desktop).
 
 use std::{
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,27 @@ pub fn desktop_socket() -> PathBuf {
     olo_xdg::state_dir().join("pool.sock")
 }
 
+/// The only operations that can discard an unresolved reset. An old
+/// host must reject the new envelope before it can attempt the change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum AccountChange {
+    Add {
+        provider: Provider,
+    },
+    SignIn {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Take {
+        accounts: Vec<Synced>,
+        #[serde(default)]
+        from: String,
+    },
+}
+
 /// One thing asked of a pool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -121,6 +142,11 @@ pub enum Ask {
         #[serde(default)]
         credit: Option<String>,
     },
+    ChangeAccount {
+        change: AccountChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<crate::gateway::ResetConfirmation>,
+    },
     /// Every account's quota read now.
     Refresh,
     /// "Never use usage credits", on or off.
@@ -146,6 +172,14 @@ pub enum Ask {
     Give {
         ids: Vec<String>,
         to: String,
+    },
+    /// A giver must support a safe return before a Sync begins.
+    GiveForSync {
+        ids: Vec<String>,
+        to: String,
+    },
+    ReturnSync {
+        receipt: String,
     },
     /// Accounts given by another pool taken in ([`Shared::take`]).
     Take {
@@ -264,7 +298,18 @@ impl Shared {
                 error: p.error.clone(),
                 save_error: p.save_error.clone(),
                 never_credits: p.saved.never_credits,
-                accounts: p.saved.accounts.iter().filter(|a| a.provider.is_served()).cloned().collect(),
+                accounts: p
+                    .saved
+                    .accounts
+                    .iter()
+                    .filter(|a| a.provider.is_served())
+                    .cloned()
+                    .map(|mut a| {
+                        a.hide_pending_grant();
+                        a.redeeming = None;
+                        a
+                    })
+                    .collect(),
                 sign_ins: p
                     .saved
                     .accounts
@@ -326,18 +371,28 @@ impl Shared {
     /// one. Its id, its name, and whether the pool had it already. Blocks
     /// (the client's files; the vault's save, ten seconds at most).
     pub fn add_local(self: &Arc<Self>, provider: Provider, target: Option<&str>) -> Result<(String, String, bool), String> {
+        self.add_local_confirmed(provider, target, None).map_err(|e| e.to_string())
+    }
+
+    fn add_local_confirmed(
+        self: &Arc<Self>,
+        provider: Provider,
+        target: Option<&str>,
+        confirmation: Option<&crate::gateway::ResetConfirmation>,
+    ) -> Result<(String, String, bool), crate::gateway::ChangeError> {
         let _work = crate::ownership::admit(provider)?;
         if !provider.is_served() {
-            return Err(format!("Token Manager doesn’t serve {}.", provider.client()));
+            return Err(format!(/* words */ "Token Manager doesn’t serve {}.", provider.client()).into());
         }
         let found = crate::import::this_computer(provider).found?;
         let said = SignedInAs { email: found.email.clone(), plan: found.plan.clone(), org: found.org.clone(), separate: false };
         let mut a = Account::new(crate::store::new_id(), found.name(), found.provider);
         (a.email, a.plan, a.org) = (found.email, found.plan, found.org);
-        let taken = self.take_sign_in(target, a, found.credential, said, |_| true)?.ok_or_else(|| "A newer sign-in for that account was taken meanwhile.".to_owned())?;
+        let taken =
+            self.take_sign_in_confirmed(target, a, found.credential, said, confirmation, |_| true)?.ok_or_else(|| /* words */ "A newer sign-in for that account was taken meanwhile.".to_owned())?;
         // (Said added once the vault holds it: a sign-in only memory has
         // is lost with the process.)
-        self.keep(Duration::from_secs(10)).map_err(|e| format!("{} was read, but couldn’t be saved yet ({e}). It is tried again by itself.", taken.1))?;
+        self.keep(Duration::from_secs(10)).map_err(|e| format!(/* words */ "{} was read, but couldn’t be saved yet ({e}). It is tried again by itself.", taken.1))?;
         Ok(taken)
     }
 }
@@ -351,63 +406,77 @@ pub const KEPT_ENV: &str = "OLO_POOL_HOST_KEPT";
 // plus time for the saver to write and reply.
 const SAVE_WITHIN: Duration = crate::store::LOCK_WAIT.saturating_add(Duration::from_secs(5));
 
+fn change_account(shared: &Arc<Shared>, change: AccountChange, confirmation: Option<&crate::gateway::ResetConfirmation>) -> Value {
+    use crate::gateway::ChangeError;
+    let taking = matches!(&change, AccountChange::Take { .. });
+    let result = match change {
+        AccountChange::Add { provider } => shared.add_local_confirmed(provider, None, confirmation).map(|(id, name, again)| json!({"ok": true, "id": id, "name": name, "again": again})),
+        AccountChange::SignIn { id } => {
+            let Some(provider) = shared.pool.lock().unwrap().account(&id).map(|a| a.provider) else {
+                return json!({"error": /* words */ "That account isn’t in Token Manager any more."});
+            };
+            shared.add_local_confirmed(provider, Some(&id), confirmation).map(|(id, name, _)| json!({"ok": true, "id": id, "name": name, "again": true}))
+        }
+        AccountChange::Remove { id } => {
+            let Some(name) = shared.pool.lock().unwrap().account(&id).map(|a| a.name.clone()) else {
+                return json!({"error": /* words */ "That account isn’t in Token Manager any more."});
+            };
+            shared.remove_confirmed(&id, confirmation).map(|()| json!({"ok": true, "name": name}))
+        }
+        AccountChange::Take { accounts, from } => shared.take_confirmed(accounts, &from, confirmation).map(|taken| json!({"ok": true, "taken": taken})),
+    };
+    let mut refusal = match result {
+        Ok(answer) => return answer,
+        // Older senders reclaim the sign-ins on any top-level error.
+        // They leave them here if the response has no `taken` list.
+        Err(ChangeError::TransferUncertain) => return json!({"transfer_uncertain": true}),
+        Err(ref why @ ChangeError::Confirm(ref need)) => json!({"error": why.to_string(), "confirm_reset": need}),
+        Err(why @ (ChangeError::Refused(_) | ChangeError::HandingOver | ChangeError::Claiming(_))) => json!({"error": why.to_string()}),
+    };
+    if taking {
+        refusal["not_taken"] = true.into();
+    }
+    refusal
+}
+
 /// Answers one asking (public for tests over the wire). `Watch`, `Stop`
 /// and `Upgrade` are the listener's own ([`serve`]).
 pub fn answer(shared: &Arc<Shared>, ask: Ask) -> Value {
+    let for_sync = matches!(&ask, Ask::GiveForSync { .. });
     let failed = |why: String| json!({"error": why});
     let done = || json!({"ok": true});
     match ask {
         Ask::Status => shared.hosted_status(),
         Ask::View { running } => serde_json::to_value(shared.view(running)).unwrap_or_else(|e| failed(e.to_string())),
         Ask::Watch => failed("a watch is kept open: `olo-pool-host watch`".into()),
-        Ask::Add { provider } => match shared.add_local(provider, None) {
-            Ok((id, name, again)) => json!({"ok": true, "id": id, "name": name, "again": again}),
-            Err(why) => failed(why),
-        },
-        Ask::SignIn { id } => {
-            let Some(provider) = shared.pool.lock().unwrap().account(&id).map(|a| a.provider) else { return failed("That account isn’t in Token Manager any more.".into()) };
-            match shared.add_local(provider, Some(&id)) {
-                Ok((id, name, _)) => json!({"ok": true, "id": id, "name": name, "again": true}),
-                Err(why) => failed(why),
-            }
-        }
-        Ask::Remove { id } => {
-            let Some(name) = shared.pool.lock().unwrap().account(&id).map(|a| a.name.clone()) else { return failed("That account isn’t in Token Manager any more.".into()) };
-            match shared.remove(&id) {
-                Ok(()) => json!({"ok": true, "name": name}),
-                Err(why) => failed(why),
-            }
-        }
+        Ask::ChangeAccount { change, confirmation } => change_account(shared, change, confirmation.as_ref()),
+        Ask::Add { provider } => change_account(shared, AccountChange::Add { provider }, None),
+        Ask::SignIn { id } => change_account(shared, AccountChange::SignIn { id }, None),
+        Ask::Remove { id } => change_account(shared, AccountChange::Remove { id }, None),
         Ask::Rename { id, name } => {
             let name = name.trim();
             if name.is_empty() {
-                return failed("An account needs a name.".into());
+                return failed(/* words */ "An account needs a name.".into());
             }
             shared.rename(&id, name).map_or_else(failed, |()| done())
         }
         Ask::Enable { id, on } => shared.set_enabled(&id, on).map_or_else(failed, |()| done()),
         Ask::Redeem { id, credit } => {
             if !shared.has_runtime() {
-                return failed("Token Manager’s gateway isn’t running yet.".into());
+                return failed(/* words */ "Token Manager’s gateway isn’t running yet.".into());
             }
             let s = shared.clone();
             match shared.wait(async move { s.redeem_credit(&id, credit.as_deref(), crate::gateway::Why::Asked).await }) {
                 Some(Ok(())) => done(),
                 Some(Err(e)) => failed(e.to_string()),
-                None => failed("The claim is taking longer than it should; look again in a minute.".into()),
+                None => failed(/* words */ "The claim is taking longer than it should; look again in a minute.".into()),
             }
         }
         Ask::Refresh => {
             shared.sync_soon(None);
             done()
         }
-        Ask::NeverCredits { on } => {
-            if shared.set_never_credits(on) {
-                done()
-            } else {
-                failed("Token Manager’s accounts aren’t open yet.".into())
-            }
-        }
+        Ask::NeverCredits { on } => shared.try_set_never_credits(on).map_or_else(failed, |()| done()),
         Ask::Client { provider, on } => {
             let port = crate::intercept::port();
             match crate::clients::set(provider, on, port) {
@@ -439,21 +508,24 @@ pub fn answer(shared: &Arc<Shared>, ask: Ask) -> Value {
             Ok(pid) => json!({"ok": true, "pid": pid}),
             Err(why) => failed(why.to_string()),
         },
-        Ask::Give { ids, to } => {
+        Ask::ReturnSync { receipt } => shared.return_sync(&receipt).map_or_else(failed, |()| done()),
+        Ask::Give { ids, to } | Ask::GiveForSync { ids, to } => {
             if !shared.has_runtime() {
-                return failed("Token Manager’s gateway isn’t running yet.".into());
+                return failed(/* words */ "Token Manager’s gateway isn’t running yet.".into());
             }
             let s = shared.clone();
-            match shared.wait(async move { s.give(&ids, &to).await }) {
-                Some(Ok(accounts)) => json!({"ok": true, "accounts": accounts}),
+            match shared.wait(async move {
+                let receipt = for_sync.then(crate::store::new_uuid);
+                let accounts = s.give_for_sync(&ids, &to, receipt.as_deref()).await?;
+                Ok::<_, String>((accounts, receipt))
+            }) {
+                Some(Ok((accounts, Some(receipt)))) => json!({"ok": true, "accounts": accounts, "receipt": receipt}),
+                Some(Ok((accounts, None))) => json!({"ok": true, "accounts": accounts}),
                 Some(Err(why)) => failed(why),
-                None => failed("Token Manager didn’t answer in time; nothing was given.".into()),
+                None => failed(/* words */ "Token Manager didn’t answer in time; nothing was given.".into()),
             }
         }
-        Ask::Take { accounts, from } => match shared.take(accounts, &from) {
-            Ok(taken) => json!({"ok": true, "taken": taken}),
-            Err(why) => failed(why),
-        },
+        Ask::Take { accounts, from } => change_account(shared, AccountChange::Take { accounts, from }, None),
         Ask::Stop => match shared.stop(SAVE_WITHIN) {
             Ok(()) => json!({"stopping": true}),
             Err(why) => failed(format!("Token Manager is still running. It couldn’t save the accounts. {why}")),
@@ -613,15 +685,15 @@ async fn watch(shared: Arc<Shared>, stream: UnixStream) {
 /// asked nothing more (one app serves a desktop's pool at a time:
 /// `olo_kit::instance`).
 pub fn serve_desktop(shared: Arc<Shared>) -> std::io::Result<()> {
-    listen(shared, desktop_socket(), true)
+    listen(shared, desktop_socket(), true, SAID_WITHIN)
 }
 
 /// Same as [`serve`], bound to `path` (for integration tests).
 pub fn serve_at(shared: Arc<Shared>, path: PathBuf) -> std::io::Result<()> {
-    listen(shared, path, false)
+    listen(shared, path, false, SAID_WITHIN)
 }
 
-fn listen(shared: Arc<Shared>, path: PathBuf, take_over: bool) -> std::io::Result<()> {
+fn listen(shared: Arc<Shared>, path: PathBuf, take_over: bool, within: Duration) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -633,16 +705,17 @@ fn listen(shared: Arc<Shared>, path: PathBuf, take_over: bool) -> std::io::Resul
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     std::thread::Builder::new().name("pool-host".into()).spawn(move || {
-        let reply = |stream: &mut UnixStream, said: Value| {
-            let _ = stream.write_all(format!("{said}\n").as_bytes());
-            let _ = stream.flush();
+        let reply = move |stream: &mut UnixStream, said: Value| {
+            if stream.set_nonblocking(true).is_ok() {
+                let _ = write_by(stream, format!("{said}\n").as_bytes(), Instant::now() + within);
+            }
         };
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             // (Whole within its time, and no longer than an asking is: one
             // that dribbles in, or never ends, holds this, the only thread
             // that takes them, no longer; Astra's second review, #43.)
-            let Ok(line) = read_said(&stream, SAID_WITHIN) else { continue };
+            let Ok(line) = read_said(&stream, within) else { continue };
             let ask = match serde_json::from_str::<Ask>(line.trim()) {
                 Ok(ask) => ask,
                 Err(e) => {
@@ -703,15 +776,17 @@ fn listen(shared: Arc<Shared>, path: PathBuf, take_over: bool) -> std::io::Resul
                     }
                 }
                 quick @ (Ask::Status | Ask::Rename { .. } | Ask::Enable { .. } | Ask::Refresh | Ask::NeverCredits { .. } | Ask::Capture) => {
-                    let said = answer(&shared, quick);
+                    let mut said = answer(&shared, quick);
+                    if !take_over && line.trim() == READY_PROBE {
+                        said["executable"] = executable().unwrap_or(Value::Null);
+                    }
                     reply(&mut stream, said);
                 }
                 slow => {
                     let s = shared.clone();
                     let _ = std::thread::Builder::new().name("pool-host-req".into()).spawn(move || {
                         let said = answer(&s, slow);
-                        let _ = stream.write_all(format!("{said}\n").as_bytes());
-                        let _ = stream.flush();
+                        reply(&mut stream, said);
                     });
                 }
             }
@@ -746,13 +821,137 @@ pub fn watch_here(mut said: impl FnMut(&str) -> bool) -> Result<(), String> {
     }
 }
 
+/// The longest one asking of the service on this machine takes: a hand-over
+/// may be a minute and a half in answering.
+pub const ASKED_WITHIN: Duration = Duration::from_secs(120);
+
 /// One asking put to the service on this machine, and its answer: what
 /// `olo-pool-host ctl` does with its input.
 pub fn ask_here(line: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(socket()).map_err(|e| format!("Token Manager isn’t running here ({e})."))?;
-    stream.write_all(format!("{}\n", line.trim()).as_bytes()).map_err(|e| e.to_string())?;
-    let said = read_said(&stream, Duration::from_secs(120))?;
+    ask_here_within(line, ASKED_WITHIN)
+}
+
+/// [`ask_here`], given up after `within`.
+pub fn ask_here_within(line: &str, within: Duration) -> Result<String, String> {
+    ask_at(&socket(), line, within)
+}
+
+/// The installer asks the new ctl whether it found an owner. The old
+/// service still gets a plain status request. Only connect can establish
+/// that nobody is listening, even if the service closes without a reply.
+pub const OWNER_PROBE: &str = r#"{"do":"status","if_running":true}"#;
+
+/// After start, the candidate ctl compares its executable with the one
+/// serving this socket. Older services answer with ordinary status.
+pub const READY_PROBE: &str = r#"{"do":"status","if_current":true}"#;
+
+// The service may have opened the previous build before the link moved.
+// /proc/self/exe still identifies that file after a rename or replacement.
+fn executable() -> Option<Value> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = std::fs::metadata("/proc/self/exe").ok()?;
+    Some(json!([file.dev(), file.ino()]))
+}
+
+/// `line` asked at the socket `path`, all of it (the connection, the asking,
+/// the answer) within `within`: a service that is stuck takes no connection
+/// once its queue is full, nor reads what it was sent.
+fn ask_at(path: &Path, line: &str, within: Duration) -> Result<String, String> {
+    let until = Instant::now() + within;
+    let probe = line.trim() == OWNER_PROBE;
+    let mut stream = match connect_by(path, until) {
+        Ok(stream) => stream,
+        Err(e) if probe && matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok("{\"running\":false}\n".into()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(LATE.into()),
+        Err(e) => return Err(format!("Token Manager isn’t running here ({e}).")),
+    };
+    let asked = format!("{}\n", if probe { r#"{"do":"status"}"# } else { line.trim() });
+    write_by(&mut stream, asked.as_bytes(), until)?;
+    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+    let said = read_said(&stream, left(until).ok_or(LATE)?)?;
+    if probe || line.trim() == READY_PROBE {
+        let status = serde_json::from_str::<Value>(&said).ok().filter(|reply| reply["accounts"].is_array()).ok_or("Token Manager here ended before it answered.")?;
+        if probe {
+            return Ok("{\"running\":true}\n".into());
+        }
+        let current = executable().is_some_and(|ours| ours == status["executable"]);
+        return Ok(format!("{{\"current\":{current}}}\n"));
+    }
     if said.trim().is_empty() { Err("Token Manager here ended before it answered.".into()) } else { Ok(format!("{said}\n")) }
+}
+
+/// Write a request or reply on a nonblocking control socket. A reader
+/// that stops or takes one buffer at a time gets one deadline in all.
+fn write_by(stream: &mut UnixStream, mut rest: &[u8], until: Instant) -> Result<(), String> {
+    while !rest.is_empty() {
+        left(until).ok_or(LATE)?;
+        match stream.write(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero.to_string()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                use std::os::fd::AsRawFd as _;
+                let mut socket = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                let ms = left(until).ok_or(LATE)?.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+                // SAFETY: poll has one writable entry and stream keeps its descriptor open.
+                if unsafe { libc::poll(&mut socket, 1, ms as i32) } < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(e.to_string());
+                    }
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// What is said of an asking its time ran out on.
+const LATE: &str = "It didn’t answer in time.";
+
+/// What is left till `until`: none where nothing is.
+fn left(until: Instant) -> Option<Duration> {
+    Some(until.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+}
+
+/// Connected to the socket `path` by `until`, or `WouldBlock`. (std's
+/// `connect` waits for good where the listener's queue is full.)
+fn connect_by(path: &Path, until: Instant) -> std::io::Result<UnixStream> {
+    use std::os::{
+        fd::{AsRawFd as _, FromRawFd as _},
+        unix::ffi::OsStrExt as _,
+    };
+    // (std's own check that it fits, with the 0 that ends it.)
+    std::os::unix::net::SocketAddr::from_pathname(path)?;
+    // SAFETY: all zeros is an empty address.
+    let mut to: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    to.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, byte) in to.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+        *to = *byte as libc::c_char;
+    }
+    // SAFETY: a new socket, whose descriptor is the stream's alone.
+    let stream = unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        UnixStream::from_raw_fd(fd)
+    };
+    loop {
+        // (Linux ends a connect at the time the socket has for writing.)
+        stream.set_write_timeout(Some(left(until).ok_or(ErrorKind::WouldBlock)?))?;
+        // SAFETY: `to` is a whole address, and its size is given.
+        if unsafe { libc::connect(stream.as_raw_fd(), (&raw const to).cast(), size_of::<libc::sockaddr_un>() as libc::socklen_t) } == 0 {
+            // A blocking send can refill its timeout for each buffer it sends.
+            stream.set_nonblocking(true)?;
+            return Ok(stream);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// The most one asking or answer on the control socket holds: every
@@ -768,15 +967,11 @@ const SAID_WITHIN: Duration = Duration::from_secs(30);
 /// not. What follows the line, if anything, isn't read.
 pub fn read_said(stream: &UnixStream, within: Duration) -> Result<String, String> {
     use std::io::Read as _;
-    let until = std::time::Instant::now() + within;
+    let until = Instant::now() + within;
     let mut said = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
     loop {
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Err("It didn’t answer in time.".into());
-        }
-        stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(left(until).ok_or(LATE)?)).map_err(|e| e.to_string())?;
         match (&mut &*stream).read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -786,8 +981,8 @@ pub fn read_said(stream: &UnixStream, within: Duration) -> Result<String, String
                 }
                 said.extend_from_slice(&chunk[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err("It didn’t answer in time.".into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(LATE.into()),
             Err(e) => return Err(e.to_string()),
         }
         if said.len() > MOST_SAID {
@@ -805,84 +1000,4 @@ pub fn read_said(stream: &UnixStream, within: Duration) -> Result<String, String
 mod test_child;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_stop_keeps_the_control_socket_open() {
-        // A mistaken exit(0) in the listener must fail this test.
-        if std::env::var_os("OLO_TEST_FAILED_STOP").is_none() {
-            let home = crate::test_dir::new("stop-");
-            test_child::run(
-                std::process::Command::new(std::env::current_exe().unwrap()).current_dir(home.path()).env_clear().env("HOME", home.path()).env("TMPDIR", home.path()).env("OLO_TEST_FAILED_STOP", "1"),
-            );
-            return;
-        }
-        let dir = std::env::current_dir().unwrap();
-        let blocked = dir.join("vault");
-        std::fs::write(&blocked, b"not a directory").unwrap();
-        let store = crate::store::Store::with_key(blocked.join("pool.vault"), [7; 32]);
-        let shared = Shared::new(Default::default(), Some(store), crate::upstream::Upstreams::fake("http://127.0.0.1:9"), || {});
-        shared.set_hosted();
-        let path = dir.join("control");
-        serve_at(shared.clone(), path.clone()).unwrap();
-        let ask = |line: &[u8]| {
-            let mut stream = UnixStream::connect(&path).unwrap();
-            stream.write_all(line).unwrap();
-            let answer = read_said(&stream, Duration::from_secs(75)).unwrap();
-            serde_json::from_str::<Value>(&answer).unwrap()
-        };
-        let reply = ask(b"{\"do\":\"stop\"}\n");
-        assert!(reply["error"].is_string() && reply["stopping"] != true, "{reply}");
-        assert!(!shared.drain.retired());
-        assert_eq!(ask(b"{\"do\":\"status\"}\n")["hosted"], true);
-    }
-
-    /// An asking on the control socket is read whole within its time and
-    /// no longer than one is, never to its end however long it runs, nor
-    /// waited on however slowly it comes (Astra's second review,
-    /// 2026-11-28, #43).
-    #[test]
-    fn an_asking_is_read_whole_in_its_time_and_no_longer() {
-        use std::io::Write as _;
-        let (mut a, b) = UnixStream::pair().unwrap();
-        a.write_all(b"{\"do\":\"status\"}\nmore").unwrap();
-        assert_eq!(read_said(&b, Duration::from_secs(5)).unwrap(), "{\"do\":\"status\"}");
-        // Too long: refused once it's past the most, never read to its end.
-        let (a, b) = UnixStream::pair().unwrap();
-        let writer = std::thread::spawn(move || {
-            let mut a = a;
-            let chunk = vec![b'x'; 1 << 20];
-            while a.write_all(&chunk).is_ok() {}
-        });
-        assert!(read_said(&b, Duration::from_secs(30)).unwrap_err().contains("longer"));
-        drop(b);
-        writer.join().unwrap();
-        // Slow: given up once its time is out, whatever it still sends.
-        let (mut a, b) = UnixStream::pair().unwrap();
-        a.write_all(b"{\"do\"").unwrap();
-        let started = std::time::Instant::now();
-        assert!(read_said(&b, Duration::from_millis(300)).unwrap_err().contains("in time"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// What Rex's installer asks of the program on a host reads as
-    /// written (the upgrade it asks first, and a stop), and what a
-    /// desktop's pool from before asks of a host isn't understood: none of
-    /// it is done, its sign-ins neither handed out nor taken away.
-    #[test]
-    fn the_installers_askings_read_and_a_pool_from_befores_dont() {
-        assert!(matches!(serde_json::from_str::<Ask>(r#"{"do":"upgrade"}"#), Ok(Ask::Upgrade)));
-        assert!(matches!(serde_json::from_str::<Ask>(r#"{"do":"stop"}"#), Ok(Ask::Stop)));
-        assert!(matches!(serde_json::from_str::<Ask>(r#"{"do":"view"}"#), Ok(Ask::View { running: false })));
-        for from_before in [
-            r#"{"do":"carry","carried":{"from":"desk","accounts":[]}}"#,
-            r#"{"do":"lend","id":"a","at_least":60}"#,
-            r#"{"do":"give_back","id":"a","to":"this computer"}"#,
-            r#"{"do":"redeem","provider":"claude","family":"opus","op_id":"op-1","timeout_secs":90}"#,
-            r#"{"do":"reboot"}"#,
-        ] {
-            assert!(serde_json::from_str::<Ask>(from_before).is_err(), "{from_before}");
-        }
-    }
-}
+mod tests;

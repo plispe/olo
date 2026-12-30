@@ -7,16 +7,36 @@ once"; docs/AGENT-NOTES.md, "Rex over a slow link, tried here").
     with Rig("shell", delay=300) as r:      # or "box", "box-nosync", "line" (tui.py), or a command line
         r.type("echo hi"); print(r.shot("typed"))
 
-Its files are under REX_SLOW_DIR (/var/tmp/olo-rex-slow unless set), a scratch home, runtime and Rex server of its
-own among them, and its session is REX_SLOW_NAME ("rexslow" unless set): with both its own, any number of rigs run at
-once (at_once.py runs a script for several jobs so); the app is this tree's build (dev unless `release=True`), in a `tsession`. Nothing is on the
-person's screen or session, and the only processes ended are the ones started here, by their pids. It needs the
-`rex` command (the server it starts is a scratch one, at a socket of its own)."""
-import contextlib, json, os, shutil, signal, socket, subprocess, sys, time
+Each run prints its own folder for screenshots, logs and the test Rex server. Set REX_SLOW_DIR to
+choose one. The session name defaults to rexslow. Set REX_SLOW_NAME to choose another. Use at_once.py
+to run several jobs, each with its own folder and session. The rig starts this tree's Rex app in a
+headless tsession, using the dev build unless release=True. The rex command starts a test server
+on a private socket."""
+import atexit, contextlib, json, os, runpy, shutil, signal, socket, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
-D = os.environ.get("REX_SLOW_DIR", "/var/tmp/olo-rex-slow"); R3 = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+R3 = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+PATHS = runpy.run_path(os.path.join(R3, "tools/dev/tsession-paths"))
+D = os.environ.get("REX_SLOW_DIR")
+if not D:
+    D = PATHS["check_root"]("rexslow", max_bytes=48)
+    # Keep pictures and diagnostics, but leave no folder after --help.
+    @atexit.register
+    def report_directory():
+        try:
+            os.rmdir(D)
+        except OSError:
+            print(f"Rex test files in {D}", file=sys.stderr)
+
+D = os.path.abspath(D)
+DESKTOP = PATHS["check_root"]("rexslow") if PATHS["PRIVATE"] else os.path.join(D, "desktop")
+if PATHS["PRIVATE"]:
+    atexit.register(shutil.rmtree, DESKTOP, ignore_errors=True)
+DESKS, RUNTIME = PATHS["paths"](os.getuid(), DESKTOP)
+BUILD = runpy.run_path(os.path.join(R3, "tools/dev/dev-build"))
+DEV = BUILD["bin_dir"]()
 ENV = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "OLO_SOCKET", "REX_SESSION", "REX_BLOCK", "SSH_AUTH_SOCK")}
-ENV.update(XDG_STATE_HOME=f"{D}/state")
+ENV.update(REX_SERVER=f"unix://{D}/rex/rex.sock", REX_SERVER_SOCKET=f"{D}/rex/rex.sock", OLO_REX_AGENTS_DIR=f"{D}/agents")
+ENV.update(XDG_STATE_HOME=f"{D}/state", TSESSION_DIR=DESKTOP, XDG_RUNTIME_DIR=RUNTIME)
 CODES = dict(zip("1234567890", range(2, 12))) | dict(zip("qwertyuiop", range(16, 26))) | dict(zip("asdfghjkl", range(30, 39))) | dict(zip("zxcvbnm", range(44, 51))) | {" ": 57, "\n": 28, "\b": 14, "/": 53, "-": 12, ".": 52, "<": 105, ">": 106, "\t": 15}
 PROGRAMS = {
     "shell": "PS1='\\[\\e[1;32m\\]you@far\\[\\e[0m\\]:\\[\\e[1;34m\\]~/project\\[\\e[0m\\]$ ' exec bash --norc -i",
@@ -32,10 +52,11 @@ class Rig:
         # (Its headless session's name: REX_SLOW_NAME, else "rexslow". With REX_SLOW_DIR it is what keeps rigs
         # apart, so several run at once: at_once.py.)
         self.name = self.name or os.environ.get("REX_SLOW_NAME", "rexslow")
-        self.bin = bin or f"{R3}/target/{'release' if release else 'debug'}/olo-rex"
+        folder = DEV.parent / "release" if release else DEV
+        self.bin = bin or f"{folder}/olo-rex"
         # Olo's helper on the host (olo-rex-link), behind the link as it is behind SSH: True for this tree's
         # build of it, or a path.
-        self.helper = f"{R3}/target/{'release' if release else 'debug'}/olo-rex-link" if helper is True else helper
+        self.helper = f"{folder}/olo-rex-link" if helper is True else helper
         # A far host too (farhost.py: an SSH server of the rig's own, the scratch Rex server behind it), saved in
         # the app as "far" and its session the one typed into; `grants`: what it may do here (Rex's old
         # per-host permissions, as its settings file held them: {"allow_open_url": True, …}).
@@ -49,7 +70,10 @@ class Rig:
         self.settings = settings or {}
         self.procs = []
     def ts(self, *a):
-        return subprocess.run(["/usr/bin/python3", f"{R3}/tools/dev/tsession", *a], capture_output=True, text=True, env=ENV).stdout
+        answer = subprocess.run(["/usr/bin/python3", f"{R3}/tools/dev/tsession", *a], capture_output=True, text=True, env=ENV)
+        if answer.returncode and a[0] == "start":
+            raise RuntimeError(f"tsession start: {answer.stderr.strip()}")
+        return answer.stdout
     def scratch(self, *a):
         """A command of the scratch Rex (`rex …` or `server`), away from the person's: a home, a runtime folder
         and a server socket of its own."""
@@ -61,6 +85,7 @@ class Rig:
         shutil.rmtree(f"{D}/state/olo/windows", ignore_errors=True)
         os.chmod(f"{D}/runtime", 0o700)
         sock = f"unix://{D}/rex/rex.sock"
+        env.update(REX_SERVER=sock, OLO_REX_AGENTS_DIR=f"{D}/agents")
         if a[0] == "server":
             return ["rex", "-S", sock, "server", "run", "--listen", sock, "--state-dir", f"{D}/rex/state", "--restore=false"], env
         return ["rex", "-S", sock, "--autostart=false", *a[1:]], env
@@ -94,7 +119,7 @@ class Rig:
         link = ["/usr/bin/python3", f"{HERE}/slowlink.py", f"{D}/link.sock", f"{D}/rex/rex.sock", str(self.delay), str(self.jitter), str(self.stall[0]), str(self.stall[1])]
         dial, env = self.scratch("rex", "__internal", "dial-stdio")
         if self.helper:
-            assert os.path.exists(self.helper), f"no helper at {self.helper}: cargo build -p olo-rex-link"
+            assert os.path.exists(self.helper), f"no helper at {self.helper}: tools/dev/dev-build -p olo-rex-link"
             env["REX_SLOW_HELPER"] = json.dumps([self.helper, "--", *dial])
         self.procs.append(started(subprocess.Popen(link, env=env, cwd=D, **quiet)))
         while not os.path.exists(f"{D}/link.sock") and time.monotonic() < end: time.sleep(0.05)
@@ -103,9 +128,9 @@ class Rig:
         self.host()
         home = f"{D}/home-app"
         os.makedirs(home, exist_ok=True)
-        self.ts("start", self.name, self.size, "--home", home, "--owner", "none")
+        self.ts("start", self.name, self.size, "--home", home, "--owner", str(os.getpid()))
         # (The session's own config folder is where its apps read their settings.)
-        config = f"/var/tmp/olo-dev/{self.name}/config/olo"
+        config = f"{DESKS}/{self.name}/config/olo"
         os.makedirs(config, exist_ok=True)
         settings = {"type_ahead": self.type_ahead}
         agent = ""
@@ -184,13 +209,13 @@ class Rig:
         self.ts("click", self.name, str(c["x"] + c["width"] * 2 // 3), str(c["y"] + c["height"] // 2)); time.sleep(0.4 + 2 * self.delay / 1000)
         return self
     def keychain(self):
-        """A stand-in for Passwords at the rig's keychain socket (cargo build -p olo-keychain --examples): it
+        """A stand-in for Passwords at the rig's keychain socket (tools/dev/dev-build -p olo-keychain --example olo-keychain-stand-in): it
         answers a host's SSH agent requests with one made-up key, and writes who asked into the file given back."""
         asked = f"{D}/asked.txt"
         for f in (asked, f"{D}/keychain.sock"):
             with contextlib.suppress(FileNotFoundError): os.remove(f)
-        stand_in = f"{R3}/target/debug/examples/olo-keychain-stand-in"
-        assert os.path.exists(stand_in), "cargo build -p olo-keychain --examples"
+        stand_in = f"{DEV}/examples/olo-keychain-stand-in"
+        assert os.path.exists(stand_in), "tools/dev/dev-build -p olo-keychain --example olo-keychain-stand-in"
         self.procs.append(started(subprocess.Popen([stand_in, asked], env=dict(ENV, OLO_KEYCHAIN_SOCKET=f"{D}/keychain.sock"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)))
         end = time.monotonic() + 5
         while not os.path.exists(f"{D}/keychain.sock") and time.monotonic() < end: time.sleep(0.05)
@@ -263,7 +288,7 @@ class Rig:
         """A menu command of the app, by its name (as an agent would choose it)."""
         s = socket.socket(socket.AF_UNIX); s.settimeout(6)
         try:
-            s.connect(f"/run/user/{os.getuid()}/olo-menus-{self.win['pid']}.sock"); s.sendall((json.dumps({"invoke": command}) + "\n").encode())
+            s.connect(f"{RUNTIME}/olo-menus-{self.win['pid']}.sock"); s.sendall((json.dumps({"invoke": command}) + "\n").encode())
             return json.loads(s.makefile().readline() or "null")
         except (OSError, ValueError) as e:
             return {"error": str(e)}
@@ -272,7 +297,7 @@ class Rig:
     def tree(self, pid=None):
         s = socket.socket(socket.AF_UNIX); s.settimeout(4)
         try:
-            s.connect(f"/run/user/{os.getuid()}/olo-menus-{pid or self.win['pid']}.sock"); s.sendall(b'{"tree":true}\n')
+            s.connect(f"{RUNTIME}/olo-menus-{pid or self.win['pid']}.sock"); s.sendall(b'{"tree":true}\n')
             return json.loads(s.makefile().readline() or "[]")
         except (OSError, ValueError):
             return None

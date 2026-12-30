@@ -14,7 +14,7 @@ use olo_kit::{
     size, style,
     widgets::{
         AlertFrame, Button, CheckBox, MenuField,
-        alert::{ALERT_ICON, ALERT_TEXT_X, alert_title, button_row, paragraph, paragraph_height},
+        alert::{ALERT_ICON, ALERT_TEXT_X, alert_title, button_row, paragraph, paragraph_height, question, question_height},
     },
 };
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -30,7 +30,7 @@ const ICON: &str = "security";
 const COLUMN: f32 = WIDTH - ALERT_TEXT_X - m::WINDOW_INSET;
 
 /// A choice the dialog offers: with no options, yes or no.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Choice {
     pub id: String,
     pub label: String,
@@ -47,6 +47,8 @@ pub struct Ask {
     pub body: String,
     pub deny: String,
     pub grant: String,
+    /// RemoteDesktop asks for control without sharing a screen.
+    pub remote_control: bool,
     pub icon: String,
     pub choices: Vec<Choice>,
     /// The answer: the choices made, if granted (None: denied).
@@ -94,6 +96,7 @@ impl Access {
             body,
             deny: string(&options, "deny_label"),
             grant: string(&options, "grant_label"),
+            remote_control: false,
             icon: string(&options, "icon"),
             choices,
             reply: tx,
@@ -115,6 +118,7 @@ pub struct Dialog {
     body: String,
     deny: String,
     grant: String,
+    remote_control: bool,
     icon: String,
     /// The icon shown, when there's no picture.
     named: &'static str,
@@ -124,10 +128,17 @@ pub struct Dialog {
     picked: Vec<usize>,
 }
 
+/// The height of a title too long for one line of the text column, as an
+/// app's long name makes it (None: it fits on one).
+fn wrapped_title(title: &str) -> Option<f32> {
+    let height = question_height(title, COLUMN);
+    (height > question_height("", COLUMN)).then_some(height)
+}
+
 /// Its height for `ask`: the question, what it means, the choices, the
 /// buttons.
 fn height(ask: &Ask) -> f32 {
-    let mut text = m::LABEL_ROW + m::TIGHT;
+    let mut text = wrapped_title(&ask.title).unwrap_or(m::LABEL_ROW) + m::TIGHT;
     for t in [&ask.subtitle, &ask.body] {
         if !t.is_empty() {
             text += paragraph_height(t, COLUMN) + m::TIGHT;
@@ -143,9 +154,16 @@ fn icon(named: &str) -> &'static str {
     ["camera", "microphone", "screenshot", "display", "people"].into_iter().find(|n| named.contains(n)).filter(|n| olo_xdg::find_icon(n, 32).is_some()).unwrap_or(ICON)
 }
 
+fn window(ask: &Ask) -> WindowOptions {
+    WindowOptions::alert("Permission", WIDTH, height(ask))
+}
+
 pub fn open(ask: Ask) -> WindowHandle<Dialog> {
-    let options = ui::over(WindowOptions::alert("Permission", WIDTH, height(&ask)), &ask.parent);
-    ui::open(options, move |_| {
+    ui::open(ui::over(window(&ask), &ask.parent), move |_| Dialog::new(ask))
+}
+
+impl Dialog {
+    fn new(ask: Ask) -> Self {
         let on = ask.choices.iter().map(|ch| ch.initial == "true").collect();
         let picked = ask.choices.iter().map(|ch| ch.options.iter().position(|(o, _)| *o == ch.initial).unwrap_or(0)).collect();
         Dialog {
@@ -155,18 +173,20 @@ pub fn open(ask: Ask) -> WindowHandle<Dialog> {
             body: ask.body,
             deny: ask.deny,
             grant: ask.grant,
+            remote_control: ask.remote_control,
             named: icon(&ask.icon),
             icon: ask.icon,
             choices: ask.choices,
             on,
             picked,
         }
-    })
-}
+    }
 
-impl Dialog {
     /// Answered: granted with the choices made, or denied; the window goes.
     fn finish(&mut self, granted: bool, cx: &mut Cx<Self>) {
+        if granted && self.remote_control && !ui::can_grant(cx) {
+            return;
+        }
         let made = granted.then(|| {
             self.choices
                 .iter()
@@ -210,7 +230,8 @@ impl View for Dialog {
                 .size_full(),
             );
         }
-        frame = frame.child(alert_title(SharedString::from(self.title.clone())));
+        let title = SharedString::from(self.title.clone());
+        frame = if wrapped_title(&self.title).is_some() { frame.child(question(title)) } else { frame.child(alert_title(title)) };
         for t in [&self.subtitle, &self.body] {
             if !t.is_empty() {
                 frame = frame.child(div().mt(px(m::TIGHT)).child(paragraph(t.clone())));
@@ -235,11 +256,10 @@ impl View for Dialog {
                 ));
             }
         }
-        let deny = if self.deny.is_empty() { "Deny".to_owned() } else { self.deny.clone() };
-        let grant = if self.grant.is_empty() { "Allow".to_owned() } else { self.grant.clone() };
-        let no = Button::new(deny).on_click(cx.listener(|d: &mut Dialog, _: &ClickEvent, cx| d.finish(false, cx)));
-        // (Return grants: the default button. Escape denies.)
-        let yes = Button::new(grant).default(true).on_click(cx.listener(|d: &mut Dialog, _: &ClickEvent, cx| d.finish(true, cx)));
+        let deny = if self.deny.is_empty() { olo_kit::words::tr("Deny").to_owned() } else { self.deny.clone() };
+        let grant = if self.grant.is_empty() { olo_kit::words::tr("Allow").to_owned() } else { self.grant.clone() };
+        let no = Button::new(deny).default(self.remote_control).on_click(cx.listener(|d: &mut Dialog, _: &ClickEvent, cx| d.finish(false, cx)));
+        let yes = Button::new(grant).default(!self.remote_control).enabled(!self.remote_control || ui::can_grant(cx)).on_click(cx.listener(|d: &mut Dialog, _: &ClickEvent, cx| d.finish(true, cx)));
         div()
             .size_full()
             .on_window_key_down(cx.listener(|d: &mut Dialog, e: &KeyDownEvent, cx| {
@@ -248,5 +268,67 @@ impl View for Dialog {
                 }
             }))
             .child(frame.child(div().min_h(px(0.0)).child(choices)).child(div().flex_1()).child(button_row().child(no).child(yes)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olo_kit::lint::{Lint, assert_clean};
+
+    #[test]
+    fn permission_buttons_translate_only_the_portals_defaults() {
+        crate::test_language::in_language("de", || {
+            let mut lint = Lint::new();
+            for (deny, grant, expected) in [("", "", ["Ablehnen", "Erlauben"]), ("Deny", "Allow", ["Deny", "Allow"])] {
+                let ask = move || Ask {
+                    request: String::new(),
+                    parent: String::new(),
+                    title: "Studio".into(),
+                    subtitle: String::new(),
+                    body: String::new(),
+                    deny: deny.into(),
+                    grant: grant.into(),
+                    remote_control: false,
+                    icon: String::new(),
+                    choices: Vec::new(),
+                    reply: async_channel::bounded(1).0,
+                };
+                let shown = lint.trees(&window(&ask()), move |_| Dialog::new(ask()));
+                let buttons: Vec<_> = shown[0].1.iter().filter(|n| n.role == "Button").filter_map(|n| n.name.as_deref()).collect();
+                assert_eq!(buttons, expected);
+            }
+        });
+    }
+
+    /// The question is read whole however long the app's name is: it takes
+    /// a second line, and the dialog is as much taller, so that nothing
+    /// under it is crowded or cut.
+    #[ignore = "live: rendering, headless windows"]
+    #[test]
+    fn a_long_name_is_read_whole_in_the_question() {
+        let mut lint = Lint::new();
+        let asked = |name: &str| Ask {
+            request: String::new(),
+            parent: String::new(),
+            title: olo_kit::tr!("Allow {} to control this computer?", name),
+            subtitle: "It will be able to type and to move the pointer and click, as if you did.".into(),
+            body: "To stop it, click the sharing icon in Deskbar and choose Stop Remote Control.".into(),
+            deny: "Don’t Allow".into(),
+            grant: "Allow".into(),
+            remote_control: true,
+            icon: "display".into(),
+            choices: Vec::new(),
+            reply: async_channel::bounded(1).0,
+        };
+        let mut lines = |name: &'static str| {
+            let options = window(&asked(name));
+            assert_clean(name, &lint.window(&options, move |_| Dialog::new(asked(name))));
+            let shown = lint.trees(&options, move |_| Dialog::new(asked(name)));
+            let title = shown[0].1.iter().find(|n| n.name.as_deref() == Some(asked(name).title.as_str())).expect("the question");
+            (title.height / m::LABEL_ROW).round()
+        };
+        assert_eq!(lines("Studio"), 1.0);
+        assert_eq!(lines("Remote Desktop Connection Manager"), 2.0);
     }
 }

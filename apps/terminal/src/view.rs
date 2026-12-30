@@ -1479,17 +1479,19 @@ pub fn kitty_key(k: Key, mode: TermMode, event: u8) -> Option<Vec<u8>> {
     None
 }
 
-/// What a key pressed (or let go) does to the screen: bytes for the
-/// program, the history scrolled; false if it's left to the text it types.
-/// `pressed`, `repeat`: the event; Ctrl here is the shell's (the command
-/// key, ⌘, was taken out by the caller: it's Terminal's or goes on as
-/// Ctrl+key).
-pub fn key(s: &Session, k: Key, pressed: bool, repeat: bool) -> bool {
+/// A scroll consumes its press locally. Only send a release when the
+/// program asked for it, using the modifiers that reached the program.
+pub struct Press {
+    pub handled: bool,
+    pub release: Option<Vec<u8>>,
+}
+
+pub fn key(s: &Session, k: Key, repeat: bool) -> Press {
     if s.exited.is_some() {
-        return false;
+        return Press { handled: false, release: None };
     }
     let mode = s.input_mode();
-    if pressed && k.shift && !mode.contains(TermMode::ALT_SCREEN) {
+    if k.shift && !mode.contains(TermMode::ALT_SCREEN) {
         // Shift+Page Up/Down scroll the history, as everywhere.
         let page = s.size.rows as i32 - 1;
         let scroll = match k.name {
@@ -1501,36 +1503,29 @@ pub fn key(s: &Session, k: Key, pressed: bool, repeat: bool) -> bool {
         };
         if let Some(sc) = scroll {
             s.scroll(sc);
-            return true;
+            return Press { handled: true, release: None };
         }
     }
-    if mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
-        let event = if !pressed {
-            3
-        } else if repeat {
-            2
-        } else {
-            1
-        };
-        if let Some(bytes) = kitty_key(k, mode, event) {
-            if pressed {
-                s.typed();
-            }
-            s.write(bytes);
-            return true;
-        }
+    let release = if repeat { None } else { kitty_key(k, mode, 3) };
+    let pressed = if mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) { kitty_key(k, mode, if repeat { 2 } else { 1 }) } else { None };
+    if let Some(bytes) = pressed.or_else(|| key_bytes(k, mode)) {
+        s.typed();
+        s.write(bytes);
+        Press { handled: true, release }
+    } else {
+        // Ordinary typing reaches the program through text input.
+        Press { handled: false, release }
     }
-    if !pressed {
-        return false;
+}
+
+pub fn release(s: &Session, bytes: Option<Vec<u8>>) -> bool {
+    if let Some(bytes) = bytes
+        && s.input_mode().contains(TermMode::REPORT_EVENT_TYPES)
+    {
+        s.write(bytes);
+        return true;
     }
-    match key_bytes(k, mode) {
-        Some(bytes) => {
-            s.typed();
-            s.write(bytes);
-            true
-        }
-        None => false,
-    }
+    false
 }
 
 /// Text typed (or an input method's): to the program.
@@ -1624,6 +1619,18 @@ impl Mouse {
 
     pub(crate) fn cancel_link_press(&mut self) {
         self.link_press = None;
+    }
+
+    /// A hidden pane won't receive the window's next mouse-up. Release
+    /// each button at the last cell its program heard about.
+    pub(crate) fn leave(&mut self, session: &Session) {
+        self.cancel_link_press();
+        for (button, point, offset) in self.reporting.drain(..) {
+            report(session, button, point, offset, false, Mods::default());
+        }
+        if std::mem::take(&mut self.selecting) {
+            session.finish_selection();
+        }
     }
 
     fn link_point(
@@ -1864,6 +1871,7 @@ impl Mouse {
                     }
                     t.selection = Some(sel);
                 }
+                s.selection_changed(&t);
                 self.selecting = true;
             }
             _ => {}
@@ -1907,6 +1915,7 @@ impl Mouse {
         }
         if let Some(sel) = term.selection.as_mut() {
             sel.update(point, side);
+            s.selection_changed(&term);
         }
         // Past the top or bottom: a line scrolled.
         let past = if pos.y < rect.top() {
@@ -2140,6 +2149,211 @@ mod tests {
     }
 
     #[test]
+    fn terminal_selection_snapshot_returns_during_locked_reflow() {
+        let (mut session, _link, drawn) = mouse_link_session();
+        let (early, selected) = during_locked_reflow(&mut session, &drawn, |s| (s.has_selection(), s.selected_text()));
+        assert!(early, "reading the selection for Ask waited for the grid");
+        assert_eq!(selected, (false, None));
+    }
+
+    #[test]
+    fn terminal_queued_selection_commands_observe_input_order_during_reflow() {
+        let (wake, drawn) = mpsc::channel();
+        let (copied, clipboard) = mpsc::channel();
+        let proxy = olo_kit_base::Proxy::new(move |message| {
+            let Ok(message) = message.downcast::<Message>() else { return };
+            match message.1 {
+                TermEvent::Wakeup => wake.send(()).unwrap(),
+                TermEvent::Clipboard(text) => copied.send(text).unwrap(),
+                _ => {}
+            }
+        });
+        let link = Link::test_offline();
+        let mut session = Session::start(proxy, &link, Size { cols: 80, rows: 4 }, (8, 16), Scheme::light(), Start::Spawn { command: None, cwd: None });
+        print_link_row(&session, &link, &drawn, "one\r\ntwo");
+        let (early, enabled) = during_locked_reflow(&mut session, &drawn, |s| {
+            s.select_all();
+            let copy_enabled = s.has_selection();
+            s.copy();
+            s.find(&crate::find::Search { text: "two".into(), ..Default::default() }, false);
+            s.copy();
+            s.typed();
+            s.copy();
+            (copy_enabled, s.has_selection())
+        });
+        assert!(early, "a selection command waited for the grid");
+        assert_eq!(enabled, (true, false), "Copy must follow Select All and then typing");
+        let text = clipboard.try_iter().collect::<Vec<_>>();
+        assert_eq!(text.len(), 2, "{text:?}");
+        assert!(text[0].contains("one\ntwo"), "{text:?}");
+        assert_eq!(text[1], "two");
+        assert!(!session.has_selection());
+    }
+
+    #[test]
+    fn terminal_reflow_keeps_the_latest_pixel_size() {
+        let (link, input) = Link::test_recording();
+        let (mut session, drawn) = mouse_link_session_on(&link);
+        let grid = session.term.clone();
+        let held = grid.lock();
+        let size = Size { cols: 72, rows: 3 };
+        session.resize(size, (8, 16));
+        session.resize(size, (10, 20));
+        drop(held);
+        drawn.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(input.last_resize(), Some(crate::wire::Grid { cols: 72, rows: 3, cell_w: 10, cell_h: 20 }));
+    }
+
+    #[test]
+    fn terminal_tells_supervisor_which_tab_has_the_keyboard() {
+        use olo_protocol::{performance::TerminalTab, program::started};
+        use std::{
+            os::unix::fs::PermissionsExt as _,
+            process::{Command, Stdio},
+        };
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        if olo_kit::lint::own_program_with("view::tests::terminal_tells_supervisor_which_tab_has_the_keyboard", |child| {
+            child.env("XDG_RUNTIME_DIR", dir.path()).env("WAYLAND_DISPLAY", "test-terminal");
+        })
+        .is_some()
+        {
+            return;
+        }
+        let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        crate::session::report_selection();
+        let (changed, heard) = mpsc::channel();
+        let _watch = olo_kit::watch::watch([runtime], move |_| {
+            let _ = changed.send(());
+        })
+        .unwrap();
+        let me = std::process::id() as i32;
+        let start = started(me).unwrap().unwrap();
+        let mut shell = Command::new("/usr/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let other = shell.id() as i32;
+        let link = Link::test_offline();
+        let tabs = [me, other].map(|pid| {
+            let (session, _) = mouse_link_session_on(&link);
+            session.shared.pid.store(pid, Ordering::Relaxed);
+            Tab::new(session)
+        });
+        let mut window = TermWin::new(tabs.into(), 0, None, Vec::new());
+        let visible = |wanted| {
+            let end = std::time::Instant::now() + Duration::from_secs(3);
+            while TerminalTab::shell_for(me, start).map(|(pid, _)| pid) != wanted {
+                heard.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).expect("waiting for Terminal's selected tab");
+            }
+        };
+        window.set_focused(true);
+        visible(Some(me));
+        window.select(1);
+        visible(Some(other));
+        window.set_focused(false);
+        visible(None);
+        drop(shell.stdin.take());
+        assert!(shell.wait().unwrap().success());
+    }
+
+    #[test]
+    fn terminal_kitty_releases_follow_the_press_across_repeats_and_tab_changes() {
+        use olo_kit::{Element, KeyDownEvent, KeyUpEvent, Keystroke, View, WindowOptions, div, lint};
+        use olo_protocol::{KeyboardProfile, Platform};
+        // A private headless window and two recording links. Neither
+        // session has a running program, shell or terminal daemon.
+        let home = crate::test_dir::new("terminal-keys-");
+        if lint::own_program_with(std::thread::current().name().unwrap(), |cmd| {
+            cmd.env_clear().env("OLO_HEADLESS", "1");
+            for key in ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME"] {
+                cmd.env(key, home.path());
+            }
+            if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                cmd.env("LD_LIBRARY_PATH", path);
+            }
+        })
+        .is_some()
+        {
+            return;
+        }
+
+        struct Keys;
+        impl View for Keys {
+            type Message = ();
+            fn body(&mut self, _: &mut olo_kit::Cx<Self>) -> Element {
+                div()
+            }
+        }
+        let _lint = lint::Lint::new();
+        olo_kit_base::keys::set_app_id("olo.terminal");
+        let window = olo_kit::open_window(WindowOptions::new("Input", 240., 80.), |_| Keys);
+        let (repeat, scroll, before, after, lost, resumed) = lint::drawn(&window, |cx| {
+            let shell = || {
+                let (link, input) = Link::test_recording();
+                let (session, drawn) = mouse_link_session_on(&link);
+                print_link_row(&session, &link, &drawn, "\x1b[>11u");
+                (Tab::new(session), input, link)
+            };
+            let (one, first, link) = shell();
+            let (two, last, _other) = shell();
+            let mut terminal = terminal_for_undo(link);
+            terminal.retitling = true;
+            let id = WindowId(1);
+            terminal.windows.insert(id, Win::Term(Box::new(TermWin::new(vec![one, two], 0, None, Vec::new()))));
+            let press = |name, is_held| KeyDownEvent { keystroke: Keystroke::parse(name).unwrap(), is_held };
+            let up = |name| KeyUpEvent { keystroke: Keystroke::parse(name).unwrap() };
+            olo_kit_base::keys::set(&KeyboardProfile::builtin(Platform::Windows));
+            terminal.key_down(id, &press("ctrl-shift-r", false), cx);
+            terminal.key_down(id, &press("ctrl-shift-r", true), cx);
+            terminal.key_up(id, &up("ctrl-shift-r"), cx);
+            let repeat = first.drain();
+
+            olo_kit_base::keys::set(&KeyboardProfile::builtin(Platform::Mac));
+            terminal.key_down(id, &press("shift-home", false), cx);
+            terminal.key_up(id, &up("home"), cx);
+            let scroll = first.drain();
+
+            terminal.key_down(id, &press("ctrl-r", false), cx);
+            terminal.key_down(id, &press("ctrl-pagedown", false), cx);
+            terminal.key_up(id, &up("ctrl-pagedown"), cx);
+            terminal.key_down(id, &press("ctrl-r", true), cx);
+            terminal.key_up(id, &up("ctrl-r"), cx);
+            let before = first.drain();
+            let after = last.drain();
+            terminal.key_down(id, &press("ctrl-a", false), cx);
+            let Some(Win::Term(t)) = terminal.windows.get_mut(&id) else { unreachable!() };
+            t.set_focused(false);
+            t.set_focused(true);
+            let lost = last.drain();
+            terminal.key_down(id, &press("ctrl-a", true), cx);
+            terminal.key_up(id, &up("ctrl-a"), cx);
+            let resumed = last.drain();
+            (repeat, scroll, before, after, lost, resumed)
+        });
+        window.close();
+        assert_eq!(repeat, b"\x1b[114;5u\x1b[114;5:2u\x1b[114;5:3u", "the release changed modifiers");
+        assert!(scroll.is_empty(), "history scrolling leaked a release");
+        assert_eq!(before, b"\x1b[114;5u\x1b[114;5:3u");
+        assert!(after.is_empty(), "a held key or the tab shortcut reached the new shell");
+        assert_eq!(lost, b"\x1b[97;5u\x1b[97;5:3u");
+        assert!(resumed.is_empty(), "a canceled key was still held");
+    }
+
+    #[test]
+    fn terminal_switching_tabs_releases_the_pressed_button_in_the_original_shell() {
+        let (link, input) = Link::test_recording();
+        let (a, drawn) = mouse_link_session_on(&link);
+        let (b, _) = mouse_link_session_on(&link);
+        print_link_row(&a, &link, &drawn, "\x1b[?1002h\x1b[?1006h");
+        let mut window = TermWin::new(vec![Tab::new(a), Tab::new(b)], 0, None, Vec::new());
+        let (metrics, bounds, position) = mouse_link_point();
+        let mut out = Output { paste: false, context_menu: None, open: None };
+        let tab = window.tab_mut();
+        tab.mouse.down(&tab.session, (&metrics, bounds, (position, PaintedRows::default())), olo_kit::MouseButton::Left, 1, Mods::default(), &mut out);
+        window.select(1);
+        assert_eq!(input.drain(), b"\x1b[<0;2;1M\x1b[<0;2;1m");
+        assert!(!window.tabs[0].mouse.held());
+    }
+
+    #[test]
     fn terminal_fix1_local_wheel_during_reflow_keeps_fraction_and_order() {
         let controls = [false, true].map(|keyboard_scroll| {
             let (mut session, link, drawn) = mouse_link_session();
@@ -2151,7 +2365,7 @@ mod tests {
                 let step = (olo_kit::ScrollKind::Wheel, olo_kit::TouchPhase::Moved);
                 mouse.wheel(s, &pane, &metrics, bounds, pos, 16.0, step, Mods::default());
                 if keyboard_scroll {
-                    assert!(key(s, Key { name: "end", shift: true, ctrl: false, alt: false }, true, false));
+                    assert!(key(s, Key { name: "end", shift: true, ctrl: false, alt: false }, false).handled);
                     let fingers = (olo_kit::ScrollKind::Fingers, olo_kit::TouchPhase::Moved);
                     mouse.wheel(s, &pane, &metrics, bounds, pos, 10.0, fingers, Mods::default());
                     mouse.wheel(s, &pane, &metrics, bounds, pos, 14.0, fingers, Mods::default());
@@ -2171,14 +2385,15 @@ mod tests {
         print_link_row(&session, &link, &drawn, "\x1b[?2004h\x1b[?1004h\x1b[>3u1\r\n2\r\n3\r\n4\r\n5\r\n6");
         let (early, bytes) = during_locked_reflow(&mut session, &drawn, move |s| {
             let k = Key { name: "c", ctrl: true, alt: false, shift: false };
-            assert!(key(s, k, true, false));
-            assert!(key(s, k, true, true));
-            assert!(key(s, k, false, false));
+            let press = key(s, k, false);
+            assert!(press.handled);
+            assert!(key(s, k, true).handled);
+            assert!(release(s, press.release));
             s.report_focus(false);
             text(s, "猫");
             paste(s, "x\ny");
             s.report_focus(true);
-            assert!(key(s, Key { name: "home", ctrl: false, alt: false, shift: true }, true, false));
+            assert!(key(s, Key { name: "home", ctrl: false, alt: false, shift: true }, false).handled);
             input.drain()
         });
         assert!(early, "key, IME text, paste or keyboard scroll waited for reflow");
@@ -2314,6 +2529,40 @@ mod tests {
         print_link_row(&session, &link, &drawn, "plain text");
         let generation = session.shared.link_generation.load(Ordering::Relaxed);
         assert!(mouse.hover.as_ref().unwrap().visible_cells(generation, 0).is_none(), "plain text left a current underline and hand cursor");
+    }
+
+    #[test]
+    fn terminal_relative_link_follows_the_shells_reported_directory() {
+        let root = crate::test_dir::new("terminal-brush-");
+        let file = root.path().join("src/example.rs");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let (wake, drawn) = mpsc::channel();
+        let (answer, resolved) = mpsc::channel();
+        let proxy = olo_kit_base::Proxy::new(move |message| {
+            let Ok(message) = message.downcast::<Message>() else { return };
+            match message.1 {
+                TermEvent::Wakeup => wake.send(()).unwrap(),
+                TermEvent::LinkResolved(path) => answer.send(path).unwrap(),
+                _ => {}
+            }
+        });
+        let link = Link::test_offline();
+        let attach = Start::Attach { id: 1, pid: Some(std::process::id() as i32), cwd: None };
+        let session = Session::start(proxy, &link, Size { cols: 80, rows: 4 }, (8, 16), Scheme::light(), attach);
+        print_link_row(&session, &link, &drawn, "src/example.rs");
+        let uri = format!("file://{}", root.path().display());
+        let now = session.shared.shell_cwd();
+        let here = crate::said::Here { user: "test".into(), host: "fixture".into(), home: root.path().to_owned() };
+        session.shared.said.lock().unwrap().osc7(uri.as_bytes(), true, &here, now.as_deref());
+        let (metrics, bounds, position) = mouse_link_point();
+        let mut mouse = Mouse::default();
+        mouse.hover_at(&session, &metrics, bounds, (position, PaintedRows::default()), true);
+        let lookup = mouse.next_link_lookup(&session).unwrap();
+        // Stand in for the PTY and an identified external brush shell.
+        session.resolve_link_with(lookup, crate::io::Shared::shell, |_| true);
+        let result = resolved.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result.hover.target, Some(links::Target::Path(file, None)));
     }
 
     #[test]
@@ -2504,10 +2753,489 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_only_agrees_to_end_the_session_for_the_shells_it_asked_about() {
+        use olo_kit::{
+            SessionEnd,
+            SessionEndAnswer::{self, Agreed, Asking, Refused, Withdrew},
+            SessionEndEvent::{Cancelled, Ending},
+            SessionEnding,
+        };
+
+        #[derive(Default)]
+        struct Desktop {
+            next: u64,
+            closed: Vec<WindowId>,
+            replies: Vec<(u32, SessionEndAnswer)>,
+        }
+        impl crate::ending::Prompt for Desktop {
+            fn ask(&mut self) -> WindowId {
+                self.next += 1;
+                WindowId(self.next)
+            }
+            fn dismiss(&mut self, id: WindowId) {
+                self.closed.push(id);
+            }
+            fn answer(&mut self, ending: SessionEnding, answer: SessionEndAnswer) {
+                self.replies.push((ending.serial(), answer));
+            }
+        }
+        let mut desktop = Desktop::default();
+        let link = Link::test_offline();
+        let mut terminal = terminal_for_undo(link.clone());
+        let log_out = Ending { serial: 1, why: SessionEnd::LogOut };
+        terminal.session_event(&mut desktop, log_out);
+        terminal.shell_started(&mut desktop);
+        let (session, _) = mouse_link_session_on(&link);
+        let shell = session.id;
+        terminal.windows.insert(WindowId(100), Win::Term(Box::new(TermWin::new(vec![Tab::new(session)], 0, None, Vec::new()))));
+        terminal.session_event(&mut desktop, log_out);
+        terminal.answer_session(&mut desktop, WindowId(1), true);
+        terminal.session_event(&mut desktop, log_out);
+        assert_eq!(desktop.replies, [(1, Agreed), (1, Withdrew), (1, Asking), (1, Agreed), (1, Agreed)]);
+        terminal.session_event(&mut desktop, Cancelled { serial: 1 });
+        terminal.session_event(&mut desktop, Ending { serial: 2, why: SessionEnd::Restart });
+        terminal.session_event(&mut desktop, Cancelled { serial: 2 });
+        terminal.answer_session(&mut desktop, WindowId(2), true);
+        terminal.session_event(&mut desktop, Ending { serial: 3, why: SessionEnd::ShutDown });
+        terminal.session_event(&mut desktop, Cancelled { serial: 2 });
+        terminal.answer_session(&mut desktop, WindowId(3), false);
+        assert_eq!(desktop.closed, [WindowId(1), WindowId(2), WindowId(3)]);
+        assert_eq!(&desktop.replies[5..], [(2, Asking), (3, Asking), (3, Refused)]);
+        assert_eq!(terminal.find_shell(shell), Some((WindowId(100), 0)));
+    }
+
+    #[test]
+    fn a_codex_clock_above_a_long_queue_keeps_the_tab_working() {
+        use crate::agent::{self, Agent, State};
+
+        let (link, _sent) = Link::test_recording();
+        let size = Size { cols: 90, rows: 60 };
+        let session = Session::start(olo_kit_base::Proxy::new(|_| {}), &link, size, (8, 16), Scheme::light(), Start::Spawn { command: None, cwd: None });
+        let mut feed = crate::io::Feeder::default();
+        let queue = "    with another line\r\n".repeat(33);
+        let rule = "─".repeat(68);
+        for (clock, expected) in [("• Working (12s • esc to interrupt)", State::Working), ("• The result", State::Idle)] {
+            let screen = format!(
+                "\x1b[2J\x1b[20;1H{clock}\r\n• Messages to be submitted after next tool call\r\n  ↳ Check this\r\n{queue}{rule}\r\n› Ask Codex to do anything\r\n{rule}\r\n  model high · Amber\r\n  ← for agents · ? for shortcuts"
+            );
+            feed.feed(&mut session.term.lock(), &session.shared, screen.as_bytes(), &mut Vec::new());
+            assert_eq!(agent::activity(Agent::Codex, &session.term.lock()).1, expected);
+        }
+    }
+
+    // A settled watcher reading goes to Terminal. The link records input
+    // locally and there is no PTY, foreground process or real agent.
+    mod terminal_stop_lifecycle {
+        use super::*;
+        use crate::agent::{self, Agent};
+
+        const QUESTION: &str = "Claude Code\r\n● Bash(ls)\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel\r\n";
+        const PARTIAL: &str = "Claude Code\r\n● Bash(ls)\r\n Do you want to proceed?\r\n";
+        const REST: &str = "Claude Code\r\n● Done.\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n  ? for shortcuts\r\n";
+        const ID: WindowId = WindowId(100);
+        const SHELL: u64 = 7;
+
+        struct Prompt {
+            terminal: Terminal,
+            sent: crate::client::TestInput,
+            feed: crate::io::Feeder,
+        }
+
+        impl Prompt {
+            fn new(stopped: Option<u64>) -> Self {
+                let (link, sent) = Link::test_recording();
+                let size = Size { cols: 90, rows: 10 };
+                let session = Session::start(olo_kit_base::Proxy::new(|_| {}), &link, size, (8, 16), Scheme::light(), Start::Attach { id: SHELL, pid: None, cwd: None });
+                let mut terminal = terminal_for_undo(link);
+                terminal.windows.insert(ID, Win::Term(Box::new(TermWin::new(vec![Tab::new(session)], 0, None, Vec::new()))));
+                terminal.set_auto_approve_from(&mut Cx, SHELL, true, stopped);
+                Self { terminal, sent, feed: crate::io::Feeder::default() }
+            }
+
+            fn tab(&self) -> &Tab {
+                let Some(Win::Term(win)) = self.terminal.windows.get(&ID) else { unreachable!() };
+                &win.tabs[0]
+            }
+
+            fn counting(&self) -> bool {
+                // Terminal names the pending question to screen readers during the countdown.
+                self.tab().status("").is_some_and(|name| name.contains("Do you want to proceed?"))
+            }
+
+            fn read(&mut self, rows: &str) {
+                let Some(Win::Term(win)) = self.terminal.windows.get_mut(&ID) else { unreachable!() };
+                let tab = &mut win.tabs[0];
+                let mut term = tab.session.term.lock();
+                self.feed.feed(&mut term, &tab.session.shared, format!("\x1b[2J\x1b[H{rows}").as_bytes(), &mut Vec::new());
+                let (screen, state) = agent::activity(Agent::Claude, &term);
+                drop(term);
+                tab.agent = Some((Agent::Claude, state));
+                let ask = agent::Approval::read(Agent::Claude, &screen, state);
+                assert_eq!(matches!(ask, agent::Approval::Question(_)), rows == QUESTION);
+                assert_eq!(olo_agent_screen::at_prompt(Agent::Claude, &screen), rows == REST);
+                self.terminal.auto_approve_asking(&mut Cx, agent::Asking(SHELL, ask));
+                assert!(self.sent.drain().is_empty(), "a reading sent input");
+            }
+
+            fn stop(&mut self) {
+                self.read(QUESTION);
+                assert!(self.counting());
+                self.terminal.auto_approve_stop(&mut Cx, SHELL);
+                assert!(!self.counting());
+            }
+        }
+
+        // Only the dedicated child can touch the layout. It has no
+        // display, daemon or inherited user data.
+        fn private_layout() -> bool {
+            let temp = crate::test_dir::new("terminal-stop-");
+            if olo_kit::lint::own_program_with(std::thread::current().name().unwrap(), |cmd| {
+                cmd.env_clear().env("OLO_HEADLESS", "1");
+                for var in ["HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "OLO_TEST_STOP_HOME"] {
+                    cmd.env(var, temp.path());
+                }
+                if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                    cmd.env("LD_LIBRARY_PATH", path);
+                }
+            })
+            .is_some()
+            {
+                return false;
+            }
+            let root = std::path::PathBuf::from(std::env::var_os("OLO_TEST_STOP_HOME").unwrap());
+            assert_eq!(crate::layout_path(), Some(root.join("olo/terminal/windows.json")));
+            assert!(!crate::layout_path().unwrap().exists());
+            true
+        }
+
+        fn saved_stop() -> u64 {
+            let layout = crate::remembered().expect("private saved window");
+            assert_eq!(layout.windows[0].tabs, [SHELL]);
+            layout.windows[0].auto_approve[0].expect("Auto Approve stayed on")
+        }
+
+        #[test]
+        fn stop_save_an_older_snapshot_finishes_last() {
+            if !private_layout() {
+                return;
+            }
+            let mut pane = Prompt::new(None);
+            // Hold the first worker's job until Quit has saved the Stop.
+            let older = pane.terminal.layout_write().unwrap();
+            pane.stop();
+            pane.terminal.remember(true);
+            let stopped = saved_stop();
+            assert_ne!(stopped, 0);
+            older();
+            assert_eq!(saved_stop(), stopped, "a late save undid Stop");
+            let mut restored = Prompt::new(Some(saved_stop()));
+            restored.read(QUESTION);
+            assert!(!restored.counting());
+        }
+
+        #[test]
+        fn stop_save_without_drawing_the_window() {
+            if !private_layout() {
+                return;
+            }
+            struct Sent;
+            let (tx, timers) = mpsc::channel();
+            let ended = olo_kit::lint::program_that_ends(move |app| {
+                olo_kit::stay_resident();
+                olo_kit::message_handler(app, move |message, _| {
+                    if message.is::<Sent>() {
+                        tx.send(None).unwrap();
+                    } else if let Ok(timer) = message.downcast::<crate::ui::Later>() {
+                        tx.send(Some(timer)).unwrap();
+                    }
+                });
+            });
+            let mut pane = Prompt::new(None);
+            pane.terminal.remember(true);
+            assert_eq!(saved_stop(), 0);
+            let saved = |pane: &mut Prompt, stopped: bool| {
+                // Deliver queued timers before looking at the file. A
+                // stopped countdown must never receive a tick here.
+                olo_kit::proxy().send(Sent);
+                let wait = Duration::from_secs(3);
+                let end = std::time::Instant::now() + wait;
+                while let Some(mut timer) = timers.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).expect("Terminal timers") {
+                    if timer.wait == crate::REMEMBER_AFTER && !timer.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = (timer.then)(&mut pane.terminal, &mut Cx);
+                    }
+                }
+                while (saved_stop() != 0) != stopped && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(pane.sent.drain().is_empty());
+                assert_eq!(saved_stop() != 0, stopped, "the saved Stop depended on the window drawing");
+            };
+            pane.stop();
+            saved(&mut pane, true);
+            pane.read(REST);
+            saved(&mut pane, false);
+            olo_kit::quit();
+            ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+
+        #[test]
+        fn a_busy_grid_does_not_lose_the_last_field_report() {
+            if !private_layout() {
+                return;
+            }
+            let mut pane = Prompt::new(None);
+            pane.stop();
+            let (tx, rx) = mpsc::channel();
+            let proxy = olo_kit_base::Proxy::new(move |message| {
+                if let Ok(read) = message.downcast::<agent::Asking>() {
+                    let _ = tx.send(*read);
+                }
+            });
+            // The foreground identity is synthetic. The real watcher
+            // reads the emulator, settles the screen and posts changes.
+            pane.terminal.agents = agent::Watcher::watching(proxy, |_| Some(Agent::Claude));
+            let grid = pane.tab().session.term.clone();
+            let shared = pane.tab().session.shared.clone();
+            pane.feed.feed(&mut grid.lock(), &shared, format!("\x1b[2J\x1b[H{REST}").as_bytes(), &mut Vec::new());
+            pane.terminal.agents.watch(SHELL, &grid, &shared);
+            let field = rx.recv_timeout(Duration::from_secs(5)).expect("the first field report");
+            assert!(matches!(field.1, agent::Approval::Field(Agent::Claude)));
+            // A redraw owns the grid as the looper hears about the field.
+            // No more output arrives before the next question.
+            let drawing = grid.lock();
+            pane.terminal.auto_approve_asking(&mut Cx, field);
+            drop(drawing);
+            let retry = rx.recv_timeout(Duration::from_secs(5)).expect("the field should be checked again without new output");
+            assert!(matches!(retry.1, agent::Approval::Field(Agent::Claude)));
+            pane.terminal.auto_approve_asking(&mut Cx, retry);
+            pane.read(QUESTION);
+            assert!(pane.counting(), "the old Stop reached the next question");
+        }
+
+        #[test]
+        fn a_partial_redraw_keeps_the_stop() {
+            let mut pane = Prompt::new(None);
+            pane.stop();
+            pane.read(PARTIAL);
+            pane.read(QUESTION);
+            assert!(!pane.counting(), "the same question started counting down after a partial redraw");
+            pane.terminal.auto_approve_asking(&mut Cx, agent::Asking(SHELL, agent::Approval::Field(Agent::Claude)));
+            pane.read(QUESTION);
+            assert!(!pane.counting(), "a stale field report cleared Stop over a live chooser");
+        }
+
+        #[test]
+        fn returning_to_the_input_field_ends_the_stop() {
+            let mut pane = Prompt::new(None);
+            pane.stop();
+            pane.read(REST);
+            pane.terminal.typed_text(&mut Cx, ID, "x");
+            assert_eq!(pane.sent.drain(), b"x");
+            pane.read(QUESTION);
+            assert!(pane.counting(), "a new question inherited a Stop");
+        }
+
+        #[test]
+        fn a_restored_stop_ends_at_the_input_field() {
+            let mut pane = Prompt::new(None);
+            pane.stop();
+            let saved = pane.tab().auto_approve.as_ref().unwrap().saved();
+            drop(pane);
+            let mut restored = Prompt::new(Some(saved));
+            restored.read(QUESTION);
+            assert!(!restored.counting(), "a restart lost the Stop");
+            restored.read(REST);
+            restored.read(QUESTION);
+            assert!(restored.counting(), "the saved Stop outlived the prompt");
+        }
+
+        #[test]
+        fn typing_while_the_choices_are_being_drawn_claims_the_question() {
+            let mut pane = Prompt::new(None);
+            pane.read(PARTIAL);
+            pane.terminal.typed_text(&mut Cx, ID, "x");
+            assert_eq!(pane.sent.drain(), b"x");
+            pane.read(QUESTION);
+            assert!(!pane.counting(), "the person typed before the choices appeared");
+        }
+
+        #[test]
+        fn empty_text_leaves_the_countdown_alone() {
+            let mut pane = Prompt::new(None);
+            pane.read(QUESTION);
+            pane.terminal.typed_text(&mut Cx, ID, "");
+            assert!(pane.sent.drain().is_empty());
+            assert!(pane.counting(), "the shell received no input");
+        }
+
+        #[test]
+        fn dropped_text_claims_the_question() {
+            let mut pane = Prompt::new(None);
+            pane.read(QUESTION);
+            pane.terminal.dropped(&mut Cx, ID, &[], Some("x"));
+            assert_eq!(pane.sent.drain(), b"x");
+            assert!(!pane.counting(), "the person dropped text into the chooser");
+        }
+
+        #[test]
+        fn moving_the_mark_and_back_claims_the_question() {
+            let mut pane = Prompt::new(None);
+            pane.read(QUESTION);
+            pane.read(&QUESTION.replace("❯ 1.", "  1.").replace("  2.", "❯ 2."));
+            pane.read(QUESTION);
+            assert!(!pane.counting(), "the person selected a different answer");
+        }
+
+        #[test]
+        fn redrawing_the_command_does_not_move_the_mark() {
+            let mut pane = Prompt::new(None);
+            pane.read(QUESTION);
+            // The command has not finished drawing between its dashed
+            // lines. The same two choices and the original mark remain.
+            pane.read("Claude Code\r\n Bash command\r\n╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\r\n   ls\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel\r\n");
+            assert!(!pane.counting(), "the preview was incomplete");
+            pane.read(QUESTION);
+            assert!(pane.counting(), "redrawing the command counted as user input");
+        }
+    }
+
+    #[test]
+    fn a_tall_question_at_the_foot_of_a_sixty_row_tab_can_be_approved() {
+        use crate::agent::{self, Agent, State};
+
+        let (link, sent) = Link::test_recording();
+        let size = Size { cols: 90, rows: 60 };
+        let session = Session::start(olo_kit_base::Proxy::new(|_| {}), &link, size, (8, 16), Scheme::light(), Start::Spawn { command: None, cwd: None });
+        let mut feed = crate::io::Feeder::default();
+        let question = format!(
+            "\x1b[23;1H Bash command\r\n   ls\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and don't ask again for:\r\n{}   3. No, and tell Claude what to do differently\r\n{}\r\n Esc to cancel · Tab to amend",
+            "     allow this line of the quoted script\r\n".repeat(16),
+            "     more lines of the quoted script\r\n".repeat(14)
+        );
+        feed.feed(&mut session.term.lock(), &session.shared, question.as_bytes(), &mut Vec::new());
+        let screen = agent::screen_text(Agent::Claude, &session.term.lock());
+        assert_eq!(agent::classify(Agent::Claude, &screen), State::Blocked);
+        let ask = agent::approvable_for(Agent::Claude, &screen).expect("the question 35 rows above the footer");
+        assert_eq!(ask.question, "Do you want to proceed?");
+        let shell = session.id;
+        let mut tab = Tab::new(session);
+        tab.auto_approve = Some(crate::AutoApprove { pending: None, approved: 0, theirs: None });
+        let mut terminal = terminal_for_undo(link);
+        terminal.windows.insert(WindowId(100), Win::Term(Box::new(TermWin::new(vec![tab], 0, None, Vec::new()))));
+        terminal.auto_approve_asking(&mut Cx, agent::Asking(shell, agent::Approval::Question(ask)));
+        let Some(Win::Term(window)) = terminal.windows.get(&WindowId(100)) else { unreachable!() };
+        assert_eq!(window.tabs[0].auto_approve.as_ref().unwrap().pending.as_ref().unwrap().question, "Do you want to proceed?");
+        assert!(sent.drain().is_empty(), "the question must wait its turn");
+    }
+
+    #[test]
+    fn keep_it_going_rechecks_the_same_agent_before_return() {
+        use crate::agent::{Agent, State};
+        use olo_kit::lint;
+
+        let home = crate::test_dir::new("terminal-return-");
+        if lint::own_program_with("view::tests::keep_it_going_rechecks_the_same_agent_before_return", |cmd| {
+            cmd.env_clear().env("OLO_HEADLESS", "1");
+            for var in ["HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+                cmd.env(var, home.path());
+            }
+            if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                cmd.env("LD_LIBRARY_PATH", path);
+            }
+        })
+        .is_some()
+        {
+            return;
+        }
+        let (tx, timers) = mpsc::channel();
+        let ended = lint::program_that_ends(move |app| {
+            olo_kit::stay_resident();
+            olo_kit::message_handler(app, move |message, _| {
+                if let Ok(timer) = message.downcast::<crate::ui::Later>() {
+                    tx.send(timer).unwrap();
+                }
+            });
+        });
+        let rule = "─".repeat(40);
+        let field = |text: &str| format!("{rule}\r\n❯ {text}\r\n{rule}\r\n  ? for shortcuts");
+        let says = "2 checks remain";
+        let draft = format!("  1 to review · 2 to send · 0 to dismiss\r\n{}", field(says));
+        let chooser = "Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel".to_owned();
+        let mut outcomes = Vec::new();
+        for (next, typed) in [(draft, ""), (chooser, ""), (field("my new draft"), ""), (format!("Which project?\r\n{}", field("")), ""), (field(""), "my key"), (field(""), ""), (field(says), "")] {
+            let (link, sent) = Link::test_recording();
+            let size = Size { cols: 90, rows: 40 };
+            let session = Session::start(olo_kit_base::Proxy::new(|_| {}), &link, size, (8, 16), Scheme::light(), Start::Spawn { command: None, cwd: None });
+            let shell = session.id;
+            let mut feed = crate::io::Feeder::default();
+            feed.feed(&mut session.term.lock(), &session.shared, field("").as_bytes(), &mut Vec::new());
+            let mut tab = Tab::new(session);
+            tab.agent = Some((Agent::Claude, State::Idle));
+            tab.keep_going = Some(crate::KeepGoing { since: std::time::Instant::now() - crate::keep_going_quiet(), said: None, _timer: crate::ui::Timer::none() });
+            let mut terminal = terminal_for_undo(link);
+            terminal.remembering = true;
+            terminal.keep_going_says = says.into();
+            terminal.windows.insert(WindowId(100), Win::Term(Box::new(TermWin::new(vec![tab], 0, None, Vec::new()))));
+            terminal.keep_going_turn(&mut Cx, shell);
+            assert_eq!(sent.drain(), says.as_bytes());
+            let mut timer = timers.recv_timeout(Duration::from_secs(3)).unwrap();
+            let Some(Win::Term(window)) = terminal.windows.get(&WindowId(100)) else { unreachable!() };
+            let session = &window.tabs[0].session;
+            feed.feed(&mut session.term.lock(), &session.shared, format!("\x1b[2J\x1b[H{next}").as_bytes(), &mut Vec::new());
+            // A key may be waiting at the terminal before any echo.
+            text(session, typed);
+            assert_eq!(sent.drain(), typed.as_bytes());
+            (timer.then)(&mut terminal, &mut Cx);
+            outcomes.push(sent.drain());
+        }
+        olo_kit::quit();
+        ended.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(outcomes, [vec![], vec![], vec![], vec![], vec![], b"\r".to_vec(), b"\r".to_vec()]);
+    }
+
+    #[test]
+    fn keep_it_going_leaves_drafts_alone_and_can_type_over_a_faint_hint() {
+        use crate::agent::{Agent, State};
+
+        let rule = "─".repeat(40);
+        let claude = |field: &str| format!("{rule}\r\n❯ {field}\r\n{rule}\r\n  ? for shortcuts");
+        let keys = "  1 to review · 2 to send · 0 to dismiss";
+        let run = |agent, screen: &str| {
+            let (link, sent) = Link::test_recording();
+            let size = Size { cols: 80, rows: 31 };
+            let session = Session::start(olo_kit_base::Proxy::new(|_| {}), &link, size, (8, 16), Scheme::light(), Start::Spawn { command: None, cwd: None });
+            let shell = session.id;
+            crate::io::Feeder::default().feed(&mut session.term.lock(), &session.shared, screen.as_bytes(), &mut Vec::new());
+            if agent == Agent::Codex {
+                assert_eq!(crate::agent::activity(agent, &session.term.lock()).1, State::Idle);
+            }
+            let mut tab = Tab::new(session);
+            tab.agent = Some((agent, State::Idle));
+            tab.keep_going = Some(crate::KeepGoing { since: std::time::Instant::now() - crate::keep_going_quiet(), said: None, _timer: crate::ui::Timer::none() });
+            let mut terminal = terminal_for_undo(link);
+            terminal.keep_going_says = "2 checks remain".into();
+            terminal.windows.insert(WindowId(100), Win::Term(Box::new(TermWin::new(vec![tab], 0, None, Vec::new()))));
+            terminal.keep_going_turn(&mut Cx, shell);
+            sent.drain()
+        };
+        let agy = |field: &str| format!("\x1b[28;1H{rule}\r\n> {field}\r\n{rule}\r\n? for shortcuts        accept-edits · gemini-4-neon");
+        let sent = [
+            run(Agent::Antigravity, &agy("Plan mode")),
+            run(Agent::Claude, &claude("\x1b[2mReview the change\x1b[22m")),
+            run(Agent::Antigravity, &agy("Draft for later")),
+            run(Agent::Claude, &format!("\r\n{}", claude("Review the change"))),
+            run(Agent::Claude, &format!("{keys}\r\n{}", claude(""))),
+            run(Agent::Codex, &format!("\x1b[27;1H{rule}\r\n› Explain this line\r\n  • Working (12s • esc to interrupt)\r\n{rule}\r\n  GPT-5.5 default · /work")),
+        ];
+        assert_eq!(sent, [b"2 checks remain".to_vec(), b"2 checks remain".to_vec(), vec![], vec![], vec![], vec![]]);
+    }
+
     fn terminal_for_undo(link: Link) -> Terminal {
         Terminal {
             link,
             windows: Default::default(),
+            session_agreed: None,
             link_press_shell: None,
             history: Default::default(),
             closing_as: Default::default(),
@@ -2959,8 +3687,9 @@ mod tests {
 
     /// What asking it of every cell of a full screen costs (240 × 67,
     /// a 4K window's worth), against asking only for a space or an empty
-    /// cell as before: `jato test --release -p olo-terminal
-    /// draws_nothing_cost -- --ignored --nocapture`.
+    /// cell as before. Build the test with `jato dev test --profile release
+    /// -p olo-terminal --no-run`. From the package directory, run the
+    /// reported test binary with `draws_nothing_cost --ignored --nocapture`.
     #[test]
     #[ignore]
     fn draws_nothing_cost() {

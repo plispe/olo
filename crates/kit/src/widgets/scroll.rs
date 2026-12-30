@@ -56,15 +56,22 @@ struct BarState {
 pub struct ScrollBar {
     handle: ScrollHandle,
     vertical: bool,
+    row: Option<f32>,
 }
 
 impl ScrollBar {
     pub fn vertical(handle: &ScrollHandle) -> ScrollBar {
-        ScrollBar { handle: handle.clone(), vertical: true }
+        ScrollBar { handle: handle.clone(), vertical: true, row: None }
     }
 
     pub fn horizontal(handle: &ScrollHandle) -> ScrollBar {
-        ScrollBar { handle: handle.clone(), vertical: false }
+        ScrollBar { handle: handle.clone(), vertical: false, row: None }
+    }
+
+    /// Move by whole rows on arrows and page clicks. Thumb drags stay continuous.
+    pub(super) fn row_height(mut self, height: Pixels) -> Self {
+        self.row = Some(f32::from(height));
+        self
     }
 }
 
@@ -73,6 +80,26 @@ impl ScrollBar {
 struct Bar {
     handle: ScrollHandle,
     vertical: bool,
+    row: Option<f32>,
+}
+
+fn next_row(offset: f32, row: f32, forward: bool, count: f32) -> f32 {
+    // A thumb drag may have left part of a row at the top. Count
+    // the nearest edge in the direction of travel as the first step.
+    let index = offset / row;
+    let index = if (index - index.round()).abs() < 0.0001 { index.round() } else { index };
+    if forward { (index.floor() + count) * row } else { (index.ceil() - count) * row }
+}
+
+#[test]
+fn scroll_bar_arrows_finish_a_partial_row_before_stepping_to_the_next() {
+    for step in [24., 38. / 1.5, 52. / 1.75] {
+        for (place, up, down) in [(7., 6., 8.), (7.3, 7., 8.), (7.9, 7., 8.)] {
+            assert_eq!(next_row(place * step, step, false, 1.), up * step);
+            assert_eq!(next_row(place * step, step, true, 1.), down * step);
+            assert_eq!(next_row(place * step, step, true, 3.), (down + 2.) * step);
+        }
+    }
 }
 
 /// The bar's parts: the arrows at each end and the track between.
@@ -203,7 +230,21 @@ impl Bar {
         }
         let (offset, _, _) = self.offsets();
         let at = if geo.max > 0.0 { (offset / geo.max).clamp(0.0, 1.0).abs() } else { 0.0 };
-        g.agent(agent::Node { role: "ScrollBar", name: Some("Scroll Bar".into()), value: Some(SharedString::from(format!("{at:.2}"))), bounds: geo.track, enabled, ..Default::default() });
+        g.agent(agent::Node {
+            role: "ScrollBar",
+            name: Some(crate::words::tr("Scroll Bar").into()),
+            value: Some(SharedString::from(format!("{at:.2}"))),
+            bounds: geo.track,
+            enabled,
+            ..Default::default()
+        });
+    }
+
+    fn measured(&self, forward: bool, page: bool, scale: f32) -> Option<f32> {
+        if !self.vertical {
+            return None;
+        }
+        self.handle.measured_row_offset(forward, page, scale).map(|y| -f32::from(y))
     }
 
     fn mouse_down(&self, e: &MouseDownEvent, cx: &mut WindowCx) {
@@ -214,17 +255,28 @@ impl Bar {
         let Some(part) = self.part_at(&geo, e.position) else { return };
         let (offset, _, view) = self.offsets();
         match part {
-            Part::Back => self.set(offset - LINE, cx),
-            Part::Forward => self.set(offset + LINE, cx),
+            Part::Back | Part::Forward => {
+                let forward = part == Part::Forward;
+                let at = match self.row {
+                    Some(row) => next_row(offset, row, forward, 1.),
+                    None => self.measured(forward, false, cx.scale_factor()).unwrap_or(offset + if forward { LINE } else { -LINE }),
+                };
+                self.set(at, cx);
+            }
             Part::Track => {
                 // A page towards the click.
                 let before = geo.knob.is_some_and(|k| if self.vertical { e.position.y < k.top() } else { e.position.x < k.left() });
-                self.set(offset + if before { -view } else { view } * 0.9, cx);
+                let at = match self.row {
+                    Some(row) => next_row(offset, row, !before, (view / row - 1.).round().max(1.)),
+                    None => self.measured(!before, true, cx.scale_factor()).unwrap_or(offset + if before { -view } else { view } * 0.9),
+                };
+                self.set(at, cx);
             }
             Part::Knob => {}
         }
         let now = std::time::Instant::now();
         cx.node_state::<BarState>().held = Some(Held { part, at: self.along(e.position), offset, since: now, last: now });
+        super::control::track_pointer(cx, Self::mouse_up);
         if part == Part::Knob {
             if let Some(held) = cx.child_state::<bool>(0) {
                 *held = true;
@@ -246,14 +298,30 @@ impl Bar {
         cx.on_next_frame(move |cx| {
             cx.with_node(node, |cx| {
                 let now = std::time::Instant::now();
+                let scale = cx.scale_factor();
                 let Some(held) = cx.node_state::<BarState>().held.as_mut() else { return };
                 let (part, since) = (held.part, held.since);
-                let dt = now.duration_since(held.last).as_secs_f32().min(0.05);
+                let previous = held.last;
                 held.last = now;
                 if now.duration_since(since) > HOLD {
-                    let dir = if part == Part::Back { -1.0 } else { 1.0 };
                     let (offset, _, _) = bar.offsets();
-                    bar.set(offset + dir * HELD_SPEED * dt, cx);
+                    if let Some(row) = bar.row {
+                        let steps = |at: std::time::Instant| (at.saturating_duration_since(since + HOLD).as_secs_f32() * HELD_SPEED / row).floor();
+                        if steps(now) > steps(previous) {
+                            bar.set(next_row(offset, row, part == Part::Forward, 1.), cx);
+                        }
+                    } else if let Some(next) = bar.measured(part == Part::Forward, false, scale) {
+                        let elapsed = now.saturating_duration_since(previous.max(since + HOLD)).as_secs_f32();
+                        if next != offset && elapsed * HELD_SPEED >= (next - offset).abs() {
+                            bar.set(next, cx);
+                        } else {
+                            held.last = previous;
+                        }
+                    } else {
+                        let dir = if part == Part::Back { -1.0 } else { 1.0 };
+                        let dt = now.duration_since(previous).as_secs_f32().min(0.05);
+                        bar.set(offset + dir * HELD_SPEED * dt, cx);
+                    }
                 }
                 bar.scroll_on(cx);
             });
@@ -271,23 +339,24 @@ impl Bar {
         }
     }
 
-    fn mouse_up(&self, cx: &mut WindowCx) {
-        match cx.node_state::<BarState>().held.take().map(|h| h.part) {
-            Some(Part::Knob) => {
+    fn mouse_up(cx: &mut WindowCx) {
+        let Some(held) = cx.node_state::<BarState>().held.take() else { return };
+        super::control::end_tracking(cx);
+        match held.part {
+            Part::Knob => {
                 if let Some(held) = cx.child_state::<bool>(0) {
                     *held = false;
                 }
             }
-            Some(_) => cx.repaint(),
-            None => {}
+            _ => cx.repaint(),
         }
     }
 }
 
 impl IntoElement for ScrollBar {
     fn into_element(self) -> Element {
-        let bar = Bar { handle: self.handle.clone(), vertical: self.vertical };
-        let (ground, knob, pressed, moved, released) = (bar.clone(), bar.clone(), bar.clone(), bar.clone(), bar);
+        let bar = Bar { handle: self.handle.clone(), vertical: self.vertical, row: self.row };
+        let (ground, knob, pressed, moved) = (bar.clone(), bar.clone(), bar.clone(), bar);
         // The track and arrows under, the knob over them: only the knob
         // is drawn again as its scroller moves (and neither for the view
         // that holds the bar saying what it shows again).
@@ -307,9 +376,9 @@ impl IntoElement for ScrollBar {
         .watch_scroll_ends(&self.handle)
         .on_mouse_down(MouseButton::Left, move |e, cx| pressed.mouse_down(e, cx))
         .on_drag_move(move |e, cx| moved.mouse_move(e, cx))
-        .on_window_mouse_up(move |e, cx| {
+        .on_window_mouse_up(|e, cx| {
             if e.button == MouseButton::Left {
-                released.mouse_up(cx)
+                Bar::mouse_up(cx)
             }
         })
         .child(
@@ -338,10 +407,10 @@ enum Arrow {
 impl Arrow {
     fn name(self) -> &'static str {
         match self {
-            Arrow::Up => "Scroll Up",
-            Arrow::Down => "Scroll Down",
-            Arrow::Left => "Scroll Left",
-            Arrow::Right => "Scroll Right",
+            Arrow::Up => crate::words::tr("Scroll Up"),
+            Arrow::Down => crate::words::tr("Scroll Down"),
+            Arrow::Left => crate::words::tr("Scroll Left"),
+            Arrow::Right => crate::words::tr("Scroll Right"),
         }
     }
 }
@@ -351,7 +420,7 @@ impl Arrow {
 /// own (BeOS's corner of a scroll view with both). Left blank, the panel's
 /// colour, the two bars' last arrows read as run into each other
 /// (Gemini's look at wide panels at 2×, 2026-11-28).
-fn corner_tile(g: &mut Painter, r: Bounds<Pixels>, p: &olo_theme::Palette) {
+pub(super) fn corner_tile(g: &mut Painter, r: Bounds<Pixels>, p: &olo_theme::Palette) {
     let bg = p.panel_background;
     let inner = style::inset(g, r, 1.0);
     style::fill_rect(g, inner, style::c(bg));
@@ -433,6 +502,8 @@ pub struct ScrollView {
     horizontal: bool,
     /// The vertical bar only while the content overflows.
     auto_hide: bool,
+    grows: bool,
+    vertical_bar_gap: f32,
     border: bool,
     focused: bool,
     background: Option<olo_theme::Rgba>,
@@ -445,6 +516,7 @@ pub struct ScrollView {
     sticky: Option<(usize, f32, Element)>,
     /// Room above and below what scrolls, inside the frame (`margin`).
     margin: (f32, f32),
+    clip_bottom: Option<f32>,
     children: SmallVec<[Element; 4]>,
 }
 
@@ -455,6 +527,8 @@ impl ScrollView {
             vertical: true,
             horizontal: false,
             auto_hide: false,
+            grows: false,
+            vertical_bar_gap: 0.0,
             border: true,
             focused: false,
             background: None,
@@ -462,6 +536,7 @@ impl ScrollView {
             on_scroll: None,
             sticky: None,
             margin: (0.0, 0.0),
+            clip_bottom: None,
             children: SmallVec::new(),
         }
     }
@@ -474,6 +549,14 @@ impl ScrollView {
     /// shown are whole.
     pub fn margin(mut self, top: f32, bottom: f32) -> Self {
         self.margin = (top.max(0.0), bottom.max(0.0));
+        self
+    }
+
+    /// Hide the bottom of the viewport without changing the scroll range
+    /// or the thumb. Pass zero to show it all while keeping the same
+    /// content wrapper, for example when scrolling between whole rows.
+    pub fn clip_bottom(mut self, points: f32) -> Self {
+        self.clip_bottom = Some(points.max(0.0));
         self
     }
 
@@ -496,6 +579,29 @@ impl ScrollView {
     pub fn auto_hide(mut self, on: bool) -> Self {
         self.auto_hide = on;
         self
+    }
+
+    /// In a fitted column, take the height of the children up to the
+    /// space the column leaves. For example, cap the column at
+    /// `screen_room()` and keep its title and buttons outside this list.
+    /// A sticky header, a clipped footer or self-scrolling content
+    /// still needs a viewport sized by the parent.
+    pub fn grows(mut self) -> Self {
+        self.grows = true;
+        self
+    }
+
+    /// Leave this many points between the content and a visible vertical
+    /// bar. When the bar hides, the content gets the full width back.
+    pub fn vertical_bar_gap(mut self, points: f32) -> Self {
+        self.vertical_bar_gap = points.max(0.0);
+        self
+    }
+
+    /// Width reserved for a vertical bar and its gap, excluding the
+    /// frame. A heading above the view can use the same right edge.
+    pub fn vertical_bar_space(&self) -> f32 {
+        if self.vertical && (!self.auto_hide || self.handle.max_offset().height > px(0.5)) { SCROLL_BAR + self.vertical_bar_gap } else { 0.0 }
     }
 
     pub fn horizontal(mut self, on: bool) -> Self {
@@ -562,9 +668,9 @@ impl IntoElement for ScrollView {
         // points would be three device pixels at 1.5×, a gap of one).
         let s = olo_interface::scale_factor();
         let inset = if self.border { style::line_pixels(s) * 2.0 / s } else { 0.0 };
-        let overflows = self.handle.max_offset().height > px(0.5);
-        let (vbar, hbar) = (self.vertical && (!self.auto_hide || overflows), self.horizontal);
-        let right = inset + if vbar { SCROLL_BAR } else { 0.0 };
+        let bar = self.vertical_bar_space();
+        let (vbar, hbar) = (bar > 0.0, self.horizontal);
+        let right = inset + bar;
         let bottom = inset + if hbar { SCROLL_BAR } else { 0.0 };
         let (border, focused, background) = (self.border, self.focused, self.background);
         let (above, below) = self.margin;
@@ -581,9 +687,15 @@ impl IntoElement for ScrollView {
             Some((_, height, _)) if sticking => *height,
             _ => 0.0,
         };
-        let has_sticky = self.sticky.is_some();
-        let mut content = if has_sticky {
-            div().absolute().left(px(0.0)).top(px(-cut)).right(px(0.0)).bottom(px(0.0))
+        let clip = self.sticky.is_some() || self.clip_bottom.is_some();
+        let trim = self.clip_bottom.unwrap_or_default();
+        let grows = self.grows && !clip && !self.own;
+        let mut content = if grows {
+            // Keep the scroller in flow so its children contribute to
+            // the column's natural height before flex shrinks it.
+            div().w_full().min_h_0().flex_auto()
+        } else if clip {
+            div().absolute().left(px(0.0)).top(px(-cut)).right(px(0.0)).bottom(px(-trim))
         } else {
             div().absolute().left(px(inset)).top(px(inset + above)).right(px(right)).bottom(px(bottom + below))
         };
@@ -604,7 +716,7 @@ impl IntoElement for ScrollView {
             // changes.
             let handle = self.handle.clone();
             content = content.on_scroll(move |_, cx| {
-                if (handle.max_offset().height > px(0.5)) != overflows {
+                if (handle.max_offset().height > px(0.5)) != vbar {
                     cx.invalidate_owner();
                 }
             });
@@ -650,8 +762,10 @@ impl IntoElement for ScrollView {
         .absolute()
         .inset_0();
         let content = content.children(self.children);
-        let content = if has_sticky { div().absolute().left(px(inset)).top(px(inset + cut + above)).right(px(right)).bottom(px(bottom + below)).overflow_hidden().child(content) } else { content };
-        let mut root = div().relative().size_full().child(backdrop).child(content);
+        let content = if clip { div().absolute().left(px(inset)).top(px(inset + cut + above)).right(px(right)).bottom(px(bottom + below + trim)).overflow_hidden().child(content) } else { content };
+        let frame_box =
+            if grows { div().relative().w_full().min_h_0().flex().flex_col().pl(px(inset)).pr(px(right)).pt(px(inset + above)).pb(px(bottom + below)) } else { div().relative().size_full() };
+        let mut root = frame_box.child(backdrop).child(content);
         if let Some((_, height, header)) = self.sticky
             && sticking
         {
@@ -666,5 +780,61 @@ impl IntoElement for ScrollView {
             root = root.child(div().absolute().left(px(inset)).bottom(px(inset)).right(px(corner(vbar))).h(px(SCROLL_BAR)).child(ScrollBar::horizontal(&self.handle)));
         }
         root.child(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cx, View, WindowOptions, lint, open_window, widgets::Button};
+
+    #[test]
+    fn tab_reveals_a_button_below_the_fold_and_shift_tab_brings_the_first_one_back() {
+        struct Form {
+            down: ScrollHandle,
+            across: ScrollHandle,
+            show_page: bool,
+        }
+        impl View for Form {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                // The last button extends past the row. A clipped picture
+                // and an inactive page extend further but need no scrolling.
+                let picture = div().w(px(350.)).h(px(24.)).flex_shrink_0().overflow_hidden().child(div().w(px(600.)).h(px(24.)).flex_shrink_0());
+                let page = div().absolute().left(px(0.)).w(px(800.)).h(px(18.));
+                let page = if self.show_page { page } else { page.invisible() };
+                let row = div().relative().w_full().flex().flex_row().child(picture).child(Button::new("Last")).child(page);
+                let across = ScrollView::new(&self.across).vertical(false).horizontal(true).child(row);
+                let fields = div().w_full().flex().flex_col().child(Button::new("First")).child(div().h(px(360.)).flex_shrink_0()).child(div().h(px(48.)).flex_shrink_0().child(across));
+                ScrollView::new(&self.down).child(fields).into_element()
+            }
+        }
+        let _lint = lint::Lint::new();
+        let window = open_window(WindowOptions::new("Form", 280., 130.), |_| Form { down: ScrollHandle::new(), across: ScrollHandle::new(), show_page: false });
+        let ranges = || lint::drawn(&window, |cx| cx.update_main_view(|form: &mut Form, _| (form.down.max_offset(), form.across.max_offset(), form.across.bounds())).unwrap());
+        let (down, across, view) = ranges();
+        let last = lint::drawn(&window, |cx| crate::agent::tree(cx).nodes.into_iter().find(|n| n.name.as_deref() == Some("Last"))).unwrap();
+        assert!(down.height > px(0.) && across.width > px(0.), "vertical {down:?}, horizontal {across:?}, viewport {view:?}");
+        assert_eq!(view.right() + across.width, px(last.x + last.width));
+        for show_page in [true, false] {
+            window.update(move |form, cx| {
+                form.show_page = show_page;
+                cx.invalidate();
+            });
+            lint::settle(&window);
+            assert_eq!(ranges().1.width, if show_page { px(800.) - view.size.width } else { across.width });
+        }
+        let tab = |back, label| {
+            lint::drawn(&window, move |cx| cx.focus_next(back));
+            let nodes = lint::drawn(&window, |cx| crate::agent::tree(cx).nodes);
+            let focused = nodes.iter().find(|n| n.role == "Button" && n.focused).unwrap();
+            assert_eq!(focused.name.as_deref(), Some(label));
+            assert!(!focused.offscreen && focused.height >= crate::metrics::CONTROL_HEIGHT - 1. && focused.width >= crate::metrics::BUTTON_MIN_WIDTH - 1., "{focused:?}");
+        };
+        tab(false, "First");
+        tab(false, "Last");
+        tab(true, "First");
+        window.close();
     }
 }

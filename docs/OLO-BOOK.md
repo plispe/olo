@@ -4,7 +4,7 @@ How to build things with Olo's kits, written for the agents (and
 people) who will: what the kits are, how a program made with them is
 put together, what to do and what not to, and how to know it's right.
 It is to Olo what the Be Book ([vendor/bebook](../vendor/bebook/README.md))
-was to BeOS, and it's organised the same way, by kit.
+was to BeOS, and it's organized the same way, by kit.
 
 [HACKING.md](HACKING.md) has the rules everything follows (the
 responsiveness rule, fast and light, look and feel, fractional
@@ -84,12 +84,15 @@ An app depends on `olo-kit` alone and names everything through it
 
 `crates/kit/examples/book.rs` counts the primes below a number: on a
 worker, showing how far it has got, stopping when told. It has one of
-everything. Run it in a test session (never on the person's screen):
+everything. Build the headless session tools and export `CARGO_TARGET_DIR`
+as in [HACKING](HACKING.md#finding-the-dev-programs-for-tsession).
+Use Jato's reported example path if it puts the example in a different
+build directory. Run it only in a test session.
 
 ```
-cargo build -p olo-kit --example book
+jato dev build --cargo-profile --message-format=json-render-diagnostics -p olo-kit --example book
 T=/usr/bin/python3\ tools/dev/tsession
-$T start bk --scale 2 && $T run bk target/debug/examples/book
+$T start bk --scale 2 && $T run bk "$CARGO_TARGET_DIR/debug/examples/book"
 $T shot bk /var/tmp/bk.png && $T review bk
 ```
 
@@ -290,7 +293,7 @@ sender.
 
 `crates/interface`, re-exported whole by `olo_kit`. All of it is
 Olo's own. (Its lower half, the Wayland client, text, the scene and the
-GPU renderer, began as code from Zed's GPUI, under its Apache licence:
+GPU renderer, began as code from Zed's GPUI, under its Apache license:
 `vendor/README.md`. GPUI itself is gone: never add it back, as a
 dependency or as code, and never measure Olo against it.)
 
@@ -461,7 +464,7 @@ is one (`.child(&self.field)`).
 - Layout is flexbox (taffy), in points. It runs only for what could
   have moved.
 - **Sizes and spacing come from `olo_kit::metrics`** (`WINDOW_INSET`,
-  `SPACING`, `TIGHT`, `BOX_INSET`, `CONTROL_HEIGHT`, …), colours from
+  `SPACING`, `TIGHT`, `BOX_INSET`, `CONTROL_HEIGHT`, …), colors from
   the palette (`theme::palette()`), text through `style`. A literal
   number in a `body` is a finding waiting for the review.
 - `.id(..)` names an element among its siblings. Give one to anything
@@ -519,10 +522,19 @@ never come.
 - `.focusable()`, `.tab_stop()`, `.focus_within()` (a frame that
   counts the keyboard as its own while something inside has it),
   `.default_key()` (Return's).
-- `.occlude()` keeps the pointer from what's under an element;
-  `.raised()` paints it over its siblings.
+- `.raised()` draws the element above the rest of the window and
+  gives it the first chance to handle a click. A raised list scrolls
+  with its field, even across the edge of a scroll view. The window
+  still clips it. Add `.occlude()` to keep the click from reaching
+  the controls underneath.
 - `cx.stop_propagation()` in a handler keeps what's under from hearing
   the same event.
+- A window that shows another computer asks for every key, Olo's
+  shortcuts too, with `cx.set_keyboard_capture(true)`. Olo asks the
+  person first, and they can take the keyboard back at any time. Draw and
+  send keys by what `View::keyboard_captured` last said, never by having
+  asked. It says `false` too while another window is in front. The keys come as pressed, so ⌘C is Super and C. (HACKING,
+  "Keyboard capture".)
 
 **The pointer's moves reach a window only where they matter.** The
 display thread sends a window's looper a move with no button held only
@@ -701,7 +713,8 @@ doing, and its content isn't drawn again to move.
   ink (a web link underlined), opens a web address on a worker, tells you of a place
   (`LinkTextEvent::Go { target, keyboard }`: `keyboard` says it was opened from there, so
   put the keyboard where the link goes), and gives
-  each link a stop of Tab and a `Link` node for agents. Keep one for
+  each link a stop of Tab and a `Link` node for agents. `Words::code`
+  names stretches drawn in the fixed-width face. Keep one for
   each place and set its words each time you draw.
 - Typing goes to the view with the keyboard through `TextInput`; you
   will almost never implement it: use `text_field` (a line or a few)
@@ -740,7 +753,7 @@ cx.work(move || read_the_thing(path), Msg::Read);     // result -> message
 
 - Progress: the worker holds `cx.messenger()` and sends messages;
   bound how many (every 1%, or through `Latest`).
-- Cancelling: a flag the worker reads (`Arc<AtomicBool>`), set when
+- Canceling: a flag the worker reads (`Arc<AtomicBool>`), set when
   the view no longer wants the answer; and a number in every answer,
   so old news is known when it arrives.
 - Streaming results (a search, a folder's listing): send them in
@@ -901,18 +914,21 @@ window (`all_windows`: a look changed) is done to it too.
 describes each widget in full; this is the map.
 
 **The look.** `theme::palette()` is the palette in force (light, dark,
-night: never a colour of your own); `metrics` the spacing; `style` the
+night: never a color of your own); `metrics` the spacing; `style` the
 BeOS drawing primitives on device pixels (`sunken`, `raised`, `bevel`,
 `fill_rect`, `hline`, `label`, `key`, `snap`); `icons::paint(g,
-bounds, name)` an icon at one texel a device pixel. Text's colours
+bounds, name)` an icon at one texel a device pixel. Text's colors
 come from `style` too: the palette's text; `style::secondary_text(p)`
 for what's quieter but read (a note under a setting, a file's size and
 dates, a status line: `StringView::dim` draws in it), held to 4.5:1
-against the panel; `style::disabled_text(p)` only for what can't be
-used now, quieter still; `style::well_rim(p, darker)` for the rim of a
-well a mark sits in (a check box's, a radio button's), darker than the
-panel by day and lighter by night, where a dark rim round a dark well
-vanished.
+against the panel; `style::warning_text(p)` for words of warning on a
+panel, held to the same (the palette's `warning` alone is 3.9:1 on
+Classic light's panel, though 8.57:1 in Classic dark: for marks, not
+words); `style::disabled_text(p)` only for what
+can't be used now, quieter still; `style::well_rim(p, darker)` for the
+rim of a well a mark sits in (a check box's, a radio button's), darker
+than the panel by day and lighter by night, where a dark rim round a
+dark well vanished.
 
 **Controls** (`olo_kit::widgets`), each a builder that's an element:
 
@@ -934,12 +950,12 @@ lets the user accept the checked substitute.
 | `BCheckBox`, `BRadioButton` | `CheckBox::new(label, on).on_toggle(..)`, `RadioButton::new(label, on).on_select(..)` | `.mixed(true)` |
 | `BTextControl` | `TextControl::new(cx, &field).label("Name:")` | the field is a `Child<TextField>` from `text_field(cx, ..)` |
 | `BTextView` | `text_view`, `olo_kit::editor` | the editor: documents, undo, find, spelling, source code |
-| `BMenuField` | `MenuField::new(id, items, chosen).label(..).on_change(..)` | `MenuField::many(id, items, chosen, none)` for several choices, not a row of check boxes; `.opens_below()` in a head row or a tool bar, where a menu laid over the field would cover what is above it; `.opener(&opener)` for a command that opens the field's menu where a press does; `.said_short(..)` for what a narrow field says whole; `.swatches(..)` for choices that have a colour, a chip before each in the menu and before the closed field's choice, with `.read_as(..)` where agents should read more than the field shows |
+| `BMenuField` | `MenuField::new(id, items, chosen).label(..).on_change(..)` | `MenuField::many(id, items, chosen, none)` for several choices, not a row of check boxes; `.opens_below()` in a head row or a tool bar, where a menu laid over the field would cover what is above it; `.opener(&opener)` for a command that opens the field's menu where a press does; `.said_short(..)` for what a narrow field says whole; `.swatches(..)` for choices that have a color, a chip before each in the menu and before the closed field's choice, with `.read_as(..)` where agents should read more than the field shows |
 | the Installer's "More Options" latch | `PaneSwitch::new("More Options", open).id("more").on_toggle(..)` | you keep `open` and put the pane under it; the window follows its content; `.link()` for the last row of a list that shows only its first few (“Show 3 More”); `.track_focus(&handle)` to give it the keyboard yourself |
 | `BSlider` | `Slider::new(id, value, range).on_change(..)` | `.step`, `.limits`, `.value_text` |
 | `BStatusBar` | `StatusBar::new(fraction).label(..).trailing(..)` | |
 | `BStringView` | `StringView::new(text)` | `.dim(true)`, `.wrap(true)`, `.lines(n)`, `.cut(true)`; `.name(true)` for a file's name, cut in its middle with its extension whole (`BFont::TruncateString`'s `B_TRUNCATE_MIDDLE`) |
-| `BBox` | `BBox::new("Title").child(..)` | `.action("Reset", ..)`; `.folds(id, open, on_toggle)`: its label a latch that opens and closes it, you keep `open` and give it what it holds closed; `.latch_focus(&handle)` to give that latch the keyboard yourself; `.marked(said, ink)`: a dot after its label for what is news in it (a neutral slate, never a status's colour), read by agents as a Status named `said`; `.lead()`, `.quiet()`: a box that leads or steps back; `.chip(colour, name)`: what it belongs to, never a state; `.checked(said)`: finished with; `.compact(true)`; `.line(trailing)`: folded to its label's row, a few words at its end |
+| `BBox` | `BBox::new("Title").child(..)` | `.action("Reset", ..)`; `.folds(id, open, on_toggle)`: its label a latch that opens and closes it, you keep `open` and give it what it holds closed; `.latch_focus(&handle)` to give that latch the keyboard yourself; `.marked(said, ink)`: a dot after its label for what is news in it (a neutral slate, never a status's color), read by agents as a Status named `said`; `.lead()`, `.quiet()`: a box that leads or steps back; `.chip(colour, name)`: what it belongs to, never a state; `.checked(said)`: finished with; `.compact(true)`; `.line(trailing)`: folded to its label's row, a few words at its end |
 | | `group_heading(id, label, words, open, on_toggle)` | a heading over a group of what a page holds, set as the sidebar's HOST and AGENTS: a latch, the name in small capitals, what it holds after it |
 | `BScrollView`, `BScrollBar` | `ScrollView::new(&handle).child(..)` | `.horizontal(true)`, `.auto_hide(true)`, `.sticky(item, height, header)` |
 | `BListView`, `BColumnListView` | `ColumnListView::new(cx, id, &model, columns, rows, cell)` | virtual; sort, type-select, drag, context menus; a title sorts only with `.on_sort(..)`, and `Column::no_sort()` for one that sorts nothing; `ListModel::sort_rows(cx, rows, \|row, column\| SortKey)` orders the app's rows by it, as people mean it, the selection following |
@@ -955,10 +971,10 @@ lets the user accept the checked substitute.
 | `BColorControl` | `ColorControl::new(id, rgb).on_change(..).build(cx)` | |
 | | `MonthGrid::new(name, year, month, today).chosen(a, b).marked(days).on_pick(..).on_turn(..)` | a month to pick a day from; it keeps nothing, you show what it says |
 | | `ArrowButton::back("Previous Week")`, `ArrowButton::on("Next Week")` | a pair, flush, to step through what a window shows |
-| | `Split::new(height, min)`, `split_divider(&split, y, name, on_change)` | a pane under the rest (what is selected, read whole), sized by its divider and kept by the app, giving way first where the window is short; `SidePane` is the same beside |
+| | `Split::new(height, min)`, `split_divider(&split, y, name, on_change)` | a pane under the rest (what is selected, read whole), sized by its divider and kept by the app, giving way first where the window is short; `split_grip` is the divider alone, for the gap over a pane with a heading of its own; `SidePane` is the same beside |
 | | `Sidebar`, `SidePane`, `Split`, `ToolBar`, `Banner`, `KeyHint`, `Graph`, `Timeline`, `Spectrum`, `CellGrid`, `ThumbnailPicker`, `find_bar` | what BeOS didn't have |
 
-**If an app needs a widget or behaviour another could use, it goes in
+**If an app needs a widget or behavior another could use, it goes in
 the kit** (`crates/kit`), documented in HACKING.md, with an example in
 `crates/kit/examples` and, if it lays things out, a lint test.
 
@@ -977,9 +993,42 @@ host's files (one a scheme: `rex://`, `armada://`). Set in a pane of
 your own window (`FolderWin::in_pane`, as the Armada app's file manager
 is), it keeps to the folder you give it, has no menu bar of its own
 (your menu takes its `pane_menu`), and changes nothing unless you say
-it may. Its file rules (the Trash, a copy's name, progress and
-Stop) are `olo-files'`, so a job you run says and does what Tracker's
-would.
+it may (`InPane`'s `changes`, `looks`, `finds` and `incoming_files`).
+Its file rules (the Trash, a copy's name, progress and Stop) are
+`olo-files'`, so a job you run says and does what Tracker's would.
+Tracker's Get Info and Find windows are the view's too
+(`olo_folder_view::info::InfoWin`, `olo_folder_view::find::FindWin`):
+give Find a `FindSource` (where it looks, and how) and Get Info a host's
+`Details`, and they show another computer's files as Tracker shows
+yours.
+
+To show a file in the Viewer over a window of your own, as the file
+panel's Space does, use `olo_kit::look::Look::open(path, over, said)`
+with the handle your window is exported as (`Cx::export_handle`). The
+Viewer asks for the item before or after through `said` (`Said::Step`).
+Where the file is a copy you will remove, or isn't the person's to
+change from there, use `Look::open_copy`: the Viewer then shows it,
+copies from it and saves it elsewhere, and dims whatever would change
+it. Give it, and each `show` after it, what removes the copy when it is
+dropped: the look drops it once the Viewer needs the file no longer, a
+Save As from it done first. `Menu::dim` does that to a menu of your own:
+give it the commands you refuse for now, and their items are dimmed in
+it and in its submenus.
+
+To let another app take items it can't read itself (a host's files
+dragged or copied out of a pane), offer a promise beside them
+(`olo_kit_base::promise::promise`, type `application/x-olo-promise`):
+the app they are dropped or pasted in claims it with a folder of its own
+(`promise::claim`), and your closure is given the claim. (A folder that
+can't be written, or whose disk doesn't answer, is refused before that,
+and a Cut stays good.) Answer it with `take_on`, whose work begins once
+the other app has heard you, or `refuse`, and make the items there with
+progress of your own. Say what the promise is of (`promise::Of`): a
+drag's or a Cut's is claimed once, a Copy's at every paste. The work is
+given what holds that use (`promise::Held`): call `use_up` once anything
+has gone from where it was, and drop it where nothing did, so a Cut can
+be pasted again. Your own paste of the items takes the same hold with
+`promise::hold`. The folder view claims a promise before it reads paths.
 
 An Open panel can confirm files and folders together with
 `FilePanel::open(dir).multiple().with_folders("Upload")`. Double-click
@@ -1078,7 +1127,7 @@ program a Preferences… or Settings… of its own, wherever its author put
 it; a Mac has one Settings… per app and one System Settings beside
 them. Olo keeps BeOS's small panels and puts each app's settings among
 them, so there is one program to learn and an agent finds every setting
-through one index (`olo_xdg::settings`). To give your app settings:
+through one index (`olo_preferences_index`). To give your app settings:
 
 1. Keep them in the desktop's settings (`olo_protocol::Settings`, a
    struct of your app's), not in a file of the app's own: Preferences
@@ -1296,6 +1345,47 @@ if args.first().is_some_and(|a| a == "--glance") {
 }
 ```
 
+## Live changes in an experimental app
+
+Open **Preferences ▸ Experimental** and check **Enable OTalk**.
+Choose **O ▸ OTalk Apps** in Deskbar to run a bundled app or
+**O ▸ New App…** to make your own. The switch starts off. It also
+controls app launchers and the editing commands in window menus.
+Close the windows before turning it off. The desktop keeps
+the app profiles and personal changes for the next time you enable it.
+
+The optional [otalk host](otalk/PILOT.md) opens new app packages on
+the same Olo kit. The [Hours example](../data/otalk/apps/hours) puts
+the week calculation in `week.otalk`. The editable description in
+`spec.md` refers to it by rule ID. A [personal layer](../data/otalk/layers/weekly-totals.otalk)
+extends that calculation and ships a check for each grouping. It can
+call the original function. An update can rename the function while
+keeping its definition ID.
+
+A window receives a tree of controls and stable keys from a worker.
+The looper keeps a compatible child when its key survives a change.
+In Hours, grouping can rearrange the list while the same Note editor
+keeps its selection and undo history. Use the record ID in a row key
+so that sorting never puts one entry's draft into the next entry.
+
+The source editor and the JSON client both prepare drafts against an
+installed revision. The host checks the draft and its declared access,
+asks each window to reach an input boundary, then stages the new view.
+An incompatible state transfer rejects the change. A rollback selects
+an earlier source revision. A record edit has its own history.
+Sending a message or changing an external account requires a separate
+decision even if the code that requested it later goes away.
+
+Billing [reads a projection](../data/otalk/apps/billing) of an Hours
+entry. Its duration has an inverse that changes the end time while
+preserving unrelated fields. The data service checks the underlying
+fields on reads and writes. Use a read-only projection when a proposed
+edit could mean two different changes to the original.
+
+To follow one change from a visible control through its rule, checks,
+window vote and backup, see the [pilot guide](otalk/PILOT.md) and
+[verification runs](otalk/EVIDENCE.md).
+
 ## Best practices
 
 Each of these is here because breaking it cost a bug or a slow frame.
@@ -1309,10 +1399,10 @@ Each of these is here because breaking it cost a bug or a slow frame.
    with `cx.listener`). Never in `body`. Never from a drawing.
 3. `invalidate()` when what's shown changed, and only then.
 4. Every answer from a worker says which request it answers. Assume
-   the answer to a cancelled request will still arrive.
+   the answer to a canceled request will still arrive.
 5. A view doesn't know who owns it: it emits, and the owner
    subscribes. A child that calls up into its parent has the
-   dependency backwards.
+   dependency backward.
 6. Shared between windows: behind a lock in an `Arc`, let go before
    any call into the kit, and every window told when it changes.
 
@@ -1333,7 +1423,7 @@ Each of these is here because breaking it cost a bug or a slow frame.
 11. Every `canvas` has a key with everything its look depends on.
 12. Draw only what `visible_bounds()` shows.
 13. Go through `style` and `icons::paint`: device pixels at 1×, 1.25×,
-    1.5×, 1.75× and 2×. Colours from the palette, spacing from
+    1.5×, 1.75× and 2×. Colors from the palette, spacing from
     `metrics`.
 14. Animation is `paint_again_within`, per drawing, drawn by
     `g.moment()` and only where it can be seen. A window at rest draws
@@ -1352,7 +1442,7 @@ Each of these is here because breaking it cost a bug or a slow frame.
 **The kit**
 
 19. Before writing a control, look in `olo_kit::widgets` and
-    `crates/kit/examples`. Before writing a behaviour, look in
+    `crates/kit/examples`. Before writing a behavior, look in
     HACKING.md's "What every app does the same way".
 20. Before designing anything, look at how BeOS did it
     ([the Be Book](../vendor/bebook/README.md), Tracker, the kits);
@@ -1520,7 +1610,7 @@ their screen).
 
 **Does it look right?**
 
-- `tsession start NAME --scale 2`, `tsession run NAME target/debug/…`,
+- `tsession start NAME --scale 2`, `tsession run NAME "$CARGO_TARGET_DIR/debug/…"`,
   `tsession shot NAME out.png`, `tsession zoom …`. Then `tsession
   scale NAME 1`, `1.5`, `1.25`, `1.75` *while it runs*, and `tsession
   theme NAME dark`. It must be perfect at every one.
@@ -1530,9 +1620,9 @@ their screen).
   shows). A finding at one scale only is a real bug until shown
   otherwise. While the book's example was written it found the chart's
   bars one device pixel off their frame at 1.5× and nowhere else.
-- `cargo ui-lint`: the kit's forms and every Preferences panel through
-  the same review with no display, at 1×, 1.5× and 2×, light and dark
-  (the pre-commit hook runs it). Add a test for a new widget
+- Run `tools/dev/panel-lint` during development. It checks the kit's
+  forms and every Preferences panel without a display at 1×, 1.5×
+  and 2× in light and dark. Add a test for a new widget
   (`crates/kit/tests/lint.rs`: `Lint::new().window(&options, |cx|
   View { .. })`, then `assert_clean`). A test that presses what a
   window drew opens it with `olo_kit::open_window` under a `Lint`
@@ -1541,8 +1631,9 @@ their screen).
   `cx.headless_button_with` for one with Shift, ⌘ or Ctrl held, as a
   list's multiple selection reads them), with whatever else must land
   before the next frame in the same step.
-- `tools/dev/ui-lint`: the same of every app, live, each in a session
-  of its own (the pre-push hook runs it).
+- `tools/dev/ui-lint --dev` checks running apps, each in a session
+  of its own. The lead runs the broader layout checks on the release
+  candidate before publication.
 - Changing something global (a metric, hinting, how a control draws)?
   `tools/dev/kit-compare OLD NEW`: two builds of the same window,
   pixel for pixel, at every scale and theme, to show it changed what
@@ -1562,20 +1653,21 @@ their screen).
   never the real thing: `udisks-fake` (disks), `nm-fake` (the
   network), `dnf-fake` (packages), each pointed at by its own variable
   (`OLO_UDISKS_BUS`, `OLO_DNF_BUS`), with what's hard to make happen on
-  purpose (a job cancelled, a key to trust, a mirror failing) part of
+  purpose (a job canceled, a key to trust, a mirror failing) part of
   what it plays. A program that changes the system checks it's in the
   person's own session at the computer before it does
   (`olo_system::env::at_the_computer`), so one pointed at the real
   service by mistake only reads.
 - Drive it as an agent would: the tree (`{"tree":true}` on its
   socket, or `olo-screen tree`), then `tsession click`, `key`, `type`,
-  `scroll`. Check what the tree says afterwards, not only the picture.
+  `scroll`. Check what the tree says afterward, not only the picture.
 - Reload in place: `tsession start NAME --session`, rebuild, `tsession
   reload NAME`: its windows come back as they were.
 
-**Is it fast?** On release builds (`TSESSION_PROFILE=release`), with
-the machine quiet, before and after, with the numbers in the commit
-message.
+**When to measure.** Measure a performance change or a slowdown you
+observe. Build the affected packages with `jato dev build --profile release -p
+PACKAGE` and set `TSESSION_PROFILE=release`. Use a quiet machine and
+record the results in the commit message.
 
 - `tools/dev/cost PID [SECONDS]`: the process's share of a core, its
   wakeups, and each window's frames with their cost. At rest: 0
@@ -1603,16 +1695,16 @@ message.
 - [ ] `tsession review` finds nothing at 1×, 1.5× and 2× (1.25× and
       1.75× where drawing depends on the scale), light and dark, with
       the scale changed while it ran and every tab visited.
-- [ ] One picture of each batch of shots looked at with your own eyes.
+- [ ] Review every changed window and state in the pictures.
 - [ ] Agents can read and drive it: the tree names what's there.
 - [ ] It comes back after `tsession reload`.
-- [ ] What per-frame, per-event or idle work changed is measured
-      before and after on release builds; the numbers are in the
-      commit message.
-- [ ] New widget or behaviour another app could use: in `crates/kit`,
+- [ ] For performance work, include the measurements in the handoff.
+- [ ] New widget or behavior another app could use: in `crates/kit`,
       with an example, a lint test, and its paragraph in HACKING.md.
-- [ ] `cargo build --release --workspace` (the person's session then
-      offers it; never install or reload it yourself).
+- [ ] Run focused checks and tests with `jato dev`. The lead reviews
+      the changes, builds the affected packages, runs the larger
+      checks and commits locally on the working branch. Full workspace
+      tests and builds with `jato cargo` belong to final release preparation.
 - [ ] The docs say what the code now does: HACKING.md, this book, and
       docs/TODO.md for what was left.
 - [ ] A journal entry for anything visible (`tools/journal.py add`).

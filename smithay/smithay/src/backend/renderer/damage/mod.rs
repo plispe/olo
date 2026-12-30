@@ -124,7 +124,7 @@ use shaper::DamageShaper;
 
 const MAX_AGE: usize = 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ElementInstanceState {
     last_src: Rectangle<f64, BufferCoords>,
     last_geometry: Rectangle<i32, Physical>,
@@ -132,55 +132,37 @@ struct ElementInstanceState {
     last_alpha: f32,
     last_z_index: usize,
     last_is_framebuffer_effect: bool,
+    // Changing an opaque hint can expose or hide the whole background
+    // under this layer even if the client damaged only one pixel.
+    last_covers_group: bool,
 }
 
 impl ElementInstanceState {
     #[inline]
-    fn matches(
-        &self,
-        src: Rectangle<f64, BufferCoords>,
-        geometry: Rectangle<i32, Physical>,
-        transform: Transform,
-        alpha: f32,
-        z_index: usize,
-        is_framebuffer_effect: bool,
-    ) -> bool {
-        self.last_src == src
-            && self.last_geometry == geometry
-            && self.last_transform == transform
-            && self.last_alpha == alpha
-            && self.last_z_index == z_index
-            && self.last_is_framebuffer_effect == is_framebuffer_effect
+    fn new(element: &impl Element, scale: Scale<f64>, z_index: usize) -> Self {
+        Self {
+            last_src: element.src(),
+            last_geometry: element.geometry(scale),
+            last_transform: element.transform(),
+            last_alpha: element.alpha(),
+            last_z_index: z_index,
+            last_is_framebuffer_effect: element.is_framebuffer_effect(),
+            last_covers_group: element.covers_group(),
+        }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ElementState {
-    last_commit: CommitCounter,
-    last_instances: SmallVec<[ElementInstanceState; 1]>,
-}
-
-impl ElementState {
-    #[inline]
-    fn instance_matches(
-        &self,
-        src: Rectangle<f64, BufferCoords>,
-        geometry: Rectangle<i32, Physical>,
-        transform: Transform,
-        alpha: f32,
-        z_index: usize,
-        is_framebuffer_effect: bool,
-    ) -> bool {
-        self.last_instances
-            .iter()
-            .any(|instance| instance.matches(src, geometry, transform, alpha, z_index, is_framebuffer_effect))
-    }
+    // Two copies of the same element can show different commits.
+    last_instances: SmallVec<[(ElementInstanceState, CommitCounter); 1]>,
 }
 
 #[derive(Debug, Default)]
 struct RendererState {
     transform: Option<Transform>,
     size: Option<Size<i32, Physical>>,
+    scale: Option<Scale<f64>>,
     elements: IndexMap<Id, ElementState>,
     effects_cache: HashMap<Id, UserDataMap>,
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
@@ -311,6 +293,29 @@ impl OutputDamageTracker {
             element_visible_area_workhouse: Default::default(),
             last_state: Default::default(),
         }
+    }
+
+    /// Whether this output already shows the picture described by a
+    /// damage-only pass and its clear colour. The caller must also match
+    /// the renderer and colour space. Compare the visible stack,
+    /// including every instance of each element and its commit. Never
+    /// reuse a backdrop effect across targets.
+    pub fn shows_picture(&self, picture: &Self, clear: Color32F) -> bool {
+        let shown = &self.last_state;
+        let wanted = &picture.last_state;
+        shown.clear_color == Some(clear)
+            && shown.size.is_some()
+            && shown.size == wanted.size
+            && shown.scale == wanted.scale
+            && shown.transform == Some(Transform::Normal)
+            && shown.transform == wanted.transform
+            && shown.opaque_regions == wanted.opaque_regions
+            && shown.elements == wanted.elements
+            && shown.elements.values().all(|e| {
+                e.last_instances
+                    .iter()
+                    .all(|(i, _)| !i.last_is_framebuffer_effect)
+            })
     }
 
     /// Get the [`OutputModeSource`] of the [`OutputDamageTracker`]
@@ -466,6 +471,9 @@ impl OutputDamageTracker {
         if self.damage.is_empty() {
             Ok((None, states))
         } else {
+            // (Olo) Nothing was drawn, so no buffer shows these elements
+            // (`shows_picture`), and the next one drawn is drawn whole.
+            self.last_state.clear_color = None;
             Ok((Some(&self.damage), states))
         }
     }
@@ -536,28 +544,20 @@ impl OutputDamageTracker {
                 continue;
             }
 
-            let element_src = element.src();
-            let element_geometry = element.geometry(output_scale);
-            let element_transform = element.transform();
-            let element_alpha = element.alpha();
+            let instance = ElementInstanceState::new(element, output_scale, render_element_z_index);
+            let element_geometry = instance.last_geometry;
             let element_last_state = self.last_state.elements.get(element.id());
-            let element_is_framebuffer_effect = element.is_framebuffer_effect();
+            let last_commit = element_last_state.and_then(|state| {
+                state
+                    .last_instances
+                    .iter()
+                    .find_map(|(old, commit)| (*old == instance).then_some(*commit))
+            });
+            let element_is_framebuffer_effect = instance.last_is_framebuffer_effect;
 
             has_effect |= element_is_framebuffer_effect;
             self.element_damage_index.push(self.damage.len());
-            if element_last_state
-                .map(|s| {
-                    !s.instance_matches(
-                        element_src,
-                        element_geometry,
-                        element_transform,
-                        element_alpha,
-                        render_element_z_index,
-                        element_is_framebuffer_effect,
-                    )
-                })
-                .unwrap_or(true)
-            {
+            if last_commit.is_none() {
                 if let Some(intersection) = element_geometry.intersection(output_geo) {
                     self.damage.push(intersection);
                 }
@@ -566,7 +566,7 @@ impl OutputDamageTracker {
                         state
                             .last_instances
                             .iter()
-                            .filter_map(|i| i.last_geometry.intersection(output_geo)),
+                            .filter_map(|(i, _)| i.last_geometry.intersection(output_geo)),
                     );
                 }
             } else {
@@ -583,8 +583,7 @@ impl OutputDamageTracker {
                 // still be visible next time, even if this frame gets skipped.
                 let sampled = check_visibility.then(|| element.current_commit());
                 let mut covered = false;
-                for mut rect in element.damage_since(output_scale, element_last_state.map(|s| s.last_commit))
-                {
+                for mut rect in element.damage_since(output_scale, last_commit) {
                     rect.loc += element_loc;
                     if let Some(rect) = rect.intersection(output_geo) {
                         if check_visibility
@@ -657,7 +656,7 @@ impl OutputDamageTracker {
             if visible && state.last_instances.len() == 1 {
                 continue;
             }
-            for instance in &state.last_instances {
+            for (instance, _) in &state.last_instances {
                 if visible
                     && render_elements
                         .get(instance.last_z_index)
@@ -797,8 +796,10 @@ impl OutputDamageTracker {
             // hidden updates outlive the surface's damage history and force a repaint.
             // No buffer changed hands, so keep the output's age history intact.
             for (id, commit) in covered_updates {
-                if let Some(state) = self.last_state.elements.get_mut(id) {
-                    state.last_commit = commit;
+                if let Some(state) = self.last_state.elements.get_mut(id)
+                    && let [(_, last)] = state.last_instances.as_mut_slice()
+                {
+                    *last = commit;
                 }
             }
             trace!("nothing damaged, exiting early");
@@ -814,35 +815,15 @@ impl OutputDamageTracker {
                 .enumerate()
                 .fold(new_elements_state, |mut map, (z_index, elem)| {
                     let id = elem.id();
-                    let elem_src = elem.src();
-                    let elem_alpha = elem.alpha();
-                    let elem_geometry = elem.geometry(output_scale);
-                    let elem_transform = elem.transform();
-                    let element_is_framebuffer_effect = elem.is_framebuffer_effect();
-
+                    let instance = ElementInstanceState::new(*elem, output_scale, z_index);
+                    let picture = (instance, elem.current_commit());
                     if let Some(state) = map.get_mut(id) {
-                        state.last_instances.push(ElementInstanceState {
-                            last_src: elem_src,
-                            last_geometry: elem_geometry,
-                            last_transform: elem_transform,
-                            last_alpha: elem_alpha,
-                            last_z_index: z_index,
-                            last_is_framebuffer_effect: element_is_framebuffer_effect,
-                        });
+                        state.last_instances.push(picture);
                     } else {
-                        let current_commit = elem.current_commit();
                         map.insert(
                             id.clone(),
                             ElementState {
-                                last_commit: current_commit,
-                                last_instances: smallvec![ElementInstanceState {
-                                    last_src: elem_src,
-                                    last_geometry: elem_geometry,
-                                    last_transform: elem_transform,
-                                    last_alpha: elem_alpha,
-                                    last_z_index: z_index,
-                                    last_is_framebuffer_effect: element_is_framebuffer_effect,
-                                }],
+                                last_instances: smallvec![picture],
                             },
                         );
                     }
@@ -854,6 +835,7 @@ impl OutputDamageTracker {
             .effects_cache
             .retain(|id, _| new_elements_state.contains_key(id));
         self.last_state.size = Some(output_geo.size);
+        self.last_state.scale = Some(output_scale);
         self.last_state.transform = Some(output_transform);
         self.last_state.elements = new_elements_state;
         self.last_state.old_damage.push_front(new_damage);
@@ -936,6 +918,14 @@ impl OutputDamageTracker {
                         .iter()
                         .copied(),
                 );
+                if !element_damage.is_empty()
+                    && let Some(group) = element.opacity_group()
+                {
+                    let above = render_elements[..render_elements.len() - 1 - z_index]
+                        .iter()
+                        .rev();
+                    element_damage = group.clip(element_damage, above, output_scale);
+                }
                 element_damage.iter_mut().for_each(|d| {
                     d.loc -= element_geometry.loc;
                 });

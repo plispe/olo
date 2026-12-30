@@ -11,6 +11,13 @@ extern crate self as olo_kit;
 #[path = "../../../tools/dev/test_language.rs"]
 mod test_language;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tools/dev/test_child.rs"]
+mod test_child;
+#[cfg(test)]
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod test_invocation;
+
 #[cfg(test)]
 #[path = "../../../tools/dev/test_dir.rs"]
 mod test_dir;
@@ -40,8 +47,13 @@ pub mod notify;
 #[cfg(not(target_os = "linux"))]
 #[path = "notify_nonlinux.rs"]
 pub mod notify;
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+mod notify_nonlinux;
 pub mod numbers;
 pub mod places;
+#[cfg(target_os = "linux")]
+pub mod promise;
 pub mod remote_desktop;
 pub mod restore;
 pub mod review;

@@ -13,7 +13,7 @@ use super::*;
 /// none after a band folded to its heading (their headings are 34 points apart).
 const BAND_ABOVE: f32 = 8.0;
 /// From a band's heading to its first pin.
-const BAND_BELOW: f32 = 4.0;
+const BAND_BELOW: f32 = m::TIGHT;
 /// Between two pins folded to their lines, one over the other ([`between`]).
 const FOLDED_GAP: f32 = 6.0;
 
@@ -124,17 +124,36 @@ impl PinsPane {
             let when = olo_kit::when::short(resolved.at.div_euclid(1000), olo_kit::when::now(), olo_kit::when::twenty_four_hour());
             let said = format!("{} · {when}", clean(&resolved.by, olo_armada_proto::presence::HANDLE_MOST));
             let w = measure(&said, &font);
-            return (StringView::new(said).small(true).dim(true).height(m::LABEL_ROW).into_element(), w);
+            return (StringView::new(said).small(true).beside(style::PLAIN_SIZE).dim(true).height(m::LABEL_ROW).into_element(), w);
         }
         if let Some((said, new)) = self.comments_said(pin) {
             let semibold = style::ui_font(FontWeight::SEMIBOLD);
             let w = measure(&said, if new { &semibold } else { &font });
             // (News in the primary ink and semibold; else quiet, in the secondary.)
             let words = if new {
-                let p = theme::palette();
-                div().h(px(m::LABEL_ROW)).flex().items_center().text_size(px(style::SMALL_SIZE)).font_weight(FontWeight::SEMIBOLD).text_color(style::c(p.panel_text)).whitespace_nowrap().child(said).into_element()
+                let words: SharedString = said.into();
+                let key = style::key(("new pin comments", &words));
+                canvas(move |g, b| {
+                    let baseline = style::baseline_at(g, b.center().y, style::PLAIN_SIZE);
+                    let r = style::label_on_baseline_fit(
+                        g,
+                        b.left(),
+                        baseline,
+                        style::Align::Left,
+                        words.clone(),
+                        style::SMALL_SIZE,
+                        semibold.clone(),
+                        style::c(theme::palette().panel_text),
+                        b.size.width,
+                    );
+                    g.agent(olo_kit::agent::Node::label(words.clone(), r));
+                })
+                .paint_key(key)
+                .w(px(w))
+                .h(px(m::LABEL_ROW))
+                .into_element()
             } else {
-                StringView::new(said).small(true).dim(true).height(m::LABEL_ROW).into_element()
+                StringView::new(said).small(true).beside(style::PLAIN_SIZE).dim(true).height(m::LABEL_ROW).into_element()
             };
             return (words, w);
         }
@@ -197,7 +216,7 @@ impl ArmadaApp {
                 Group::Resolved(_) => Some((RESOLVED_BAND.to_owned(), olo_kit::words::tr("Resolved").to_owned(), resolved_folded(&bands, person.as_deref()))),
             };
             let heading = heading.map(|(name, label, folded)| {
-                let folded = folded && !self.pins_pane.holds_band(&name);
+                let folded = self.pins_pane.edits.band(&name).unwrap_or(folded) && !self.pins_pane.holds_band(&name);
                 (name, label, folded)
             });
             let mut part = div().flex().flex_col().w_full();
@@ -275,7 +294,7 @@ impl ArmadaApp {
     /// Pin `pin` in its box, `width` across, held as the tab holds each: in the focus scope
     /// its keys go to, its menu on a right press, and brought into view where it was asked.
     fn held_pin(&mut self, cx: &mut Cx<Self>, pin: &PinInfo, width: f32, folds: bool, folded: bool) -> Element {
-        self.pins_pane.attach_why = self.attach_why(pin);
+        self.pins_pane.pin_attach_target = Some(self.pin_attach_target(pin).map(str::to_owned));
         let scope = olo_kit::FocusHandle::new();
         self.pins_pane.keys.push(PinKeys { name: pin.name.clone(), scope: scope.clone(), ..Default::default() });
         let boxed = self.pins_pane.pin_box(cx, pin, width, folds, folded);
@@ -292,6 +311,7 @@ impl ArmadaApp {
             .id(format!("pin {} held", pin.name))
             .relative()
             .with_focus_handle(&scope)
+            .return_to_focused_control()
             .w_full()
             // (Where it is, told as it is laid out or moves: what is on screen is seen.)
             .on_bounds_changed(cx.listener(move |this: &mut Self, b: &Bounds<Pixels>, cx| this.pin_laid_out(&placed, b, cx)))
@@ -356,42 +376,19 @@ impl ArmadaApp {
 
     /// Whether the person has band `name` (Resolved: `""`) folded.
     pub(super) fn band_folded(&self, name: &str) -> bool {
-        self.pin_bands.iter().find(|b| b.name == name).map_or(name == RESOLVED_BAND, |b| b.is_folded_for(Some(&self.config.user.handle)))
+        self.pins_pane.edits.band(name).unwrap_or_else(|| self.pin_bands.iter().find(|b| b.name == name).map_or(name == RESOLVED_BAND, |b| b.is_folded_for(Some(&self.config.user.handle))))
     }
 
     /// Whether the person has folded or opened band `name` (Resolved: `""`) themselves.
     pub(super) fn band_folded_by_me(&self, name: &str) -> bool {
-        self.pin_bands.iter().any(|b| b.name == name && b.folded_by.contains_key(&self.config.user.handle))
+        self.pins_pane.edits.band(name).is_some() || self.pin_bands.iter().any(|b| b.name == name && b.folded_by.contains_key(&self.config.user.handle))
     }
 
     /// Band `name` (Resolved: `""`) folded or opened for the person: at once here, and kept
     /// for them by the host.
     pub(super) fn fold_band(&mut self, name: String, fold: bool, cx: &mut Cx<Self>) {
-        let Some(tree_id) = self.active_tree.clone() else { return };
-        let me = self.config.user.handle.clone();
-        match self.pin_bands.iter_mut().find(|b| b.name == name) {
-            Some(band) => {
-                band.folded_by.insert(me, fold);
-            }
-            None if name == RESOLVED_BAND => {
-                self.pin_bands.push(PinBand { name: name.clone(), folded: true, folded_by: [(me, fold)].into_iter().collect() });
-            }
-            None => return,
+        if name == RESOLVED_BAND || self.pin_bands.iter().any(|b| b.name == name) {
+            self.edit_board(vec![name], folds::Choice::Band(fold), cx);
         }
-        cx.invalidate();
-        let Some(conn) = self.conn.clone() else { return };
-        let (messenger, from) = (cx.messenger(), Arc::downgrade(&conn));
-        let request = Request::PinFold { tree_id, names: Vec::new(), fold: Some(fold), ids: Vec::new(), mine: true, bands: vec![name] };
-        cx.work(
-            move || match conn.call_reply(request) {
-                Ok(reply) if reply.ok => None,
-                Ok(reply) => Some(reply.error.unwrap_or_else(|| olo_kit::words::tr("daemon error").into())),
-                Err(trouble) => {
-                    messenger.send(Msg::CallTrouble(from, trouble));
-                    None
-                }
-            },
-            |refused| Msg::Pins(PinsMsg::Refused(refused)),
-        );
     }
 }

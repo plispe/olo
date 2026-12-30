@@ -150,7 +150,8 @@ pub struct VideoEdit {
     /// The timeline's pictures (made for `pictures_scale`).
     pictures: Vec<Option<Arc<RenderImage>>>,
     pictures_scale: f32,
-    peaks: Option<Vec<f32>>,
+    picture_error: Option<String>,
+    peaks: Option<Result<Vec<f32>, String>>,
     /// The workers making the pictures and peaks, stopped when it's done.
     work: Arc<AtomicBool>,
     pub exporting: Option<Exporting>,
@@ -187,6 +188,7 @@ impl VideoEdit {
             drag: None,
             pictures: vec![None; PICTURES],
             pictures_scale: 0.0,
+            picture_error: None,
             peaks: None,
             work: Arc::new(AtomicBool::new(false)),
             exporting: None,
@@ -293,32 +295,48 @@ impl VideoEdit {
         self.work = Arc::new(AtomicBool::new(false));
         self.pictures_scale = scale;
         self.pictures.iter_mut().for_each(|p| *p = None);
+        self.picture_error = None;
         let (path, stop, duration) = (self.path.clone(), self.work.clone(), self.duration);
         let id = self.id;
+        let source = self.source;
         let pictures = to.clone();
-        std::thread::spawn(move || {
-            let Ok(video) = olo_video::read::Video::open(&path) else { return };
-            let h = ((PICTURES_H - 4.0) * scale).round().max(1.0) as u32;
-            let w = ((h as f32 * video.width as f32 / video.height.max(1) as f32).round() as u32).max(1);
-            let times: Vec<f64> = (0..PICTURES).map(|k| (k as f64 + 0.5) / PICTURES as f64 * duration).collect();
-            let _ = video.pictures_near(&times, w, h, &stop, &mut |k, rgba| {
-                let mut bgra = rgba.to_vec();
-                for p in bgra.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                }
-                if let Some(img) = image::RgbaImage::from_raw(w, h, bgra) {
-                    pictures.send(DocMsg::EditPicture(id, k, scale, Arc::new(RenderImage::new([image::Frame::new(img)]))));
-                }
-                Ok(())
+        let worker = std::thread::Builder::new().name("timeline pictures".into()).spawn(move || {
+            let result = preview(&path, source, |held| {
+                let video = olo_video::read::Video::open(held)?;
+                let h = ((PICTURES_H - 4.0) * scale).round().max(1.0) as u32;
+                let w = ((h as f32 * video.width as f32 / video.height.max(1) as f32).round() as u32).max(1);
+                let times: Vec<f64> = (0..PICTURES).map(|k| (k as f64 + 0.5) / PICTURES as f64 * duration).collect();
+                video.pictures_near(&times, w, h, &stop, &mut |k, rgba| {
+                    let mut bgra = rgba.to_vec();
+                    for p in bgra.chunks_exact_mut(4) {
+                        p.swap(0, 2);
+                    }
+                    if let Some(img) = image::RgbaImage::from_raw(w, h, bgra) {
+                        pictures.send(DocMsg::EditPicture(id, k, scale, Arc::new(RenderImage::new([image::Frame::new(img)]))));
+                    }
+                    Ok(())
+                })
             });
+            if let Err(e) = result
+                && !stop.load(Ordering::Relaxed)
+            {
+                pictures.send(DocMsg::EditPicturesFailed(id, scale, e));
+            }
         });
+        if let Err(e) = worker {
+            self.picture_error = Some(e.to_string());
+        }
         if self.peaks.is_none() {
             let (path, stop) = (self.path.clone(), self.work.clone());
-            std::thread::spawn(move || {
-                if let Ok(p) = olo_video::export::peaks(&path, PEAKS, &stop) {
-                    to.send(DocMsg::EditPeaks(id, p));
+            let worker = std::thread::Builder::new().name("timeline sound".into()).spawn(move || {
+                let result = preview(&path, source, |held| olo_video::export::peaks(held, PEAKS, &stop));
+                if !stop.load(Ordering::Relaxed) {
+                    to.send(DocMsg::EditPeaks(id, scale, result));
                 }
             });
+            if let Err(e) = worker {
+                self.peaks = Some(Err(e.to_string()));
+            }
         }
     }
 
@@ -367,11 +385,24 @@ pub(crate) struct Opened {
 
 /// `path` read for its editor ([`Opened`]), a video Olo can make again,
 /// or why not. On a worker.
-fn open_to_edit(path: &Path) -> Result<Opened, String> {
+fn open_to_edit(path: &Path, request: crate::EditRequest) -> Result<Opened, String> {
     let (file, source) = pinned(path).map_err(|e| e.to_string())?;
+    if let crate::EditRequest::Recording(_) = request {
+        request.check(path, &file.metadata().map_err(|e| e.to_string())?)?;
+    }
     let at = by_descriptor(&file);
     let width = olo_video::read::Video::open(&at)?.width;
     Ok(Opened { source, width, marks: olo_video::export::marks_of(&at) })
+}
+
+/// Keep the timeline on the file the editor opened, even when the
+/// window moves to another display and needs new pictures.
+fn preview<T>(path: &Path, source: Option<Identity>, read: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let (file, current) = pinned(path).map_err(|e| e.to_string())?;
+    if Some(current) != source {
+        return Err(olo_kit::tr!("“{}” changed outside this window.", crate::file_name(path)));
+    }
+    read(&by_descriptor(&file))
 }
 
 /// The plain file a video's name leads to, opened (a link at its name
@@ -450,7 +481,7 @@ fn export_row(
     // (What the put, or the look at its folder, refused.)
     let refused = |why: Refused| match why {
         Refused::NoSafeNew => RowEnd::Failed(words.because(olo_kit::widgets::Reason::NoSafeNewFile)),
-        Refused::Failed { error, .. } => RowEnd::Failed(words.io(to, &error)),
+        Refused::Failed { error, put, .. } => RowEnd::Failed(words.io(put.as_ref().map_or(to, |(path, _)| path), &error)),
         _ => RowEnd::Failed(words.io(to, &std::io::ErrorKind::AlreadyExists.into())),
     };
     // (The folder is looked at first, even when the video is unchanged,
@@ -512,6 +543,44 @@ fn export_new(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<(PathBuf, Identity), String> {
+    let names = edited_names(src, opts.format.extension()).take(NAMES_TRIED);
+    let saved = save_copy(src, source, names, 0o666, cancel, &entry::System, |held, out, first| olo_video::export::export_into(held, src, out, first, edit, opts, cancel, progress).map(|_| ()))?;
+    progress(1.0);
+    Ok(saved)
+}
+
+/// Trim uses Screenshot's names, including the separate number after
+/// “(trimmed)”. Keep the source stem's bytes even when it isn't UTF-8.
+pub(super) fn trim_new(src: &Path, source: Option<Identity>, from: f64, to: f64, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    let mut stem = src.file_stem().unwrap_or_default().to_owned();
+    stem.push(" (trimmed)");
+    let names = (1..=999).map(|n| {
+        let mut name = stem.clone();
+        if n > 1 {
+            name.push(format!(" ({n})"));
+        }
+        name.push(".mp4");
+        src.with_file_name(name)
+    });
+    let (path, identity) = save_copy(src, source, names, 0o600, cancel, &entry::System, |held, out, _| olo_video::trim::trim_into(held, out, from, to, cancel).map(|_| ()))?;
+    // Viewer opens the copy. Check that the name still holds it after the folder sync.
+    if Identity::at(&path).map_err(|e| format!("{}: {e}", path.display()))? != Some(identity) {
+        return Err(olo_kit::tr!("“{}” changed outside this window.", crate::file_name(&path)));
+    }
+    Ok(path)
+}
+
+/// Both Trim and Export write once through an open draft. The kit tries
+/// each name in the same directory without replacing an existing entry.
+fn save_copy(
+    src: &Path,
+    source: Option<Identity>,
+    mut names: impl Iterator<Item = PathBuf>,
+    mode: u32,
+    cancel: &AtomicBool,
+    calls: &dyn entry::Calls,
+    write: impl FnOnce(&Path, std::fs::File, &Path) -> Result<(), String>,
+) -> Result<(PathBuf, Identity), String> {
     let said = |at: &Path, e: std::io::Error| format!("{}: {e}", at.display());
     let changed = || olo_kit::tr!("“{}” changed outside this window.", crate::file_name(src));
     let cancelled = || cancel.load(Ordering::Relaxed);
@@ -521,26 +590,23 @@ fn export_new(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
         Err(e) => return Err(said(src, e)),
     };
-    let mut names = edited_names(src, opts.format.extension()).take(NAMES_TRIED);
-    let first = names.next().unwrap_or_else(|| src.to_path_buf());
+    let first = names.next().ok_or_else(|| said(src, std::io::ErrorKind::InvalidInput.into()))?;
     let folder = first.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let entry = first.file_name().map_or_else(|| Err(std::io::ErrorKind::InvalidInput.into()), |name| Entry::leaf(folder, name)).map_err(|e| said(folder, e))?;
-    // (Dropped on any road out but the last, the draft removes itself, and
-    // nothing else.)
-    let mut draft = entry.draft(0o666).map_err(|e| said(folder, e))?;
+    // On early return the draft checks its name before removing it.
+    let mut draft = entry.draft(mode).map_err(|e| said(folder, e))?;
     let out = draft.file().try_clone().map_err(|e| said(&first, e))?;
-    let made = olo_video::export::export_into(&by_descriptor(&file), src, out, &first, edit, opts, cancel, progress);
+    let made = write(&by_descriptor(&file), out, &first);
     #[cfg(test)]
     export_hold::encoded();
-    // (Cancelled while it encoded, at its last step too: the copy is never
-    // sealed, and nothing the encode said is shown.)
+    // A cancellation during the last write still discards the copy.
     if cancelled() {
         return Err("cancelled".into());
     }
     // (What the put, or the look at its folder, refused.)
     let refused = |why: Refused| match why {
         Refused::NoSafeNew => olo_kit::tr!("New files can’t be saved in “{}” without the risk of replacing another file.", crate::file_name(folder)),
-        Refused::Failed { error, .. } => said(&first, error),
+        Refused::Failed { error, put, .. } => said(put.as_ref().map_or(&first, |(path, _)| path), error),
         _ => said(&first, std::io::ErrorKind::AlreadyExists.into()),
     };
     // (The folder is looked at first, even when the video is unchanged,
@@ -551,7 +617,7 @@ fn export_new(
         Err(why) => Some(refused(why)),
         Ok(()) => (!still_edited(src, &file, source)).then(changed),
     };
-    // (Looked at whatever came of the export.)
+    // Report a moved folder or changed source even when writing failed.
     if let Some(why) = moved_or_changed() {
         return Err(why);
     }
@@ -570,17 +636,16 @@ fn export_new(
     // (Each name made just before it is tried, and a cancel ends the
     // tries.)
     let tried = std::iter::once(first.clone()).chain(names).filter_map(|n| n.file_name().map(|n| n.to_os_string())).take_while(|_| !cancelled());
-    match entry.put_new_first(draft, tried, &entry::System) {
-        Ok(name) => {
-            progress(1.0);
-            Ok((src.with_file_name(name), identity))
-        }
+    match entry.put_new_first(draft, tried, calls) {
+        Ok(name) => Ok((src.with_file_name(name), identity)),
+        // Once the copy has a name, report it even if Cancel arrived during the folder sync.
+        Err(why @ Refused::Failed { put: Some(_), .. }) => Err(refused(why)),
         Err(_) if cancelled() => Err("cancelled".into()),
         Err(why) => Err(refused(why)),
     }
 }
 
-/// A test's hold on a Save All row's export, mid-way.
+/// Let tests pause a video save at a specific step.
 #[cfg(test)]
 pub(crate) mod export_hold {
     use std::sync::{
@@ -628,8 +693,7 @@ pub(crate) mod export_hold {
         PROGRESS.set()
     }
 
-    /// Holds the next export (a row's or one asked for) once its draft
-    /// is sealed, before any name is tried.
+    /// Pause the next export or trim after sync, before it tries a name.
     pub(crate) fn at_seal() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         SEALED.set()
     }
@@ -703,14 +767,19 @@ impl Doc {
     /// Edit Video…: the editor under the video (it must be one Olo can
     /// make again: an MP4 of H.264, HEVC or AV1).
     pub(crate) fn start_video_edit(&mut self, cx: &mut Cx<Self>) {
+        self.edit_video_for(crate::EditRequest::Video, cx);
+    }
+
+    pub(crate) fn edit_video_for(&mut self, request: crate::EditRequest, cx: &mut Cx<Self>) {
         let Content::Other(prev) = &self.content else { return };
-        if self.video_edit.is_some() || self.opening_video || !prev.read(cx).is_video() {
+        if self.video_edit.is_some() || self.opening_video || self.trimming.is_some() || prev.read(cx).trimming().is_some() || !prev.read(cx).is_video() {
             return;
         }
         // (Read on a worker: a video on a slow disk holds up no frame.)
         self.opening_video = true;
+        cx.invalidate();
         let (load, path) = (self.load_id, self.path.clone());
-        cx.work(move || open_to_edit(&path), move |opened| DocMsg::VideoOpened(load, opened));
+        cx.work(move || open_to_edit(&path, request), move |opened| DocMsg::VideoOpened(load, opened));
     }
 
     /// The video read for its editor (`open_to_edit`): the editor under
@@ -720,6 +789,7 @@ impl Doc {
             return;
         }
         self.opening_video = false;
+        cx.invalidate();
         let Content::Other(prev) = &self.content else { return };
         if self.video_edit.is_some() || !prev.read(cx).is_video() {
             return;
@@ -728,6 +798,9 @@ impl Doc {
             Ok(opened) => opened,
             Err(e) => return self.error(format!("Olo can’t edit this video.\n\n{e}"), cx),
         };
+        if Some(opened.source) != self.shown_file(cx) {
+            return self.error(olo_kit::tr!("“{}” changed outside this window.", crate::file_name(&self.path)), cx);
+        }
         let duration = prev.read(cx).duration().unwrap_or(0.0);
         // (Its pictures and waveform are made as it's first drawn, for the
         // window's scale: `video_edit_area`.)
@@ -743,7 +816,6 @@ impl Doc {
         let h = (f32::from(now.height) + TIMELINE_H + BAR_H).min(room);
         let w = f32::from(now.width).max(640.0);
         cx.resize_window(size(px(w), px(h)));
-        cx.invalidate();
     }
 
     /// Playing into what's cut: on from where it's kept again (or stopped
@@ -780,7 +852,8 @@ impl Doc {
                     *slot = Some(img);
                 }
             }
-            DocMsg::EditPeaks(id, p) if id == e.id => e.peaks = Some(p.unwrap_or_default()),
+            DocMsg::EditPicturesFailed(id, scale, reason) if id == e.id && scale == e.pictures_scale => e.picture_error = Some(reason),
+            DocMsg::EditPeaks(id, scale, p) if id == e.id && scale == e.pictures_scale => e.peaks = Some(p.map(Option::unwrap_or_default)),
             DocMsg::ExportProgress(id, p) if id == e.id => {
                 if let Some(x) = e.exporting.as_mut() {
                     x.progress = p;
@@ -793,9 +866,10 @@ impl Doc {
                         e.exported = Some(edits);
                         format!("Exported “{}”.", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
                     }
-                    Err(err) if err == "cancelled" => olo_kit::words::tr("Export cancelled.").into(),
+                    Err(err) if err == "cancelled" => olo_kit::words::tr("Export canceled.").into(),
                     Err(err) => olo_kit::tr!("The export failed: {}", err),
                 });
+                self.settled(cx);
             }
             _ => return,
         }
@@ -908,6 +982,10 @@ impl Doc {
         e.exporting = Some(Exporting { progress: 0.0, cancel: cancel.clone() });
         e.note = None;
         let (src, source, edit, edits, to) = (e.path.clone(), e.source, e.edit(), e.now.clone(), cx.messenger());
+        // Closing the editor cancels the export. The worker still needs
+        // time to remove its draft before Viewer exits or upgrades.
+        let saving = self.shared.activity().flag(true);
+        let hold = olo_kit::expect_window();
         std::thread::spawn(move || {
             let last = std::cell::Cell::new(-1i32);
             let progress = |p: f32| {
@@ -924,6 +1002,9 @@ impl Doc {
                 remember_export(&src, made, Some(*identity));
             }
             to.send(DocMsg::Exported(id, r.map(|(made, _)| made), edits));
+            drop(saving);
+            olo_kit::upgrade_may_be_free();
+            drop(hold);
         });
         // (An agreement to end the session given since is withdrawn now,
         // the window drawn or not.)
@@ -935,7 +1016,7 @@ impl Doc {
     /// (`Choices::default`: MP4, as recorded, full size, high quality) to
     /// the name its row shows, on a worker, its progress the row's. Left
     /// when there is nothing to export or an export is under way already.
-    pub(crate) fn export_row(&mut self, turn: olo_kit::save_all::Turn, report: Report, plan: Plan, cx: &mut Cx<Self>) {
+    pub(crate) fn export_row(&mut self, turn: olo_kit::save_all::Turn, report: Report, dst: PathBuf, plan: Plan, cx: &mut Cx<Self>) {
         let Some(e) = self.video_edit.as_mut().filter(|e| e.exporting.is_none() && e.unsaved()) else { return report.left() };
         let opts = e.options(Choices::default());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -945,7 +1026,7 @@ impl Doc {
         let (stop, words) = (report.stop_check(), report.words());
         // (Stop stops the export at once, not at its next word of progress.)
         stop.also_cancels(cancel.clone());
-        let (dst, promised, kind) = (plan.to.clone(), plan.promised.clone(), plan.kind);
+        let (promised, kind) = (plan.promised, plan.kind);
         // (The row's report goes with the export, whose worker ends the
         // row: a video it published is told to the question even once this
         // window has closed or shows another file.)
@@ -995,6 +1076,7 @@ impl Doc {
         if matches!(self.act, Some(ActHere::Exporting(export)) if export == id) {
             self.act = None;
         }
+        self.settled(cx);
         cx.invalidate();
     }
 
@@ -1007,7 +1089,7 @@ impl Doc {
             cx,
             "Viewer",
             "warning",
-            "Stop editing without exporting? Your edits to this video haven’t been exported; the video itself is as it was.",
+            "Stop editing without exporting? Your edits haven’t been exported. The original video is unchanged.",
             &["Keep Editing", "Stop Editing"],
             move |choice, cx| {
                 let (stop, asked) = (*choice == Some(1), asked.clone());
@@ -1043,7 +1125,7 @@ impl Doc {
                 cx,
                 "Viewer",
                 "warning",
-                "Stop editing without exporting? Your edits to this video haven’t been exported; the video itself is as it was.",
+                "Stop editing without exporting? Your edits haven’t been exported. The original video is unchanged.",
                 &["Keep Editing", "Stop Editing"],
                 move |choice, cx| {
                     let (stop, after) = (*choice == Some(1), after.clone());
@@ -1100,7 +1182,13 @@ impl Doc {
         let e = self.video_edit.as_mut().expect("editing");
         let (duration, edits, selection, mark) = (e.duration, e.now.clone(), e.selection, e.mark);
         let pictures = e.pictures.clone();
-        let peaks = e.peaks.clone();
+        let sound = match &e.peaks {
+            None => "Loading…",
+            Some(Err(_)) => "Preview unavailable",
+            Some(Ok(p)) if p.is_empty() => "No sound",
+            Some(Ok(_)) => "Sound",
+        };
+        let peaks = e.peaks.as_ref().and_then(|p| p.as_ref().ok()).cloned();
         let strip_cell = e.strip.clone();
         let paint = canvas(move |g, b| {
             let p = theme::palette();
@@ -1157,7 +1245,7 @@ impl Doc {
                     x += col;
                 }
             }
-            agent::record(g, agent::Node::label(if peaks.as_ref().is_some_and(|p| !p.is_empty()) { "Sound" } else { "No sound" }, wave));
+            agent::record(g, agent::Node::label(olo_kit::words::tr(sound), wave));
             // What's not kept: dimmed, before the trim, after it and in
             // the cuts.
             let scrim = style::c(p.scrim);
@@ -1352,15 +1440,22 @@ impl Doc {
     fn edit_bar(&mut self, cx: &mut Cx<Self>) -> Element {
         let e = self.video_edit.as_ref().expect("editing");
         let cmd = |c: &'static str| cx.listener(move |d: &mut Doc, _: &ClickEvent, cx| d.video_edit_command(c, cx));
+        let button = |label: &'static str| Button::new(label).small().beside(style::PLAIN_SIZE);
         let busy = e.exporting.is_some();
         let kept: f64 = e.now.keep().iter().map(|(a, b)| b - a).sum();
-        let status: String = match (&e.exporting, &e.note) {
-            (Some(x), _) => format!("Exporting… {}%", (x.progress * 100.0).round()),
-            (None, Some(n)) => n.clone(),
-            (None, None) => olo_kit::tr!("{} kept of {}", olo_preview::media::format_duration(kept), olo_preview::media::format_duration(e.duration)),
+        let preview_error = e.picture_error.as_ref().or_else(|| e.peaks.as_ref()?.as_ref().err());
+        let status: String = match (&e.exporting, &e.note, preview_error) {
+            (Some(x), _, _) => olo_kit::tr!("Exporting… {}%", (x.progress * 100.0).round()),
+            (None, Some(n), _) => n.clone(),
+            (None, None, Some(error)) => olo_kit::tr!("Couldn’t preview this file: {}.", error.trim_end_matches('.')),
+            (None, None, None) => olo_kit::tr!("{} kept of {}", olo_preview::media::format_duration(kept), olo_preview::media::format_duration(e.duration)),
         };
         // (No Show in Tracker when Tracker can be sent nothing of the copy.)
         let shown_export = e.note.as_ref().is_some_and(|n| n.starts_with("Exported")) && !busy && last_export(&e.path).is_some_and(|made| olo_kit::tracker::can_show(&[made]));
+        let problem = !busy && e.note.is_none() && preview_error.is_some();
+        let message = StringView::new(style::one_line(&status).into_owned()).height(SMALL_BUTTON_HEIGHT).cut(problem).dim(!busy && e.note.is_none() && !problem);
+        let message = div().flex_1().min_w_0().overflow_hidden().child(message).into_any_element();
+        let message = if problem { olo_kit::tip::on(message, "timeline-error", status) } else { message };
         let mute = e.now.mute;
         // (A bar along the window's foot: its ground painted, so it sets
         // its own insets, as a tool bar's.)
@@ -1375,9 +1470,9 @@ impl Doc {
             .gap(px(m::TIGHT))
             .px(px(m::WINDOW_INSET))
             .child(ground)
-            .child(Button::new("Cut").small().enabled(!busy && (e.selection.is_some_and(|(a, b)| b - a >= SHORTEST) || e.mark.is_some())).on_click(cmd("edit-cut")))
-            .child(Button::new("Add Mark").small().enabled(!busy).on_click(cmd("edit-add-mark")))
-            .child(Button::new("Crop").small().pushed(e.cropping.is_some()).enabled(!busy).on_click(cmd("edit-crop")))
+            .child(button("Cut").enabled(!busy && (e.selection.is_some_and(|(a, b)| b - a >= SHORTEST) || e.mark.is_some())).on_click(cmd("edit-cut")))
+            .child(button("Add Mark").enabled(!busy).on_click(cmd("edit-add-mark")))
+            .child(button("Crop").pushed(e.cropping.is_some()).enabled(!busy).on_click(cmd("edit-crop")))
             .child(
                 div()
                     .flex()
@@ -1385,16 +1480,12 @@ impl Doc {
                     .child(CheckBox::new("Mute", mute).height(SMALL_BUTTON_HEIGHT).enabled(!busy).on_toggle(cx.listener(|d: &mut Doc, _: &bool, cx| d.video_edit_command("edit-mute", cx)))),
             )
             // (A name with a line break in it, on one line.)
-            .child(div().flex_1().min_w_0().overflow_hidden().child(StringView::new(style::one_line(&status).into_owned()).dim(!busy && e.note.is_none())));
+            .child(message);
         if shown_export {
-            row = row.child(Button::new("Show in Tracker").small().on_click(cmd("edit-show")));
+            row = row.child(button("Show in Tracker").on_click(cmd("edit-show")));
         }
-        row = if busy {
-            row.child(Button::new("Cancel").small().on_click(cmd("edit-export-cancel")))
-        } else {
-            row.child(Button::new("Export…").small().enabled(!e.now.keep().is_empty()).on_click(cmd("edit-export")))
-        };
-        row.child(Button::new("Done").small().default(true).on_click(cmd("edit-done"))).into_any_element()
+        row = if busy { row.child(button("Cancel").on_click(cmd("edit-export-cancel"))) } else { row.child(button("Export…").enabled(!e.now.keep().is_empty()).on_click(cmd("edit-export"))) };
+        row.child(button("Done").default(true).on_click(cmd("edit-done"))).into_any_element()
     }
 
     /// While cropping: the frame over the video's picture; else, a crop
@@ -1546,15 +1637,35 @@ impl View for ExportPanel {
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
         let c = self.choices;
-        let pick = |id: &'static str, label: &'static str, options: Vec<&'static str>, selected: usize, set: fn(&mut Choices, usize)| {
-            MenuField::new(id, options.into_iter().map(Into::into).collect::<Vec<olo_kit::SharedString>>(), selected).label(label).divider(90.0).width(300.0).on_change(cx.listener(
-                move |p: &mut ExportPanel, i: &usize, cx| {
-                    set(&mut p.choices, *i);
-                    cx.invalidate();
-                },
-            ))
+        let pick = |id: &'static str, label: &'static str, options: Vec<olo_kit::SharedString>, selected: usize, set: fn(&mut Choices, usize)| {
+            MenuField::new(id, options, selected).label(label).label_shown_open().width(300.0).on_change(cx.listener(move |p: &mut ExportPanel, i: &usize, cx| {
+                set(&mut p.choices, *i);
+                cx.invalidate();
+            }))
         };
         let gif = c.format == 1;
+        // The GIF encoder uses 15 for As Recorded and caps 60 at 50.
+        // Leave the MP4 choice alone until a different rate is selected.
+        let rates = &RATES[usize::from(gif)..];
+        let rate = if gif && c.fps == 0 { rates.iter().position(|r| r.1 == 15).unwrap() } else { c.fps - usize::from(gif) };
+        let labels = rates.iter().map(|r| if gif && r.1 == 60 { "50 a Second" } else { r.0 }).map(Into::into).collect();
+        let qualities = QUALITIES
+            .iter()
+            .map(|q| {
+                // A translated option is no longer an English key. Italian “Media” also names the media menu.
+                olo_kit::SharedString::new(match q.1 {
+                    olo_video::Quality::High => olo_kit::words::tr_keyed("High video quality", q.0),
+                    olo_video::Quality::Medium => olo_kit::words::tr_keyed("Medium video quality", q.0),
+                    olo_video::Quality::Low => olo_kit::words::tr_keyed("Low video quality", q.0),
+                })
+            })
+            .collect();
+        let fields = vec![
+            pick("format", "Format:", FORMATS.into_iter().map(Into::into).collect(), c.format, |c, i| c.format = i),
+            pick("size", "Size:", SIZES.iter().map(|s| s.0.into()).collect(), c.size, |c, i| c.size = i),
+            pick("rate", "Frame rate:", labels, rate, |c, i| c.fps = i + usize::from(c.format == 1)),
+            pick("quality", "Quality:", qualities, c.quality, |c, i| c.quality = i).enabled(!gif),
+        ];
         let bw = button_width("Export", false).max(button_width("Cancel", false));
         div()
             .p(px(m::WINDOW_INSET))
@@ -1567,10 +1678,7 @@ impl View for ExportPanel {
                     cx.stop_propagation();
                 }
             }))
-            .child(pick("format", "Format:", FORMATS.to_vec(), c.format, |c, i| c.format = i))
-            .child(pick("size", "Size:", SIZES.iter().map(|s| s.0).collect(), c.size, |c, i| c.size = i))
-            .child(pick("rate", "Frame rate:", RATES.iter().map(|r| if gif && r.1 == 0 { "15 a Second" } else { r.0 }).collect(), c.fps, |c, i| c.fps = i))
-            .child(pick("quality", "Quality:", QUALITIES.iter().map(|q| q.0).collect(), c.quality, |c, i| c.quality = i).enabled(!gif))
+            .children(olo_kit::widgets::line_up(fields, 90.0))
             .child(
                 div()
                     .pt(px(m::TIGHT))
@@ -1587,6 +1695,67 @@ impl View for ExportPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_timeline_distinguishes_damaged_audio_from_a_silent_movie() {
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::new("viewer-timeline-");
+        let file = dir.path().join("Trip.mp4");
+        let mut mux = olo_video::Mp4::create(&file, 64, 48, 1000).unwrap();
+        let mut encoder = olo_video::H264::new(64, 48, 1).unwrap();
+        let (bits, key) = encoder.encode(&[128; 64 * 48 * 4], 256, olo_video::Order::Bgra).unwrap();
+        mux.add(&bits, key, 2000).unwrap();
+        mux.with_sound(&olo_video::aac::Track { config: vec![0x11, 0x90], channels: 2, delay: 0 }, 48_000, 128_000);
+        mux.add_sound(&[0x20]).unwrap();
+        mux.finish().unwrap();
+        let window = crate::key_tests::open(file, false);
+        crate::key_tests::loaded(&window, "Trip.mp4");
+        crate::key_tests::edit_video(&window);
+        olo_kit::lint::until_drawn(&window, "the timeline to read the sound", |d, _| d.video_edit.as_ref().is_some_and(|e| e.peaks.is_some()));
+        let nodes = olo_kit::lint::nodes(&window);
+        window.close();
+        assert!(nodes.iter().any(|n| n.name.as_deref().is_some_and(|name| name.contains("AAC packet 1"))));
+        assert!(!nodes.iter().any(|n| n.name.as_deref() == Some(olo_kit::words::tr("No sound"))));
+    }
+
+    #[test]
+    fn mp4_regression_sync_failure_names_the_copy_that_was_published() {
+        use std::{ffi::OsStr, io, os::fd::BorrowedFd};
+        struct NoSync<'a>(&'a AtomicBool, bool);
+        impl entry::Calls for NoSync<'_> {
+            fn rename(&self, dir: BorrowedFd, from: &OsStr, to: &OsStr, how: entry::How) -> io::Result<()> {
+                entry::System.rename(dir, from, to, how)
+            }
+            fn link(&self, dir: BorrowedFd, from: &OsStr, to: &OsStr) -> io::Result<()> {
+                entry::System.link(dir, from, to)
+            }
+            fn unlink(&self, dir: BorrowedFd, name: &OsStr) -> io::Result<()> {
+                entry::System.unlink(dir, name)
+            }
+            fn fsync(&self, _: BorrowedFd) -> io::Result<()> {
+                self.0.store(self.1, Ordering::Relaxed);
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let _lint = olo_kit::lint::Lint::new();
+        for late_cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("Trip.mp4");
+            let first = dir.path().join("Trip (trimmed).mp4");
+            let second = dir.path().join("Trip (trimmed) (2).mp4");
+            crate::key_tests::video_fixture(&src);
+            std::fs::write(&first, b"earlier copy").unwrap();
+            let cancel = AtomicBool::new(false);
+            let names = [first.clone(), second.clone()].into_iter();
+            let error =
+                save_copy(&src, Identity::at(&src).unwrap(), names, 0o600, &cancel, &NoSync(&cancel, late_cancel), |held, out, _| olo_video::trim::trim_into(held, out, 0.0, 1.0, &cancel).map(|_| ()))
+                    .unwrap_err();
+            assert_eq!(std::fs::read(first).unwrap(), b"earlier copy");
+            assert!(second.is_file());
+            assert!(error.contains("Trip (trimmed) (2).mp4"), "{error}");
+            assert!(error.contains(&io::Error::from_raw_os_error(libc::EIO).to_string()), "{error}");
+        }
+    }
 
     fn edits() -> Edits {
         Edits { trim: (1.0, 9.0), cuts: Vec::new(), crop: None, mute: false, marks: Vec::new() }

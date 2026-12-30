@@ -197,10 +197,17 @@ fn exchange(mut old: Vec<CommandShortcut>, change: Option<Change>) -> Result<Vec
             (Ok(Reply::Commands { commands }), _) | (_, Request::SetCommands { commands, .. }) => Ok(commands),
             _ => unreachable!(),
         },
-        Err(ClientError::Server(s)) if s.ends_with("its program isn't installed or can't be run.") => Err(tr("Olo can’t run this program. Check the name and permissions.").into()),
-        // (Another client changed them since they were asked for, or there
-        // are others in their file. Nothing was saved.)
-        Err(ClientError::Server(_)) if matches!(client.request(&Request::Commands), Ok(Reply::Commands { commands }) if old != commands) => Err(changed()),
+        Err(ClientError::Server(s)) => {
+            if let Some(path) = s.strip_prefix(shortcuts::UNREADABLE_COMMANDS) {
+                Err(olo_kit::tr!("Olo couldn’t read “{}”. Check the file and its permissions. Your shortcuts haven’t changed.", path))
+            } else if s.ends_with("its program isn't installed or can't be run.") {
+                Err(tr("Olo can’t run this program. Check the name and permissions.").into())
+            } else if matches!(client.request(&Request::Commands), Ok(Reply::Commands { commands }) if old != commands) {
+                Err(changed())
+            } else {
+                Err(tr(FAILED).into())
+            }
+        }
         _ => Err(tr(FAILED).into()),
     }
 }
@@ -260,7 +267,13 @@ pub(super) fn editor(ui: &mut Ui, server: &Server, st: &mut Commands) {
     let name = edit.name.read(ui.cx).text().trim().to_owned();
     let command = edit.program.read(ui.cx).text().trim().to_owned();
     let ok = !busy && !name.is_empty() && !command.is_empty() && !keys.is_empty() && !matches!(issue, Some(Conflict::Reserved | Conflict::Command(_)));
-    let recorded = if waiting { tr("Type the keys…").to_owned() } else if keys.is_empty() { tr("None").to_owned() } else { Keys::labels(&keys, profile.platform) };
+    let recorded = if waiting {
+        tr("Type the keys…").to_owned()
+    } else if keys.is_empty() {
+        tr("None").to_owned()
+    } else {
+        Keys::labels_in(&keys, profile)
+    };
     let divider = form::divider_for(&["Name:", "Program:", "Keys:"]);
     ui.bbox_with_reset("Commands", false, |ui| {
         for (field, label) in [(&edit.name, "Name:"), (&edit.program, "Program:")] {

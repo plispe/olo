@@ -9,7 +9,6 @@
 //! in /etc/yum.repos.d (one that came with a package goes with it).
 
 use std::{
-    cell::RefCell,
     collections::HashMap,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -49,7 +48,6 @@ pub struct State {
     list: ListModel,
     /// The repositories shown, as indices.
     rows: Rc<Vec<usize>>,
-    checks: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub selected: Option<String>,
     /// The package each file came with (None: none, or not known yet).
     owners: HashMap<String, Option<String>>,
@@ -59,7 +57,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> State {
-        State { list: ListModel::new(false), rows: Rc::default(), checks: Rc::default(), selected: None, owners: HashMap::new(), busy: None, scroll: ScrollHandle::new() }
+        State { list: ListModel::new(false), rows: Rc::default(), selected: None, owners: HashMap::new(), busy: None, scroll: ScrollHandle::new() }
     }
 }
 
@@ -252,8 +250,7 @@ fn list_view(app: &mut OsUpdates, cx: &mut Cx<OsUpdates>) -> Element {
         Column::new("File", 200.0),
     ]);
     let rows = app.r.rows.clone();
-    let checks = app.r.checks.clone();
-    let press = checks.clone();
+    let press_columns = columns.clone();
     let (cell_rows, key_rows, menu_rows) = (rows.clone(), rows.clone(), rows.clone());
     ColumnListView::new(cx, "repos-list", &app.r.list, columns, rows.len(), move |v: &OsUpdates, cell, g| {
         let Some(r) = cell_rows.get(cell.row).and_then(|i| v.repos.get(*i)) else { return };
@@ -263,7 +260,6 @@ fn list_view(app: &mut OsUpdates, cx: &mut Cx<OsUpdates>) -> Element {
             let c = cell.bounds.center();
             let well = style::snap(g, Bounds::new(olo_kit::point(c.x - s / 2.0, c.y - s / 2.0), olo_kit::size(s, s)));
             check_box_look(g, well, &p, r.enabled);
-            checks.borrow_mut().insert(cell.row, cell.bounds);
             agent::record(g, agent::Node { role: "CheckBox", name: Some(r.id.clone().into()), bounds: well, enabled: true, clickable: true, checked: Some(r.enabled), ..Default::default() });
             return;
         }
@@ -288,7 +284,7 @@ fn list_view(app: &mut OsUpdates, cx: &mut Cx<OsUpdates>) -> Element {
         cx.invalidate();
     }))
     .on_press(cx.asks(move |v: &mut OsUpdates, &(row, at): &(usize, Point<Pixels>), cx| {
-        if !press.borrow().get(&row).is_some_and(|b| b.contains(&at)) {
+        if !v.r.list.cell_window_bounds(&press_columns, row, 0).contains(&at) {
             return false;
         }
         message(v, Msg::Toggle(row), cx);
@@ -594,7 +590,7 @@ impl AddRepo {
             Way::Fusion => return,
         };
         let name = if name.ends_with(".repo") { name } else { format!("{name}.repo") };
-        self.note = Some(("Fetching…".into(), false));
+        self.note = Some((olo_kit::words::tr("Fetching…").into(), false));
         cx.work(
             move || {
                 let text = fetch(&url)?;
@@ -677,7 +673,7 @@ impl View for AddRepo {
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
         let p = theme::palette();
         let way = self.way;
-        let radio = |label: &str, w: Way, cx: &mut Cx<Self>| RadioButton::new(label.to_owned(), way == w).on_select(cx.msg(AddMsg::Way(w)));
+        let radio = |label: &'static str, w: Way, cx: &mut Cx<Self>| RadioButton::new(label, way == w).on_select(cx.msg(AddMsg::Way(w)));
         let mut col = div().w_full().flex().flex_col().gap(px(m::SPACING)).p(px(m::WINDOW_INSET)).bg(style::c(p.panel_background)).on_window_key_down(cx.listener(
             |_: &mut AddRepo, e: &olo_kit::KeyDownEvent, cx| {
                 if e.keystroke.key == "escape" {
@@ -688,11 +684,12 @@ impl View for AddRepo {
         col = col.child(StringView::new("Add a repository: its packages and updates come with Fedora’s. Add only ones you trust: whoever makes it can put anything on this computer.").wrap(true));
         col = col.child(radio("A .repo file’s address", Way::Address, cx));
         if way == Way::Address {
-            col = col.child(div().pl(px(22.0)).flex().gap(px(m::SPACING)).child(div().flex_1().child(TextControl::new(cx, &self.address))).child(Button::new("Look").on_click(cx.msg(AddMsg::Look))));
+            col =
+                col.child(div().pl(px(22.0)).flex().gap(px(m::SPACING)).child(div().flex_1().child(TextControl::new(cx, &self.address))).child(Button::new("Preview").on_click(cx.msg(AddMsg::Look))));
         }
         col = col.child(radio("A Copr project", Way::Copr, cx));
         if way == Way::Copr {
-            col = col.child(div().pl(px(22.0)).flex().gap(px(m::SPACING)).child(div().flex_1().child(TextControl::new(cx, &self.copr))).child(Button::new("Look").on_click(cx.msg(AddMsg::Look))));
+            col = col.child(div().pl(px(22.0)).flex().gap(px(m::SPACING)).child(div().flex_1().child(TextControl::new(cx, &self.copr))).child(Button::new("Preview").on_click(cx.msg(AddMsg::Look))));
         }
         col = col.child(radio("RPM Fusion: what Fedora can’t ship (codecs, drivers)", Way::Fusion, cx));
         if way == Way::Fusion {
@@ -709,7 +706,7 @@ impl View for AddRepo {
         }
         if let Some((t, failed)) = &self.note {
             let mut s = StringView::new(t.clone()).wrap(true);
-            s = if *failed { s.color(style::c(p.failure)) } else { s.dim(true) };
+            s = if *failed { s.color(style::failure_ink(&p, p.panel_background)) } else { s.dim(true) };
             col = col.child(s);
         }
         if let Some((name, _, sections)) = &self.found {
@@ -747,6 +744,41 @@ impl View for AddRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_add_repository_dialog_names_each_choice_in_the_selected_language() {
+        use olo_kit::{lint, words};
+
+        crate::test_language::in_language("de", || {
+            let _lint = lint::Lint::new();
+            let window = olo_kit::open_window(WindowOptions::new("Add Repository", 560., 440.), |cx: &mut Cx<AddRepo>| AddRepo {
+                way: Way::Address,
+                address: text_field(cx, |f| f.name("Address")),
+                copr: text_field(cx, |f| f.name("Copr project")),
+                free: true,
+                nonfree: true,
+                found: None,
+                note: None,
+                looks: 0,
+                to_main: cx.messenger().map(|_| AddMsg::Cancel),
+                scroll: ScrollHandle::new(),
+            });
+            let choices = [(Way::Address, "A .repo file’s address"), (Way::Copr, "A Copr project"), (Way::Fusion, "RPM Fusion: what Fedora can’t ship (codecs, drivers)")];
+            for (selected, _) in choices {
+                window.messenger().send(AddMsg::Way(selected));
+                let nodes = lint::drawn(&window, |cx| agent::tree(cx).nodes);
+                let preview = nodes.iter().any(|n| n.role == "Button" && n.name.as_deref() == Some(words::tr("Preview")));
+                assert_eq!(preview, selected != Way::Fusion);
+                for (way, label) in choices {
+                    let name = words::tr(label);
+                    assert_ne!(name, label);
+                    let radio = nodes.iter().find(|n| n.role == "RadioButton" && n.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("missing {name}"));
+                    assert_eq!(radio.checked, Some(way == selected), "{name}");
+                }
+            }
+            window.close();
+        });
+    }
 
     #[test]
     fn repo_files_are_read() {

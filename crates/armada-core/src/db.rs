@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use olo_armada_proto::activity::{act, activity_of};
+use olo_armada_proto::activity::{ActivityFind, act, activity_of};
 use olo_armada_proto::{
     AgentManifest, AgentState, AgentView, ArmadaEvent, BoardEntry, BoardSection, DeliveryRoad, EventKind, InboxItem, InboxKind, JobRecord, KeptBecause, MessageEnvelope, QueuedNotification,
     RemoteScreenInfo, ResourceStats, SessionLineage, SlotInfo, TreeManifest, TreeSummary, UsageStats, UserIdentity, UserProfile, VaultItemSummary, WaitState, new_id, now_ms,
@@ -30,6 +30,7 @@ use crate::vault::{KEY_FILE, VaultCrypto};
 use crate::vault_store::{MoveReceipt, VaultError, snapshot_of};
 
 pub mod pin_board;
+pub mod replies;
 
 /// How long a write waits for another connection's write to end (SQLite's busy timeout)
 /// before it is refused, [`DbError::Busy`]: a bound the daemon keeps.
@@ -58,9 +59,9 @@ pub enum DbError {
     /// kept for the agent ([`EntryOf::comment`]).
     #[error("The comment was edited or deleted before it could be sent.")]
     CommentChanged,
-    /// A comment for an agent that has left the project since it was looked up. Nothing was
-    /// kept, for it or for another agent of its name ([`CommentTo::agent_id`]). Refused as
-    /// `agent_left`.
+    /// Something for an agent, or of its own, that has left the project since it was looked up.
+    /// Nothing was kept, for it or for another agent of its name ([`EntryOf::for_agent`]).
+    /// Refused as `agent_left`.
     #[error("The agent has left the project.")]
     AgentLeft,
     /// A comment on a pin has receipts, and isn't among the pin's comments as they are read: its
@@ -150,9 +151,25 @@ pub struct PinEvent {
     /// has not had. What is done of its source says the pin's last instead, and this one only
     /// where no event of the pin is left that says one.
     pub to: u64,
-    /// Each person's marks on it: seen or not, archived or not, where given.
-    pub marks: Vec<(String, Option<bool>, Option<bool>)>,
+    /// Each person's marks on it.
+    pub marks: Vec<PinMark>,
 }
+
+/// A person's marks on what was done of a pin, kept with it till it is written: seen or not,
+/// archived or not, kept unread or not, where given ([`Db::mark_activity`]); and whether they
+/// looked at it on a row they keep unread ([`LOOKED`]).
+#[derive(Clone, Debug, Default)]
+pub struct PinMark {
+    pub person: String,
+    pub seen: Option<bool>,
+    pub archived: Option<bool>,
+    pub unread: Option<bool>,
+    pub looked: bool,
+}
+
+/// `activity_marks.unread` where the person keeps an item unread and has looked at it since. It
+/// is 1 till they look: the item is new either way, and its pin is only till then.
+const LOOKED: i64 = 2;
 
 /// Look, lock, look again: what `look` reads with no lock decides only whether the write
 /// lock is taken ([`write_tx`]); where it is, `look` reads again under it, and what that
@@ -228,6 +245,8 @@ impl ReaderPool {
 pub struct Db {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// IDs reserved for replies still being written, grouped by recipient.
+    notifying: Mutex<HashMap<String, HashSet<i64>>>,
     /// Concurrent WAL read-only connections (declared before `open` so every SQLite handle
     /// closes before `open_dbs::Open` drops in tests).
     readers: ReaderPool,
@@ -266,15 +285,92 @@ pub struct Db {
     fill_first: std::sync::atomic::AtomicI64,
     fill_next: std::sync::atomic::AtomicI64,
     fill_end: std::sync::atomic::AtomicI64,
+    /// The events still to be given their words for a search of Activity
+    /// ([`Db::fill_activity_text_step`]): ranges of seqs, newest first, as kept in
+    /// `daemon_meta`; and how many seqs they spanned when they were begun ([`TEXT_OF`]: how
+    /// far the filling has come is said against it).
+    text_todo: std::sync::Mutex<Vec<(i64, i64)>>,
+    /// Counts of the events past a list's reach ([`Db::activity_older`]).
+    older: std::sync::Mutex<Older>,
+    text_of: std::sync::atomic::AtomicI64,
     /// Told of every event appended (its tree and agent) once it is written and the
     /// database's lock let go: the waits and watches it may be news to are woken by it,
     /// whatever road made it (an agent's look, a job, a pin's change). ARMADA-HOST-5: a job's
     /// end and a pin's change, appended where `emit` wasn't, woke no `oa watch`.
     appended: std::sync::OnceLock<Appended>,
+    /// What each tree's retention takes its events in.
+    retention: std::sync::OnceLock<Retention>,
     /// In a test, this database counted open till its connection has closed (the last field:
     /// dropped after `conn`). [`open_dbs`].
     #[cfg(test)]
     open: open_dbs::Open,
+}
+
+/// A socket reply holds at most 200 IDs. The rows stay unread on disk
+/// until the complete reply has been written. No lock spans that write.
+pub(crate) struct NoticeBatch<'a> {
+    db: &'a Db,
+    user: String,
+    ids: Vec<i64>,
+}
+
+impl NoticeBatch<'_> {
+    pub(crate) fn reserve(&mut self, user: &str) -> Result<Vec<QueuedNotification>, DbError> {
+        // Serialize selection and reservation with the other readers and
+        // delivery marks. Another request can take the next page meanwhile.
+        let c = self.db.conn.lock().unwrap();
+        let busy = self.db.notifying.lock().unwrap().get(user).map(serde_json::to_string).transpose()?;
+        let mut stmt = c.prepare_cached(
+            "SELECT id, ts, tree_id, handle, title, body, urgent FROM notifications
+             WHERE user_handle = ?1 AND delivered = 0 AND id NOT IN (SELECT value FROM json_each(?2))
+             ORDER BY id ASC LIMIT 200",
+        )?;
+        let items = stmt
+            .query_map(params![user, busy], |r| {
+                Ok(QueuedNotification { id: r.get::<_, i64>(0)? as u64, ts: r.get(1)?, tree_id: r.get(2)?, handle: r.get(3)?, title: r.get(4)?, body: r.get(5)?, urgent: r.get::<_, i64>(6)? != 0 })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !items.is_empty() {
+            self.user = user.to_owned();
+            self.ids = items.iter().map(|n| n.id as i64).collect();
+            self.db.notifying.lock().unwrap().entry(self.user.clone()).or_default().extend(self.ids.iter().copied());
+        }
+        Ok(items)
+    }
+
+    pub(crate) fn matches(&self, items: &[QueuedNotification]) -> bool {
+        !self.ids.is_empty() && self.ids.iter().copied().eq(items.iter().map(|item| item.id as i64))
+    }
+
+    pub(crate) fn delivered(self) -> Result<(), DbError> {
+        if !self.ids.is_empty() {
+            // An earlier page can still be in flight or have failed.
+            let ids = serde_json::to_string(&self.ids)?;
+            self.db
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE notifications SET delivered = 1 WHERE user_handle = ?1 AND delivered = 0 AND id IN (SELECT value FROM json_each(?2))", params![self.user, ids])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NoticeBatch<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut pending = self.db.notifying.lock().unwrap();
+        if let Some(held) = pending.get_mut(&self.user) {
+            for id in &self.ids {
+                held.remove(id);
+            }
+            if held.is_empty() {
+                pending.remove(&self.user);
+            }
+        }
+    }
 }
 
 /// The databases open in a test's process, each till its connection has closed: what a test
@@ -321,6 +417,9 @@ pub(crate) mod open_dbs {
 
 /// What is told of every event appended ([`Db::on_appended`]): its tree and its agent.
 type Appended = Box<dyn Fn(&str, Option<&str>) + Send + Sync>;
+/// What a tree's retention takes its events in ([`Db::on_retention`]): told the tree, and given
+/// what takes them, to do once. That says whether any went.
+type Retention = Box<dyn Fn(&str, &mut dyn FnMut() -> bool) + Send + Sync>;
 /// `daemon_meta`'s key, before a handle, that says the account's Activity marks were
 /// carried over to that person of this computer ([`Db::carry_marks`]).
 const MARKS_CARRIED: &str = "activity_marks_carried:";
@@ -333,15 +432,140 @@ pub(crate) fn pin_asks_key(tree_id: &str, handle: &str) -> String {
     format!("pin-asks/{tree_id}/{handle}")
 }
 
+pub(crate) fn clear_choice_key(agent_id: &str) -> String {
+    format!("claude-clear/{agent_id}")
+}
+
 /// `daemon_meta`'s keys for an older database's reading for Activity ([`Db::fill_activity_step`]):
 /// a database whose `FILL_NEXT` is there is not yet read whole, never listed as if it were.
 const FILL_FIRST: &str = "activity_fill_first";
 const FILL_NEXT: &str = "activity_fill_next";
 const FILL_END: &str = "activity_fill_end";
+/// The first event a host that predates the writer flag appended since the last
+/// check. Its sequence still orders the events when the clock has changed.
+const FILL_LATE: &str = "activity_fill_late";
 
 /// Events read for Activity in one of the reading's steps ([`Db::fill_activity_step`]): one
 /// transaction, the database's lock held for it alone.
 pub const FILL_BATCH: u64 = 2_000;
+
+/// `daemon_meta`'s keys for the words a search of Activity reads (`activity_text`,
+/// [`Db::activity_find_step`]): the ranges of events still to be given theirs, newest
+/// first, as JSON ([`Db::fill_activity_text_step`]); and the newest event there was as a
+/// build that writes them last opened the database. Every listed event that build writes
+/// after it has its words, so what is between it and the newest at the next opening was
+/// written by a build before (an update undone, then made again) and is filled then.
+const TEXT_TODO: &str = "activity_text_todo";
+const TEXT_CHECKED: &str = "activity_text_checked";
+/// How many seqs the ranges to do spanned when they were begun ([`TEXT_TODO`]): how far
+/// the filling has come is said against it, from one start to the next.
+const TEXT_OF: &str = "activity_text_of";
+
+/// How many items there are of an act, of an agent, by a who that isn't one (the name the
+/// words stored for searching have; empty where they have none, or an agent's handle is it).
+/// Keep each writer's ID in the key across changes of agent.
+pub type ActCounts = HashMap<(String, Option<String>, String, Option<String>), u32>;
+
+/// What [`Db::count_activity_older`] counted, of each tree, for everyone and of what each
+/// person archived: up to which seq, and how many. Kept till one of the events counted changes
+/// ([`Db::forget_older`]); what is written since is newer than all of them, and is added.
+#[derive(Default)]
+struct Older {
+    of: HashMap<OlderOf, (u64, ActCounts)>,
+    /// The counts under way, each by a number of its own.
+    under_way: HashMap<u64, OlderCount>,
+    last: u64,
+    /// What is being counted now by a thread, by the tree and the person it is for.
+    counting: std::collections::HashSet<OlderOf>,
+}
+
+/// Whose older items are counted: a tree's, all of them or those a person archived.
+type OlderOf = (String, Option<String>);
+
+/// A count of older items under way: whose, up to which seq it has read (or is reading), and
+/// whether one of those changed since. What changes past there is read as it is by then.
+struct OlderCount {
+    of: OlderOf,
+    to: u64,
+    spoiled: bool,
+}
+
+/// Listed events one read of [`Db::count_older`] counts, its connection given back between.
+const OLDER_STEP: i64 = 10_000;
+
+/// The acts a list of Activity reaches ([`LISTED`]), each.
+const LISTED_ACTS: [&str; 6] = [act::FILE, act::PIN, act::WANTS, act::AGENT, act::JOB, act::PEOPLE];
+
+/// How many seqs `ranges` span.
+fn spanned(ranges: &[(i64, i64)]) -> i64 {
+    ranges.iter().map(|(lo, hi)| (hi - lo + 1).max(0)).sum()
+}
+
+/// The table of the words a search of Activity reads, made where there is none, and the
+/// events still to be given theirs ([`TEXT_TODO`]): every event of a database made before it
+/// (newest first, by a thread once the daemon answers: [`Db::fill_activity_text_step`]), and
+/// those written since this build last opened it by a build before (none of a new one); and
+/// how many seqs they spanned when they were begun ([`TEXT_OF`]).
+fn init_activity_text(c: &Connection) -> Result<(Vec<(i64, i64)>, i64), DbError> {
+    let made = !c.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'activity_text'")?.exists([])?;
+    let tx = write_tx(c)?;
+    // (Its words go with their event, whatever removes it: a tree's retention, a test. A
+    // build before knows no such table, and the trigger takes its words for it too.)
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS activity_text (
+            seq INTEGER PRIMARY KEY,
+            tree_id TEXT NOT NULL,
+            who TEXT NOT NULL,
+            who_key TEXT NOT NULL,
+            words TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS activity_text_go AFTER DELETE ON events
+            BEGIN DELETE FROM activity_text WHERE seq = OLD.seq; END;",
+    )?;
+    let meta = |key: &str| -> rusqlite::Result<Option<String>> { tx.query_row("SELECT value FROM daemon_meta WHERE key = ?1", params![key], |r| r.get(0)).optional() };
+    let mut todo: Vec<(i64, i64)> = if made { Vec::new() } else { meta(TEXT_TODO)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default() };
+    let mut of = if todo.is_empty() { 0 } else { meta(TEXT_OF)?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(spanned(&todo)) };
+    // (Each its own query: as one, SQLite reads a whole index for them.)
+    let first: Option<i64> = tx.query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))?;
+    let last: Option<i64> = tx.query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
+    let late = meta(FILL_LATE)?.and_then(|v| v.parse::<i64>().ok());
+    if late.is_some() {
+        tx.execute("DELETE FROM daemon_meta WHERE key = ?1", params![FILL_LATE])?;
+    }
+    if let (Some(first), Some(last)) = (first, last) {
+        let mut checked = if made { None } else { meta(TEXT_CHECKED)?.and_then(|v| v.parse::<i64>().ok()) };
+        if let Some(start) = late.map(|seq| seq.max(first)).filter(|&seq| seq <= last) {
+            // A previous read may still be in progress. Keep its place and
+            // extend its end to cover writes since the interruption.
+            for key in [FILL_FIRST, FILL_NEXT] {
+                tx.execute("INSERT OR IGNORE INTO daemon_meta(key, value) VALUES(?1, ?2)", params![key, start.to_string()])?;
+            }
+            tx.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![FILL_END, last.to_string()])?;
+            // An intermediate release may have checked for searchable words
+            // before the event had a classification. Cover that gap once.
+            if checked.is_some_and(|seq| seq >= start) {
+                checked = Some(start - 1);
+                let before = spanned(&todo);
+                todo.retain_mut(|(lo, hi)| {
+                    *hi = (*hi).min(start - 1);
+                    *lo <= *hi
+                });
+                of -= before - spanned(&todo);
+            }
+        }
+        let from = checked.map_or(first, |c| c + 1).max(first);
+        if from <= last {
+            todo.insert(0, (from, last));
+            of += last - from + 1;
+        }
+    }
+    tx.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![TEXT_CHECKED, last.unwrap_or(0).to_string()])?;
+    for (key, value) in [(TEXT_TODO, serde_json::to_string(&todo)?), (TEXT_OF, of.to_string())] {
+        tx.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    }
+    tx.commit()?;
+    Ok((todo, of))
+}
 
 /// A pin's run as its newest event leaves it: whether that is a change (else the pin made or
 /// removed, which a change after begins a run again), the run's count so far, where it
@@ -453,6 +677,8 @@ impl Db {
         conn.pragma_update(None, "mmap_size", 67_108_864i64)?;
         conn.busy_timeout(BUSY_WAIT)?;
         init_schema(&conn)?;
+        let (text_todo, text_of) = init_activity_text(&conn)?;
+        replies::init_messages(&conn)?;
         // (Where another connection held the write lock past BUSY_WAIT: said in the log, and
         // the start goes on. The next start forgets them, and a name marked so is forgotten
         // as it is used again, `put_agent`: nothing of the old one's is taken up meanwhile.)
@@ -482,6 +708,7 @@ impl Db {
             path,
             conn: Mutex::new(conn),
             readers,
+            notifying: Mutex::new(HashMap::new()),
             pinned_inbox: Mutex::new(pinned_inbox),
             inbox_gen: std::sync::atomic::AtomicU64::new(1),
             tree_version: std::sync::atomic::AtomicU64::new(1),
@@ -498,7 +725,11 @@ impl Db {
             fill_first: at(fill_first),
             fill_next: at(fill_next),
             fill_end: at(fill_end),
+            text_of: at(text_of),
+            text_todo: std::sync::Mutex::new(text_todo),
+            older: Default::default(),
             appended: std::sync::OnceLock::new(),
+            retention: std::sync::OnceLock::new(),
             #[cfg(test)]
             open: open_dbs::Open::new(),
         })
@@ -608,12 +839,15 @@ impl Db {
             0
         } else {
             tx.execute(
-                "INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived) SELECT seq, ?2, tree_id, seen_at, archived FROM activity_marks WHERE person = ?1",
+                "INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived, unread) SELECT seq, ?2, tree_id, seen_at, archived, unread FROM activity_marks WHERE person = ?1",
                 params![account, handle],
             )?
         };
         tx.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2)", params![key, if own { "own" } else { "carried" }])?;
         tx.commit()?;
+        if carried > 0 {
+            self.forget_older(0, |_, person| person == Some(handle));
+        }
         Ok(carried > 0)
     }
 
@@ -627,6 +861,11 @@ impl Db {
             })?;
         tx.commit()?;
         Ok(count as u64)
+    }
+
+    pub(crate) fn set_meta_if_absent(&self, key: &str, value: &str) -> Result<bool, DbError> {
+        let c = self.conn.lock().unwrap();
+        Ok(c.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO NOTHING", params![key, value])? == 1)
     }
 
     pub fn set_meta(&self, key: &str, value: Option<&str>) -> Result<(), DbError> {
@@ -717,7 +956,24 @@ impl Db {
         // terminals, whose events are kept) would have its history shown as its own.)
         // (Read once, every id named anywhere: an error is said, never taken as every id
         // used, which would look for a free one for good.)
-        let tables = ["trees", "agents", "events", "notifications", "inbox", "pins", "deliveries", "board", "jobs", "vault_items", "vault_grants", "vault_became_shared", "cursors", "activity_marks"];
+        let tables = [
+            "trees",
+            "agents",
+            "events",
+            "notifications",
+            "inbox",
+            "pins",
+            "deliveries",
+            "board",
+            "jobs",
+            "vault_items",
+            "vault_grants",
+            "vault_became_shared",
+            "cursors",
+            "activity_marks",
+            "replies",
+            "left_messages",
+        ];
         let mut named = tables.iter().chain(&pin_board::OF_PROJECTS).map(|table| format!("SELECT tree_id FROM {table}")).collect::<Vec<_>>().join(" UNION ");
         named.push_str(" UNION SELECT value FROM daemon_meta WHERE key GLOB 'vault_project:*'");
         let used: std::collections::HashSet<String> = c.prepare(&named)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -766,10 +1022,30 @@ impl Db {
     /// [`Self::create_project`] refuses it. Written only where `change` changed it (a colour
     /// given again as it was writes nothing). What it is now.
     pub fn update_tree(&self, tree_id: &str, change: impl FnOnce(&mut TreeManifest)) -> Result<TreeManifest, DbError> {
+        self.update_tree_as(tree_id, None, change)
+    }
+
+    /// A folder lookup can take long enough for the project to change
+    /// hands. Check the caller again in the transaction that saves the edit.
+    pub(crate) fn update_tree_as(&self, tree_id: &str, agent: Option<&StoredAgent>, change: impl FnOnce(&mut TreeManifest)) -> Result<TreeManifest, DbError> {
         let now = now_ms();
-        let c = self.conn.lock().unwrap();
+        let guard = self.conn.lock().unwrap();
+        let c = write_tx(&guard)?;
         let json: Option<String> = c.query_row("SELECT manifest_json FROM trees WHERE tree_id = ?1", params![tree_id], |r| r.get(0)).optional()?;
         let mut tree: TreeManifest = serde_json::from_str(&json.ok_or_else(|| DbError::NotFound(format!("tree `{tree_id}`")))?)?;
+        if let Some(agent) = agent {
+            let handle = &agent.manifest.handle;
+            if agent.manifest.tree_id != tree_id || tree.owner_role_handle.as_ref() != Some(handle) {
+                return Err(DbError::ProjectChanged);
+            }
+            let current = match read_agent(&c, tree_id, handle) {
+                Err(DbError::NotFound(_)) => return Err(DbError::ProjectChanged),
+                result => result?,
+            };
+            if current.agent_id != agent.agent_id || current.manifest.cli == olo_armada_proto::CliKind::Command || current.lineage.is_fork || current.lineage.read_only_fork {
+                return Err(DbError::ProjectChanged);
+            }
+        }
         let before = tree.clone();
         change(&mut tree);
         tree.tree_id = tree_id.to_owned();
@@ -791,8 +1067,41 @@ impl Db {
             "UPDATE trees SET name = ?2, root_cwd = ?3, manifest_json = ?4, updated_at = ?5 WHERE tree_id = ?1",
             params![tree_id, tree.name, tree.root_cwd, serde_json::to_string(&tree)?, now],
         )?;
+        c.commit()?;
         self.bump_tree_version();
         Ok(tree)
+    }
+
+    /// A project must keep its old lead if the adopted fork cannot be
+    /// made writable. A terminal cannot take the lead and returns false.
+    pub(crate) fn adopt_lead(&self, tree_id: &str, handle: &str, from_fork: bool) -> Result<bool, DbError> {
+        let db = self.conn.lock().unwrap();
+        let tx = write_tx(&db)?;
+        let mut tree = Self::tree_on(&tx, tree_id)?;
+        let mut lead = read_agent(&tx, tree_id, handle)?;
+        if lead.manifest.cli == olo_armada_proto::CliKind::Command {
+            return Ok(false);
+        }
+        let changed = tree.owner_role_handle.as_deref() != Some(handle);
+        if changed {
+            tree.owner_role_handle = Some(handle.to_owned());
+            tree.agents.clear();
+            Self::write_tree(&tx, &tree)?;
+        }
+        let writable = from_fork && lead.lineage.read_only_fork;
+        if writable {
+            lead.lineage.read_only_fork = false;
+            write_agent(&tx, &lead, self.save_time())?;
+        }
+        tx.commit()?;
+        if changed {
+            self.bump_tree_version();
+        }
+        if writable {
+            self.sync_standing_approval(tree_id, handle, &lead.state);
+            self.bump_agent_version(tree_id, handle);
+        }
+        Ok(true)
     }
 
     /// Whether another tree than `tree_id` is named `name` ([`olo_armada_proto::project::name_key`]).
@@ -980,6 +1289,24 @@ impl Db {
         Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM agents WHERE tree_id = ?1 AND handle = ?2 AND pruned = 0)", params![tree, handle], |row| row.get(0))?)
     }
 
+    /// After two desktops propose the same name, try a gap in this
+    /// project's terminal numbers. The insert still checks the name.
+    pub(crate) fn free_terminal_handle(&self, tree_id: &str) -> Result<String, DbError> {
+        let taken = {
+            let c = self.read_conn();
+            let mut query = c.prepare_cached("SELECT handle FROM agents WHERE tree_id = ?1 AND handle GLOB 'term-[1-9]*' AND pruned = 0")?;
+            query.query_map([tree_id], |r| r.get(0))?.collect::<Result<HashSet<String>, _>>()?
+        };
+        // Among N + 1 names at least one is free.
+        for n in 1..=taken.len() {
+            let handle = format!("term-{n}");
+            if !taken.contains(&handle) {
+                return Ok(handle);
+            }
+        }
+        Ok(format!("term-{}", taken.len() + 1))
+    }
+
     /// Lightweight `(tree_count, live_agent_count)` for `DaemonStatus` without loading or
     /// deserializing every tree manifest and agent manifest.
     pub(crate) fn tree_and_live_agent_counts(&self) -> Result<(usize, usize), DbError> {
@@ -1157,9 +1484,9 @@ impl Db {
         })
     }
 
-    /// `agent` saved, its `updated_at` the time it was saved at. (Left with the time it was
-    /// read at, what was told of it from there looked no newer than a list read before the
-    /// change, and an app kept the list.)
+    /// Replace the entire row of a test fixture. The daemon edits the current row under
+    /// the writer with [`Self::update_agent`] or [`Self::update_agent_if`].
+    #[cfg(test)]
     pub fn save_agent(&self, agent: &mut StoredAgent) -> Result<(), DbError> {
         let encoded = SerializedAgent::encode(agent)?;
         let c = self.conn.lock().unwrap();
@@ -1253,11 +1580,31 @@ impl Db {
 
     /// A late reply can leave the agent alone, including its last save time.
     pub(super) fn update_agent_if(&self, tree_id: &str, handle: &str, change: impl FnOnce(&mut StoredAgent) -> bool) -> Result<(StoredAgent, bool), DbError> {
+        self.update_agent_choice(tree_id, handle, None, change)
+    }
+
+    /// Save the choice and the records it passed over together. A later move
+    /// invalidates the choice, even if the agent returns to the same conversation.
+    pub(super) fn update_agent_choice(&self, tree_id: &str, handle: &str, clears: Option<&str>, change: impl FnOnce(&mut StoredAgent) -> bool) -> Result<(StoredAgent, bool), DbError> {
         let c = self.conn.lock().unwrap();
         let mut agent = read_agent(&c, tree_id, handle)?;
+        let before = agent.lineage.conversation_since_ms;
+        let claude = agent.manifest.cli == olo_armada_proto::CliKind::Claude;
         let changed = change(&mut agent);
         if changed {
-            agent.updated_at = write_agent(&c, &agent, self.save_time())?;
+            if claude && (clears.is_some() || before != agent.lineage.conversation_since_ms) {
+                let tx = write_tx(&c)?;
+                let key = clear_choice_key(&agent.agent_id);
+                if let (Some(since), Some(records)) = (agent.lineage.conversation_since_ms, clears.filter(|s| !s.is_empty())) {
+                    tx.execute("INSERT OR REPLACE INTO daemon_meta(key, value) VALUES(?1, ?2)", params![key, format!("{since}:{records}")])?;
+                } else {
+                    tx.execute("DELETE FROM daemon_meta WHERE key = ?1", [key])?;
+                }
+                agent.updated_at = write_agent(&tx, &agent, self.save_time())?;
+                tx.commit()?;
+            } else {
+                agent.updated_at = write_agent(&c, &agent, self.save_time())?;
+            }
             self.sync_standing_approval(tree_id, handle, &agent.state);
             self.bump_agent_version(tree_id, handle);
         }
@@ -1386,6 +1733,7 @@ impl Db {
             tags: a.manifest.tags.clone(),
             // (The names alone: a value may be a provider's key.)
             env_names: a.manifest.env.keys().cloned().collect(),
+            pi_default_folder: false,
             deny_tools: a.manifest.policy.deny_tools.clone(),
             flags: a.manifest.flags.clone(),
             cli: a.manifest.cli,
@@ -1456,6 +1804,12 @@ impl Db {
         let _ = self.appended.set(Box::new(tell));
     }
 
+    /// Each tree's events taken away by its retention in `within` from now on
+    /// ([`Db::purge_retention`]), called outside the database's lock. One is kept, as above.
+    pub fn on_retention(&self, within: impl Fn(&str, &mut dyn FnMut() -> bool) + Send + Sync + 'static) {
+        let _ = self.retention.set(Box::new(within));
+    }
+
     /// The reset agent `handle`'s running out of quota was last told with, where its harness
     /// said it in words `detail` (its limit's line): what the first look after a restart reads
     /// that line by, its own reckoning lost. None where it was told no reset, or other words.
@@ -1508,14 +1862,26 @@ impl Db {
     ) -> Result<ArmadaEvent, DbError> {
         let ev = {
             let c = self.conn.lock().unwrap();
-            Self::write_event(&c, tree_id, agent_id, handle, kind, summary, payload, last_message, words)?
+            // (The event, its marks and the words a search reads of it: all or none, in one
+            // commit.)
+            let tx = write_tx(&c)?;
+            let ev = Self::write_event(&tx, tree_id, agent_id, handle, kind, summary, payload, last_message, words)?;
+            tx.commit()?;
+            ev
         };
         self.event_appended(&ev);
         Ok(ev)
     }
 
+    /// `new` written on `c`, in whose transaction it stands or goes. What waits for it is told
+    /// once that is committed ([`Self::event_appended`]).
+    fn write_new_event(c: &Connection, new: NewEvent) -> Result<ArmadaEvent, DbError> {
+        Self::write_event(c, &new.tree_id, new.agent_id.as_deref(), new.handle.as_deref(), new.kind, new.summary, new.payload, new.last_message, None)
+    }
+
     /// Record a reminder only while the same approval and live PTY still stand.
-    /// The database writer and PTY registry stay held until the event is appended.
+    /// The database writer and that terminal's exit lock stay held
+    /// until the event is appended. Other terminals remain available.
     pub(super) fn append_approval_reraise(
         &self,
         ptys: &olo_armada_pty::PtyManager,
@@ -1556,6 +1922,12 @@ impl Db {
     }
 
     fn event_appended(&self, ev: &ArmadaEvent) {
+        // (Asked again, the asking before it is listed no longer.)
+        if let Some((act::WANTS, key)) = activity_of(ev.kind, ev.handle.as_deref(), &ev.payload)
+            && let Some(before) = self.asked_before(&ev.tree_id, &key, ev.seq).unwrap_or(Some(0))
+        {
+            self.forget_older(before, |tree, _| tree == ev.tree_id);
+        }
         if let Some(tell) = self.appended.get() {
             tell(&ev.tree_id, ev.agent_id.as_deref());
         }
@@ -1590,12 +1962,29 @@ impl Db {
                 let run = run_after(before.as_ref(), handle, &payload);
                 (Some(run.n), run.from, run.by, run.by_from)
             }
+            // A job normally names its requester only by handle. Record its ID
+            // for Watch and Activity while the job still belongs to that
+            // agent. Pruning removes both in the same transaction.
+            _ if matches!(kind, EventKind::JobStarted | EventKind::JobAsking | EventKind::JobFinished) && agent_id.is_none() && handle.is_some_and(|h| !h.starts_with('@')) => {
+                let job = payload.get("job_id").and_then(|id| id.as_str());
+                let requester = c
+                    .prepare_cached(
+                        "SELECT a.agent_id FROM jobs j JOIN agents a ON a.tree_id = j.tree_id AND a.handle = ?3 AND a.pruned = 0
+                     WHERE j.tree_id = ?1 AND j.job_id = ?2 AND CASE WHEN json_valid(j.record_json)
+                     THEN json_extract(j.record_json, '$.requested_by') = ?3 END",
+                    )?
+                    .query_row(params![tree_id, job, handle], |r| r.get::<_, String>(0))
+                    .optional()?;
+                (None, None, requester, None)
+            }
+            // (Between agents: who wrote it, for the list, whose handle is who it was written to.)
+            Some((act::MESSAGE, _)) => (None, None, message_sender(tree_id, &payload), None),
             _ => (None, None, None, None),
         };
         let (act, act_key) = of.map_or((None, None), |(a, k)| (Some(a), Some(k)));
         c.execute(
-            "INSERT INTO events(ts, tree_id, agent_id, handle, kind, summary, payload_json, last_message, act, act_key, act_n, act_from, act_by, act_by_from)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO events(ts, tree_id, agent_id, handle, kind, summary, payload_json, last_message, act, act_key, act_n, act_from, act_by, act_by_from, act_checked)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1)",
             params![ts, tree_id, agent_id, handle, kind_str, summary, payload_json, last_message, act, act_key, act_n, act_from, act_by, act_by_from],
         )?;
         let seq = c.last_insert_rowid() as u64;
@@ -1606,17 +1995,31 @@ impl Db {
             && !others
             && let Some(person) = payload.get("by_person").and_then(|v| v.as_str()).filter(|p| !p.is_empty())
         {
-            c.execute("INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived) VALUES(?1, ?2, ?3, ?4, 0)", params![seq as i64, person, tree_id, ts])?;
+            // (A pin's change goes on a row as it stands for them: one they archived stays so,
+            // and one that is new to them with what others changed isn't read by it.)
+            let (seen, archived) = match act_from {
+                None => (true, false),
+                Some(_) => c
+                    .prepare_cached(
+                        "SELECT m.seen_at IS NOT NULL, COALESCE(m.archived, 0) FROM events b LEFT JOIN activity_marks m ON m.seq = b.seq AND m.person = ?4
+                         WHERE b.tree_id = ?1 AND b.act_key = ?2 AND b.act = 'pin_changed' AND b.seq < ?3 ORDER BY b.seq DESC LIMIT 1",
+                    )?
+                    .query_row(params![tree_id, act_key, seq as i64, person], |r| Ok((r.get(0)?, r.get(1)?)))?,
+            };
+            if seen {
+                c.execute("INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived) VALUES(?1, ?2, ?3, ?4, ?5)", params![seq as i64, person, tree_id, ts, archived])?;
+            }
         }
         // (A turn's end told again with its words, written by its record after its screen
         // showed it at rest (`corrects`: the one told before), is that turn's end to a person:
-        // each person's marks on the one before are theirs on it, seen and archived.)
+        // each person's marks on the one before are theirs on it, seen, archived and kept
+        // unread.)
         if act == Some(act::IDLE)
             && let (Some(key), Some(before)) = (&act_key, payload.get("corrects").and_then(|v| v.as_u64()))
         {
             c.execute(
-                "INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived)
-                 SELECT ?1, m.person, m.tree_id, m.seen_at, m.archived FROM activity_marks m JOIN events e ON e.seq = m.seq
+                "INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived, unread)
+                 SELECT ?1, m.person, m.tree_id, m.seen_at, m.archived, m.unread FROM activity_marks m JOIN events e ON e.seq = m.seq
                  WHERE m.seq = ?2 AND e.tree_id = ?3 AND e.act = 'idle' AND e.act_key = ?4",
                 params![seq as i64, before as i64, tree_id, key],
             )?;
@@ -1624,7 +2027,28 @@ impl Db {
         if let Some(words) = words {
             c.execute("INSERT OR REPLACE INTO turn_words(seq, words) VALUES(?1, ?2)", params![seq as i64, words])?;
         }
-        Ok(ArmadaEvent { seq, ts, tree_id: tree_id.to_owned(), agent_id: agent_id.map(str::to_owned), handle: handle.map(str::to_owned), kind, summary, payload, last_message })
+        let ev = ArmadaEvent { seq, ts, tree_id: tree_id.to_owned(), agent_id: agent_id.map(str::to_owned), handle: handle.map(str::to_owned), kind, summary, payload, last_message };
+        replies::message_said(c, seq as i64, tree_id, agent_id, kind, &ev.payload)?;
+        // (What a search of Activity reads of it, written with it: a listed event's words.)
+        if let (Some(act), Some(key)) = (act.filter(|a| LISTED_ACTS.contains(a) || *a == act::MESSAGE), act_key.as_deref()) {
+            let sent = Self::sent_file(c, act, key, tree_id)?;
+            let (who, words) = crate::engine::activity::search_text(&ev, act, key, sent.as_ref());
+            c.execute(
+                "INSERT INTO activity_text(seq, tree_id, who, who_key, words) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(seq) DO NOTHING",
+                params![seq as i64, tree_id, who, who.to_lowercase(), words],
+            )?;
+        }
+        Ok(ev)
+    }
+
+    /// The file an event of `act` [`act::FILE`] sent (item `item`), while it is on the host:
+    /// its row says its size and note with its name.
+    fn sent_file(c: &Connection, act: &str, item: &str, tree_id: &str) -> Result<Option<olo_armada_proto::files::Delivery>, DbError> {
+        if act != act::FILE {
+            return Ok(None);
+        }
+        let json: Option<String> = c.prepare_cached("SELECT delivery_json FROM deliveries WHERE item_id = ?1 AND tree_id = ?2")?.query_row(params![item, tree_id], |r| r.get(0)).optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
     }
 
     /// The newest `limit` events of `tree_id` a list reaches back through ([`LISTED`]: a pin's
@@ -1632,7 +2056,7 @@ impl Db {
     /// their own index, never past them, whatever else the tree has done.
     pub fn activity_reach(&self, tree_id: &str, person: &str, limit: usize) -> Result<Vec<ActRow>, DbError> {
         let sql = format!(
-            "SELECT e.seq, e.ts, e.handle, e.act, e.act_key, m.seen_at IS NOT NULL, COALESCE(m.archived, 0) FROM events e
+            "SELECT {ACT_COLS} FROM events e
              LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2
              WHERE e.tree_id = ?1 AND e.act IN {LISTED} ORDER BY e.seq DESC LIMIT ?3"
         );
@@ -1649,11 +2073,11 @@ impl Db {
             return Ok(Vec::new());
         }
         let c = self.read_conn();
-        let mut stmt = c.prepare_cached(
-            "SELECT e.seq, e.ts, e.handle, e.act, e.act_key, m.seen_at IS NOT NULL, COALESCE(m.archived, 0) FROM events e
+        let mut stmt = c.prepare_cached(&format!(
+            "SELECT {ACT_COLS} FROM events e
              LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2
-             WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act = ?4 ORDER BY e.seq DESC LIMIT 1",
-        )?;
+             WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act = ?4 ORDER BY e.seq DESC LIMIT 1"
+        ))?;
         let mut out = Vec::new();
         for key in keys {
             if let Some(row) = stmt.query_row(params![tree_id, person, key, act], act_row).optional()? {
@@ -1663,45 +2087,475 @@ impl Db {
         Ok(out)
     }
 
+    /// Event `seq` of `tree_id` as Activity reads it, with `person`'s marks, where it is
+    /// something to Activity (a pin's change and a turn's end too, which a list says in rows
+    /// of their own): what [`crate::activity`]'s `show` says, however far back.
+    pub fn activity_row(&self, tree_id: &str, person: &str, seq: u64) -> Result<Option<ActRow>, DbError> {
+        let c = self.read_conn();
+        Ok(c.prepare_cached(&format!(
+            "SELECT {ACT_COLS}, CASE WHEN e.act = '{}' THEN e.act_by END FROM events e
+             LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2
+             WHERE e.seq = ?3 AND e.tree_id = ?1 AND e.act IS NOT NULL AND e.act_key IS NOT NULL",
+            act::MESSAGE
+        ))?
+        .query_row(params![tree_id, person, seq as i64], |r| Ok(ActRow { sender: r.get(8)?, ..act_row(r)? }))
+        .optional()?)
+    }
+
+    /// One step of a search of `tree_id`'s Activity: of the next `batch` events a list
+    /// reaches below `below` (newest first, by the list's own index), those `find` matches
+    /// by their words and who (`activity_text`, read only where it asks for either: an event
+    /// of an older database is found by its kind, when and marks before its words are
+    /// stored) and when, of `acts` (none: every listed one) and archived by `person` or not
+    /// as `archived` says, with `person`'s marks. Of an
+    /// approval or a question asked again, its newest asking alone, as a list has it. One
+    /// read on a connection of the readers' ([`Db::read_conn`]), given back between steps, so
+    /// a search of a long history keeps none from the others for long.
+    /// Where the next step begins, or none after the last. (What it is to the person,
+    /// `is:`, is judged after: an archived job's items are seen by everyone.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn activity_find_step(
+        &self,
+        tree_id: &str,
+        person: &str,
+        find: &ActivityFind,
+        acts: &[&str],
+        within: FindIn,
+        archived: bool,
+        below: u64,
+        batch: usize,
+    ) -> Result<(Vec<ActRow>, Option<u64>), DbError> {
+        use rusqlite::types::Value;
+        let of = within.sql();
+        let below = below.min(i64::MAX as u64) as i64;
+        let text = if find.reads_words() { "JOIN activity_text t ON t.seq = e.seq" } else { "" };
+        let mut sql = format!(
+            "SELECT {ACT_COLS}, e.act_by FROM events e
+             {text}
+             LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2
+             WHERE e.tree_id = ?1 AND {of} AND e.seq < ?3 AND e.seq >= ?4 AND COALESCE(m.archived, 0) = ?5
+               AND {NEWEST_ASKING}"
+        );
+        let mut values: Vec<Value> = vec![Value::Null; 5];
+        let mut bind = |sql: &mut String, v: Value| {
+            values.push(v);
+            sql.push_str(&format!("?{}", values.len()));
+        };
+        if !acts.is_empty() {
+            sql.push_str(" AND e.act IN (");
+            for (i, a) in acts.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                bind(&mut sql, Value::Text((*a).to_owned()));
+            }
+            sql.push(')');
+        }
+        if let Some(since) = find.since_ms {
+            sql.push_str(" AND e.ts >= ");
+            bind(&mut sql, Value::Integer(since));
+        }
+        if let Some(until) = find.until_ms {
+            sql.push_str(" AND e.ts < ");
+            bind(&mut sql, Value::Integer(until));
+        }
+        for term in &find.terms {
+            let column = match term.key.as_deref() {
+                None => "words",
+                Some("by" | "who") => "who",
+                _ => continue,
+            };
+            sql.push_str(if term.not { " AND NOT (" } else { " AND (" });
+            for (i, value) in term.any.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                // (Words anywhere in an item's, ignoring case: both lower-cased, as
+                // `ActivityFind::matches` has them; who whole.)
+                if column == "words" {
+                    sql.push_str("instr(t.words, ");
+                    bind(&mut sql, Value::Text(value.to_lowercase()));
+                    sql.push_str(") > 0");
+                } else {
+                    sql.push_str("t.who_key = ");
+                    bind(&mut sql, Value::Text(value.to_lowercase()));
+                }
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY e.seq DESC");
+        let c = self.read_conn();
+        // (Where the step ends: the `batch`th listed event below it, read by the index alone.)
+        let floor: Option<i64> = c
+            .prepare_cached(&format!("SELECT e.seq FROM events e WHERE e.tree_id = ?1 AND {of} AND e.seq < ?2 ORDER BY e.seq DESC LIMIT 1 OFFSET ?3"))?
+            .query_row(params![tree_id, below, batch.max(1) as i64 - 1], |r| r.get(0))
+            .optional()?;
+        values[0] = Value::Text(tree_id.to_owned());
+        values[1] = Value::Text(person.to_owned());
+        values[2] = Value::Integer(below);
+        values[3] = Value::Integer(floor.unwrap_or(0));
+        values[4] = Value::Integer(i64::from(archived));
+        let rows = c
+            .prepare_cached(&sql)?
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                let row = act_row(r)?;
+                Ok(ActRow { sender: r.get::<_, Option<String>>(8)?.filter(|_| row.act == act::MESSAGE), ..row })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, floor.filter(|f| *f > 0).map(|f| f as u64)))
+    }
+
+    /// The events below `below` that `person` keeps unread, of those a list of `tree_id`
+    /// reaches back through: listed however far back they are, as what is still asked of them
+    /// is. Read by the marks that keep them, few whatever the history.
+    pub fn activity_kept_unread(&self, tree_id: &str, person: &str, below: u64) -> Result<Vec<ActRow>, DbError> {
+        let c = self.read_conn();
+        let mut stmt = c.prepare_cached(&format!(
+            "SELECT {ACT_COLS} FROM activity_marks m JOIN events e ON e.seq = m.seq
+             WHERE m.tree_id = ?1 AND m.person = ?2 AND m.unread > 0 AND m.seq < ?3 AND m.seen_at IS NULL AND m.archived = 0
+               AND e.act IN {LISTED} AND {NEWEST_ASKING} ORDER BY m.seq DESC"
+        ))?;
+        let rows = stmt.query_map(params![tree_id, person, below.min(i64::MAX as u64) as i64], act_row)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// How many items of `tree_id` there are below `below`, a list's oldest, as a search of
+    /// its whole history would find them: all of them, or those `archived_by` a person. By
+    /// what [`Db::count_activity_older`] keeps and what has come below since, which is added
+    /// to it, one step of it at most. None where nothing is kept, or more than that has come:
+    /// [`Db::count_activity_older`] is to count it first, on a thread, as a list waits for this.
+    pub fn activity_older(&self, tree_id: &str, archived_by: Option<&str>, below: u64) -> Result<Option<ActCounts>, DbError> {
+        let of = (tree_id.to_owned(), archived_by.map(str::to_owned));
+        let to = match self.older.lock().unwrap_or_else(|e| e.into_inner()).of.get(&of) {
+            Some((to, counts)) if *to == below => return Ok(Some(counts.clone())),
+            Some((to, _)) if *to < below => *to,
+            _ => return Ok(None),
+        };
+        if self.older_step(tree_id, to as i64, below.min(i64::MAX as u64) as i64)?.is_some() {
+            return Ok(None);
+        }
+        // (Forgotten since: to be counted whole, not here.)
+        self.count_older(of, below, Some(to))
+    }
+
+    /// Counts what [`Db::activity_older`] says of `tree_id`, to be kept: on from what is kept
+    /// already, or whole. Read from the disk, a long history takes seconds.
+    pub fn count_activity_older(&self, tree_id: &str, archived_by: Option<&str>, below: u64) -> Result<(), DbError> {
+        self.count_older((tree_id.to_owned(), archived_by.map(str::to_owned)), below, None).map(|_| ())
+    }
+
+    /// The listed event of `tree_id` a step past `from`, where there is one before `below`.
+    fn older_step(&self, tree_id: &str, from: i64, below: i64) -> Result<Option<i64>, DbError> {
+        Ok(self
+            .read_conn()
+            .prepare_cached(&format!("SELECT seq FROM events WHERE tree_id = ?1 AND act IN {LISTED} AND seq >= ?2 AND seq < ?3 ORDER BY seq LIMIT 1 OFFSET ?4"))?
+            .query_row(params![tree_id, from, below, OLDER_STEP], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The items below `below` counted, on from what is kept of them, and kept, unless one
+    /// already read changed meanwhile. `only_from`: only where they are kept up to there or
+    /// further, else none are counted.
+    fn count_older(&self, of: OlderOf, below: u64, only_from: Option<u64>) -> Result<Option<ActCounts>, DbError> {
+        // (Taken up in one hold with what it goes on from: a change after is told of it.)
+        let (id, from, counts) = {
+            let mut older = self.older.lock().unwrap_or_else(|e| e.into_inner());
+            let (from, counts) = match older.of.get(&of) {
+                Some((to, counts)) if *to <= below && only_from.is_none_or(|from| *to >= from) => (*to, counts.clone()),
+                _ if only_from.is_some() => return Ok(None),
+                _ => (0, ActCounts::new()),
+            };
+            older.last += 1;
+            let id = older.last;
+            older.under_way.insert(id, OlderCount { of: of.clone(), to: from, spoiled: false });
+            (id, from, counts)
+        };
+        let counted = self.count_older_steps(id, &of, from, below, counts);
+        let mut older = self.older.lock().unwrap_or_else(|e| e.into_inner());
+        let spoiled = older.under_way.remove(&id).is_none_or(|c| c.spoiled);
+        let counts = counted?;
+        if !spoiled {
+            older.of.insert(of, (below, counts.clone()));
+        }
+        Ok(Some(counts))
+    }
+
+    /// `counts` with the items from `from` up to `below` added, a step at a time, by count
+    /// `id` of those under way.
+    fn count_older_steps(&self, id: u64, (tree_id, archived_by): &OlderOf, from: u64, below: u64, mut counts: ActCounts) -> Result<ActCounts, DbError> {
+        let (mut from, below) = (from as i64, below.min(i64::MAX as u64) as i64);
+        let of = match archived_by {
+            None => "events e",
+            Some(_) => "activity_marks m CROSS JOIN events e ON e.seq = m.seq AND m.tree_id = ?1 AND m.person = ?4 AND m.archived = 1 AND m.seq >= ?2 AND m.seq < ?3",
+        };
+        // (An agent's handle says who; the words stored for the rest do.)
+        let named = "(e.act = 'people' OR e.handle IS NULL OR substr(e.handle, 1, 1) = '@')";
+        let as_what = counted_as();
+        let sql = format!(
+            "SELECT {as_what}, e.handle, COALESCE(t.who, ''), {ACTIVITY_WRITER}, COUNT(*) FROM {of}
+             LEFT JOIN activity_text t ON t.seq = e.seq AND {named}
+             WHERE e.tree_id = ?1 AND e.act IN {LISTED} AND e.seq >= ?2 AND e.seq < ?3 AND ?4 IS ?4 AND {NEWEST_ASKING} GROUP BY 1, 2, 3, 4"
+        );
+        while from < below {
+            let to = self.older_step(tree_id, from, below)?.unwrap_or(below);
+            // (Said before it is read: one of these changed as it is read may be counted as
+            // it was.)
+            if let Some(count) = self.older.lock().unwrap_or_else(|e| e.into_inner()).under_way.get_mut(&id) {
+                count.to = to as u64;
+            }
+            let c = self.read_conn();
+            let mut stmt = c.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params![tree_id, from, to, archived_by])?;
+            while let Some(r) = rows.next()? {
+                *counts.entry((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)).or_default() += r.get::<_, i64>(4)?.max(0) as u32;
+            }
+            from = to;
+        }
+        Ok(counts)
+    }
+
+    /// Whether the older items of `tree_id`, and those `person` archived, are to be counted by
+    /// who asks: not where another counts them already, till [`Db::older_counted`].
+    pub fn older_to_count(&self, tree_id: &str, person: Option<&str>) -> bool {
+        self.older.lock().unwrap_or_else(|e| e.into_inner()).counting.insert((tree_id.to_owned(), person.map(str::to_owned)))
+    }
+
+    pub fn older_counted(&self, tree_id: &str, person: Option<&str>) {
+        self.older.lock().unwrap_or_else(|e| e.into_inner()).counting.remove(&(tree_id.to_owned(), person.map(str::to_owned)));
+    }
+
+    /// Event `oldest`, and maybe later ones, changed in what [`Db::activity_older`] counts
+    /// them by, once that is committed: what it keeps of each tree and person `of` names is
+    /// counted again, where that event is in it, and so is a count of theirs under way that
+    /// has read it.
+    fn forget_older(&self, oldest: u64, of: impl Fn(&str, Option<&str>) -> bool) {
+        let mut older = self.older.lock().unwrap_or_else(|e| e.into_inner());
+        for count in older.under_way.values_mut().filter(|c| c.to > oldest && of(&c.of.0, c.of.1.as_deref())) {
+            count.spoiled = true;
+        }
+        older.of.retain(|(tree, person), (to, _)| *to <= oldest || !of(tree, person.as_deref()));
+    }
+
+    /// The asking before event `seq` of what `key` of `tree_id` is about.
+    fn asked_before(&self, tree_id: &str, key: &str, seq: u64) -> Result<Option<u64>, DbError> {
+        let c = self.read_conn();
+        let last: Option<i64> =
+            c.prepare_cached("SELECT MAX(seq) FROM events WHERE tree_id = ?1 AND act_key = ?2 AND act = 'wants' AND seq < ?3")?.query_row(params![tree_id, key, seq as i64], |r| r.get(0))?;
+        Ok(last.map(|s| s as u64))
+    }
+
+    /// Permanent IDs for the file, job and pin events on this page.
+    /// Only readers restricted to part of a project need this extra read.
+    pub(crate) fn activity_writers(&self, tree: &str, seqs: &[u64]) -> Result<HashMap<u64, String>, DbError> {
+        if seqs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let c = self.read_conn();
+        let mut stmt = c.prepare_cached(&format!("SELECT e.seq, {ACTIVITY_WRITER} FROM json_each(?2) j CROSS JOIN events e ON e.seq = j.value WHERE e.tree_id = ?1"))?;
+        let rows = stmt.query_map(params![tree, serde_json::to_string(seqs)?], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?)))?;
+        let mut writers = HashMap::new();
+        for row in rows {
+            let (seq, writer) = row?;
+            if let Some(id) = writer {
+                writers.insert(seq, id);
+            }
+        }
+        Ok(writers)
+    }
+
+    /// Who each of events `seqs` is of, as a list's Who column says it (an agent's handle, a
+    /// person's name), where its words for a search are stored: what a list's counts by who
+    /// read for the items no agent's handle says (what people did).
+    pub fn activity_whos(&self, seqs: &[u64]) -> Result<HashMap<u64, String>, DbError> {
+        if seqs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let c = self.read_conn();
+        let mut stmt = c.prepare_cached("SELECT t.seq, t.who FROM json_each(?1) j JOIN activity_text t ON t.seq = j.value WHERE t.who <> ''")?;
+        let whos = stmt.query_map(params![serde_json::to_string(seqs)?], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(whos)
+    }
+
+    /// How far the words a search of Activity reads have been stored for an older
+    /// database's events ([`Db::fill_activity_text_step`]): seqs gone through, of how many.
+    /// None where every event has its words.
+    pub fn activity_text_reading(&self) -> Option<(u64, u64)> {
+        let todo = self.text_todo.lock().unwrap_or_else(|e| e.into_inner());
+        if todo.is_empty() {
+            return None;
+        }
+        let of = self.text_of.load(std::sync::atomic::Ordering::Acquire).max(1);
+        let left = spanned(&todo).min(of);
+        Some(((of - left) as u64, of as u64))
+    }
+
+    /// One step of storing the words a search of Activity reads, for events written before
+    /// a build that writes them with each (newest first, so a search finds the newest at
+    /// once): the next `batch` seqs of the newest range still to do, each listed event among
+    /// them without its words given them, and where the filling stands kept with them, in
+    /// one transaction. Their words are made between two holds of the lock, never under it.
+    /// Whether more is left.
+    pub fn fill_activity_text_step(&self, batch: u64) -> Result<bool, DbError> {
+        type Raw = (i64, String, Option<String>, Option<String>, String, String, String, Option<String>, i64, String, String, Option<String>);
+        let Some((lo, hi)) = self.text_todo.lock().unwrap_or_else(|e| e.into_inner()).first().copied() else { return Ok(false) };
+        let from = (hi - batch.max(1) as i64 + 1).max(lo);
+        let raw: Vec<Raw> = {
+            let c = self.read_conn();
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT e.seq, e.tree_id, e.agent_id, e.handle, e.kind, e.summary, e.payload_json, e.last_message, e.ts, e.act, COALESCE(e.act_key, ''),
+                        CASE WHEN e.act = 'file' THEN (SELECT d.delivery_json FROM deliveries d WHERE d.item_id = e.act_key AND d.tree_id = e.tree_id) END
+                 FROM events e LEFT JOIN activity_text t ON t.seq = e.seq
+                 WHERE e.seq BETWEEN ?1 AND ?2 AND e.act IN {LISTED} AND t.seq IS NULL"
+            ))?;
+            stmt.query_map(params![from, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let said: Vec<(i64, String, String)> = raw
+            .into_iter()
+            .map(|(seq, tree_id, agent_id, handle, kind, summary, payload, last_message, ts, act, key, sent)| {
+                let kind: EventKind = serde_json::from_str(&kind).unwrap_or(EventKind::Unknown);
+                let payload = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+                let ev = ArmadaEvent { seq: seq as u64, ts, tree_id, agent_id, handle, kind, summary, payload, last_message };
+                let sent: Option<olo_armada_proto::files::Delivery> = sent.and_then(|j| serde_json::from_str(&j).ok());
+                let (who, words) = crate::engine::activity::search_text(&ev, &act, &key, sent.as_ref());
+                (seq, who, words)
+            })
+            .collect();
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut todo = self.text_todo.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = write_tx(&c)?;
+        {
+            // (Only where its event is still there: one a retention took meanwhile leaves
+            // none behind.)
+            let mut put = tx.prepare_cached("INSERT INTO activity_text(seq, tree_id, who, who_key, words) SELECT seq, tree_id, ?2, ?3, ?4 FROM events WHERE seq = ?1 ON CONFLICT(seq) DO NOTHING")?;
+            for (seq, who, words) in &said {
+                put.execute(params![seq, who, who.to_lowercase(), words])?;
+            }
+        }
+        let mut left = todo.clone();
+        if from <= lo {
+            left.remove(0);
+        } else {
+            left[0].1 = from - 1;
+        }
+        tx.execute("INSERT INTO daemon_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![TEXT_TODO, serde_json::to_string(&left)?])?;
+        if left.is_empty() {
+            tx.execute("DELETE FROM daemon_meta WHERE key = ?1", params![TEXT_OF])?;
+        }
+        tx.commit()?;
+        *todo = left;
+        // (Every item has its who now.)
+        if todo.is_empty() {
+            self.forget_older(0, |_, _| true);
+        }
+        Ok(!todo.is_empty())
+    }
+
     /// Pin `name`'s changes in a row, where its newest event is one of them: the newest, how
     /// many changes the run has, and of them those after the newest `person` has seen (and
     /// where those begin).
     pub fn pin_run(&self, tree_id: &str, person: &str, name: &str) -> Result<Option<PinRun>, DbError> {
+        self.pin_run_to(tree_id, person, name, i64::MAX as u64)
+    }
+
+    /// [`Db::pin_run`] as it was when event `to` was the pin's newest.
+    pub fn pin_run_to(&self, tree_id: &str, person: &str, name: &str, to: u64) -> Result<Option<PinRun>, DbError> {
         let c = self.read_conn();
         let head = c
-            .prepare_cached(
-                "SELECT e.seq, e.ts, e.handle, e.act, e.act_key, m.seen_at IS NOT NULL, COALESCE(m.archived, 0), COALESCE(e.act_n, 1), COALESCE(e.act_from, e.seq), e.act_by, COALESCE(e.act_by_from, e.seq),
-                 CASE e.act WHEN 'pin_changed' THEN json_extract(e.payload_json, '$.counted_to') END FROM events e
+            .prepare_cached(&format!(
+                "SELECT {ACT_COLS}, COALESCE(e.act_n, 1), COALESCE(e.act_from, e.seq), e.act_by, COALESCE(e.act_by_from, e.seq),
+                     CASE WHEN e.handle IS NULL THEN json_extract(e.payload_json, '$.by_person') END,
+                     CASE e.act WHEN 'pin_changed' THEN json_extract(e.payload_json, '$.counted_to') END FROM events e
                  LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2
-                 WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act IN ('pin', 'pin_changed') ORDER BY e.seq DESC LIMIT 1",
-            )?
-            .query_row(params![tree_id, person, name], |r| Ok((act_row(r)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?, r.get::<_, Option<String>>(9)?, r.get::<_, i64>(10)?, r.get::<_, Option<i64>>(11)?)))
+                 WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act IN ('pin', 'pin_changed') AND e.seq <= ?4 ORDER BY e.seq DESC LIMIT 1"
+            ))?
+            .query_row(params![tree_id, person, name, to as i64], |r| {
+                Ok((act_row(r)?, r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, Option<String>>(10)?, r.get::<_, i64>(11)?, r.get::<_, Option<String>>(12)?, r.get::<_, Option<i64>>(13)?))
+            })
             .optional()?;
-        let Some((head, total, from, by, by_from, to)) = head.filter(|(h, ..)| h.act == act::PIN_CHANGED) else { return Ok(None) };
+        let Some((head, total, from, by, by_from, by_person, number)) = head.filter(|(h, ..)| h.act == act::PIN_CHANGED) else { return Ok(None) };
+        // act_n is cumulative. The first surviving event tells us how
+        // many changes expired before it, including grouped changes.
+        let (from, expired): (i64, i64) = c
+            .prepare_cached(
+                "SELECT seq, CASE WHEN seq = ?3 THEN 0 ELSE MAX(0, COALESCE(act_n, 1) - COALESCE(json_extract(payload_json, '$.count'), 1)) END
+             FROM events WHERE tree_id = ?1 AND act_key = ?2 AND act = 'pin_changed' AND seq BETWEEN ?3 AND ?4 ORDER BY seq LIMIT 1",
+            )?
+            .query_row(params![tree_id, name, from, head.seq as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         // (Seen up to its newest seen: what came after is news, however many.)
         let seen: Option<(i64, i64)> = c
             .prepare_cached(
                 "SELECT e.seq, COALESCE(e.act_n, 1) FROM events e JOIN activity_marks m ON m.seq = e.seq AND m.person = ?2 AND m.seen_at IS NOT NULL
-                 WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act = 'pin_changed' AND e.seq >= ?4 ORDER BY e.seq DESC LIMIT 1",
+                 WHERE e.tree_id = ?1 AND e.act_key = ?3 AND e.act = 'pin_changed' AND e.seq BETWEEN ?4 AND ?5 ORDER BY e.seq DESC LIMIT 1",
             )?
-            .query_row(params![tree_id, person, name, from], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(params![tree_id, person, name, from, to as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let (seen_seq, seen_n) = seen.unwrap_or((from - 1, 0));
+        let (seen_seq, seen_n) = seen.unwrap_or((from - 1, expired));
         let unseen_from: Option<i64> = if seen_seq >= head.seq as i64 {
             None
+        } else if seen_seq < from {
+            Some(from)
         } else {
             c.prepare_cached("SELECT seq FROM events WHERE tree_id = ?1 AND act_key = ?2 AND act = 'pin_changed' AND seq > ?3 ORDER BY seq LIMIT 1")?.query_row(params![tree_id, name, seen_seq], |r| r.get(0)).optional()?
         };
         Ok(Some(PinRun {
             head,
-            total: total.max(1) as u64,
+            by_person,
+            total: (total - expired).max(1) as u64,
             from: from as u64,
             by,
             by_from: by_from as u64,
-            to: to.map(|to| to as u64),
+            to: number.map(|to| to as u64),
             unseen: (total - seen_n).max(0) as u64,
             unseen_from: unseen_from.map(|s| s as u64),
         }))
+    }
+
+    /// The last of pin `name`'s changes written straight after event `seq` that a person was
+    /// given on its row while they were counted, where any were: as their events say
+    /// (`shown_on`), or are still to (`unsaid`).
+    pub fn pin_changes_shown_on(&self, tree_id: &str, name: &str, seq: u64, unsaid: &HashSet<u64>) -> Result<Option<u64>, DbError> {
+        let c = self.read_conn();
+        let mut after = c.prepare_cached(
+            "SELECT e.seq, EXISTS(SELECT 1 FROM json_each(e.payload_json, '$.shown_on') WHERE value = ?3) FROM events e
+             WHERE e.tree_id = ?1 AND e.act_key = ?2 AND e.act IN ('pin', 'pin_changed') AND e.seq > ?3 ORDER BY e.seq",
+        )?;
+        let mut after = after.query(params![tree_id, name, seq as i64])?;
+        let mut last = None;
+        while let Some(r) = after.next()? {
+            let change = r.get::<_, i64>(0)? as u64;
+            if !r.get::<_, bool>(1)? && !unsaid.contains(&change) {
+                break;
+            }
+            last = Some(change);
+        }
+        Ok(last)
+    }
+
+    /// Pins' changes that a person was given on another event's row, said so only once they were
+    /// written: that event, and each one's own (`shown_on`, [`Db::pin_changes_shown_on`]). One
+    /// that is refused leaves the rest written: those refused, and why.
+    pub fn pin_changes_were_on(&self, shown: &[(u64, u64)]) -> Result<HashMap<(u64, u64), DbError>, DbError> {
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = write_tx(&c)?;
+        let mut refused = HashMap::new();
+        for (on, seq) in shown {
+            let said = tx
+                .prepare_cached(
+                    "UPDATE events SET payload_json = json_set(payload_json, '$.shown_on', json_insert(COALESCE(json_extract(payload_json, '$.shown_on'), '[]'), '$[#]', ?2))
+                     WHERE seq = ?1 AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.shown_on') WHERE value = ?2)",
+                )?
+                .execute(params![*seq as i64, *on as i64]);
+            if let Err(e) = said {
+                // (A full disk, say, ends the whole transaction: none of them is written.)
+                if tx.is_autocommit() {
+                    return Err(e.into());
+                }
+                refused.insert((*on, *seq), e.into());
+            }
+        }
+        tx.commit()?;
+        Ok(refused)
     }
 
     /// How far an older database's reading for Activity has come, where one is under way:
@@ -1808,19 +2662,19 @@ impl Db {
     /// The tree's agents as a list of what happened needs them: each one's handle, its lead,
     /// its role, its state, what it waits for, its last words; never its whole record.
     pub fn agents_now(&self, tree_id: &str) -> Result<Vec<AgentNow>, DbError> {
-        type Raw = (String, String, Option<String>, Option<String>, String, String, Option<String>, Option<i64>);
+        type Raw = (String, String, Option<String>, Option<String>, String, String, Option<String>, Option<i64>, Option<String>);
         let raw: Vec<Raw> = {
             let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = c.prepare_cached(
                 "SELECT agent_id, handle, json_extract(manifest_json, '$.parent_handle'), json_extract(manifest_json, '$.role'), state_json, wait_state_json, last_message,
-                        json_extract(lineage_json, '$.unsure.at_ms')
+                        json_extract(lineage_json, '$.unsure.at_ms'), json_extract(lineage_json, '$.unsure.reported')
                  FROM agents WHERE tree_id = ?1 AND pruned = 0",
             )?;
-            stmt.query_map(params![tree_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<Result<Vec<_>, _>>()?
+            stmt.query_map(params![tree_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?.collect::<Result<Vec<_>, _>>()?
         };
         Ok(raw
             .into_iter()
-            .map(|(agent_id, handle, parent, role, state, wait, last_message, unsure_at_ms)| AgentNow {
+            .map(|(agent_id, handle, parent, role, state, wait, last_message, unsure_at_ms, unsure_reported)| AgentNow {
                 agent_id,
                 handle,
                 parent,
@@ -1829,6 +2683,7 @@ impl Db {
                 wait_state: serde_json::from_str(&wait).unwrap_or_default(),
                 last_message,
                 unsure_at_ms,
+                unsure_reported,
             })
             .collect())
     }
@@ -1941,8 +2796,9 @@ impl Db {
     /// was made is in though it isn't, to where the pin was removed, made again or given a
     /// source. What was done of its source has the number the pin had then: given by a mark from
     /// before the pin was made again, it is left out with the pin. An older build's events have
-    /// no number: they are taken as given.
-    pub fn pin_events_shown(&self, tree_id: &str, person: &str, seqs: &[u64], counted_to: &[olo_armada_proto::activity::PinCounted]) -> Result<Vec<u64>, DbError> {
+    /// no number: they are taken as given. And, by pin, the first change after those it takes,
+    /// where there is one ([`Self::mark_activity_before`]'s `past`).
+    pub fn pin_events_shown(&self, tree_id: &str, person: &str, seqs: &[u64], counted_to: &[olo_armada_proto::activity::PinCounted]) -> Result<(Vec<u64>, HashMap<String, u64>), DbError> {
         struct Of {
             seq: i64,
             change: bool,
@@ -1953,7 +2809,7 @@ impl Db {
         }
         let c = self.read_conn();
         let mut given: HashMap<String, Vec<i64>> = HashMap::new();
-        let mut of_pins = c.prepare_cached("SELECT e.act_key, e.seq FROM json_each(?1) j JOIN events e ON e.seq = j.value WHERE e.tree_id = ?2 AND e.act IN ('pin', 'pin_changed')")?;
+        let mut of_pins = c.prepare_cached("SELECT e.act_key, e.seq FROM json_each(?1) j CROSS JOIN events e ON e.seq = j.value WHERE e.tree_id = ?2 AND e.act IN ('pin', 'pin_changed')")?;
         for of in of_pins.query_map(params![serde_json::to_string(seqs)?, tree_id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
             let (name, seq) = of?;
             given.entry(name).or_default().push(seq);
@@ -1967,7 +2823,8 @@ impl Db {
         };
         let mut back = c.prepare_cached(&format!("{OF} AND seq <= ?3 ORDER BY seq DESC"))?;
         let mut on = c.prepare_cached(&format!("{OF} AND seq > ?3 ORDER BY seq"))?;
-        let mut taken: Vec<u64> = seqs.to_vec();
+        let mut taken: BTreeSet<u64> = seqs.iter().copied().collect();
+        let mut past = HashMap::new();
         for counted in counted_to {
             let Some(given) = given.get(&counted.name) else { continue };
             let newest = given.iter().copied().max().unwrap_or(0);
@@ -1981,14 +2838,16 @@ impl Db {
                     break;
                 }
             }
-            let (mut seen, mut last) = (counted.to, 0);
+            let (mut seen, mut last, mut next) = (counted.to, 0, None);
             let mut takes = |e: &Of| {
                 let shown = e.to.is_none_or(|to| e.all_own || to.saturating_sub(e.own) <= seen);
                 if shown {
                     (seen, last) = (seen.max(e.to.unwrap_or(0)), e.seq);
                     if e.change {
-                        taken.push(e.seq as u64);
+                        taken.insert(e.seq as u64);
                     }
+                } else if e.change {
+                    next = Some(e.seq as u64);
                 }
                 shown
             };
@@ -2000,11 +2859,15 @@ impl Db {
                     }
                 }
             }
-            taken.retain(|&seq| seq as i64 <= last || !given.contains(&(seq as i64)));
+            // Reconsider only this pin's rows. A mark can name thousands of pins.
+            for &seq in given {
+                if seq > last {
+                    taken.remove(&(seq as u64));
+                }
+            }
+            past.extend(next.map(|next| (counted.name.clone(), next)));
         }
-        taken.sort_unstable();
-        taken.dedup();
-        Ok(taken)
+        Ok((taken.into_iter().collect(), past))
     }
 
     /// What was done of pin `name` of `tree_id` written, in its order, each with the marks people
@@ -2022,8 +2885,16 @@ impl Db {
                 let last = if of_source { Self::pin_numbers_in(&tx, tree_id, &[name.to_owned()])?.get(name).copied().filter(|&last| last > 0) } else { None };
                 payload["counted_to"] = last.unwrap_or(to).into();
                 let ev = Self::write_event(&tx, tree_id, agent_id.as_deref(), handle.as_deref(), kind, summary, payload, None, None)?;
-                for (person, seen, archived) in marks {
-                    Self::mark_in(&tx, tree_id, &person, &[ev.seq], seen, archived)?;
+                let mut looked = Vec::new();
+                for mark in marks {
+                    Self::mark_in(&tx, tree_id, &mark.person, &[ev.seq], mark.seen, mark.archived, mark.unread, &HashMap::new())?;
+                    looked.extend(mark.looked.then_some(mark.person));
+                }
+                // (What they did or looked at while it was counted reads nothing they keep
+                // unread.)
+                Self::keep_pin_run_unread(&tx, ev.seq)?;
+                for person in looked {
+                    Self::looked_at(&tx, tree_id, &person, ev.seq)?;
                 }
                 written.push(ev);
             }
@@ -2034,65 +2905,210 @@ impl Db {
     }
 
     /// `person`'s marks put on events `seqs` of `tree_id` (any of another tree's left alone):
-    /// seen or not, archived or not, where given. How many were marked.
-    pub fn mark_activity(&self, tree_id: &str, person: &str, seqs: &[u64], seen: Option<bool>, archived: Option<bool>) -> Result<usize, DbError> {
+    /// seen or not, archived or not, kept unread or not, where given. Kept unread, an event
+    /// is marked seen only where `unread` says it is read (false): an app's marks as the
+    /// person looks give none. Archived, it is seen and kept unread no longer, whatever else
+    /// is asked with it; and one archived already is neither made unseen nor kept unread
+    /// unless it is brought back with that. What people did is never kept unread. The events
+    /// marked: `seqs`, but for those left alone, and what is one item with them.
+    pub fn mark_activity(&self, tree_id: &str, person: &str, seqs: &[u64], seen: Option<bool>, archived: Option<bool>, unread: Option<bool>) -> Result<Vec<u64>, DbError> {
+        self.mark_activity_before(tree_id, person, seqs, seen, archived, unread, &HashMap::new())
+    }
+
+    /// [`Self::mark_activity`], of marks that waited: `past` is, by pin, the first event of
+    /// the changes made after they came. Read or archived, none from there on is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_activity_before(
+        &self,
+        tree_id: &str,
+        person: &str,
+        seqs: &[u64],
+        seen: Option<bool>,
+        archived: Option<bool>,
+        unread: Option<bool>,
+        past: &HashMap<String, u64>,
+    ) -> Result<Vec<u64>, DbError> {
         let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = write_tx(&c)?;
-        let marked = Self::mark_in(&tx, tree_id, person, seqs, seen, archived)?;
+        let marked = Self::mark_in(&tx, tree_id, person, seqs, seen, archived, unread, past)?;
         tx.commit()?;
+        // (Nothing marked, no count is of anything else.)
+        if let Some(oldest) = marked.iter().copied().min().filter(|_| archived.is_some()) {
+            self.forget_older(oldest, |tree, by| tree == tree_id && by == Some(person));
+        }
         Ok(marked)
     }
 
-    fn mark_in(tx: &Connection, tree_id: &str, person: &str, seqs: &[u64], seen: Option<bool>, archived: Option<bool>) -> Result<usize, DbError> {
+    #[allow(clippy::too_many_arguments)]
+    fn mark_in(tx: &Connection, tree_id: &str, person: &str, seqs: &[u64], seen: Option<bool>, archived: Option<bool>, unread: Option<bool>, past: &HashMap<String, u64>) -> Result<Vec<u64>, DbError> {
         let now = now_ms();
-        let mut marked = 0;
+        let (seen, unread) = if archived == Some(true) { (Some(true), Some(false)) } else { (seen, unread) };
+        let anew = seen == Some(false) || unread == Some(true);
+        // (By the marks as they stand now, whatever the app listed them as. The events asked
+        // for lead each read here, CROSS JOIN: SQLite may else go through the tree's, and
+        // through those asked for again for each.)
+        let mut seqs: Vec<u64> = tx
+            .prepare_cached(
+                "SELECT DISTINCT e.seq FROM json_each(?1) j CROSS JOIN events e ON e.seq = j.value AND e.tree_id = ?2
+                 LEFT JOIN activity_marks m ON m.seq = e.seq AND m.person = ?3 WHERE ?4 OR COALESCE(m.archived, 0) = 0",
+            )?
+            .query_map(params![serde_json::to_string(seqs)?, tree_id, person, !anew || archived == Some(false)], |r| r.get::<_, i64>(0))?
+            .map(|s| s.map(|s| s as u64))
+            .collect::<Result<_, _>>()?;
         // (A pin's changes in a row are one item, marked on its newest: made new again, the
-        // whole run is.)
-        let mut seqs = seqs.to_vec();
-        if seen == Some(false) {
-            let mut run = tx.prepare_cached(
-                "SELECT r.seq FROM events h JOIN events r ON r.tree_id = h.tree_id AND r.act_key = h.act_key AND r.act = 'pin_changed' AND r.seq >= COALESCE(h.act_from, h.seq) AND r.seq < h.seq
-                 WHERE h.seq = ?1 AND h.tree_id = ?2 AND h.act = 'pin_changed'",
+        // whole run is, with what was written of it since the app listed it. Its newest
+        // archived meanwhile, the item is. Those of the run archived before stay seen.
+        // Read or archived, so is what was written since and is kept unread, by the mark
+        // before this one or as the next of what was kept so. Seen in any way, so are the
+        // person's own since, no news to them, up to anyone else's. What nobody marked is news
+        // still, and what came after a mark that waited is, kept unread no longer. And brought
+        // back, what was archived since is.)
+        let (read, back, sees) = (unread == Some(false), archived == Some(false), seen == Some(true) && !anew);
+        let mut news: Vec<u64> = Vec::new();
+        if anew || read || back || sees {
+            let mut runs = tx.prepare_cached(
+                "SELECT e.act_key, COALESCE(e.act_from, e.seq), MIN(e.seq), MAX(e.seq) FROM json_each(?1) j CROSS JOIN events e ON e.seq = j.value AND e.tree_id = ?2
+                 WHERE e.act = 'pin_changed' GROUP BY 1, 2",
             )?;
-            let mut more = Vec::new();
-            for seq in &seqs {
-                more.extend(run.query_map(params![*seq as i64, tree_id], |r| r.get::<_, i64>(0).map(|s| s as u64))?.collect::<Result<Vec<_>, _>>()?);
+            // (A run ends where the pin's next event isn't of it: read no further.)
+            let mut changes = tx.prepare_cached(
+                "SELECT r.seq, r.act = 'pin_changed' AND COALESCE(r.act_from, r.seq) = ?4, COALESCE(m.archived, 0), COALESCE(m.unread, 0), r.handle IS NULL AND r.act_by IS ?3 FROM events r
+                 LEFT JOIN activity_marks m ON m.seq = r.seq AND m.person = ?3
+                 WHERE r.tree_id = ?1 AND r.act_key = ?2 AND r.act IN ('pin', 'pin_changed') AND r.seq >= ?5 ORDER BY r.seq",
+            )?;
+            // (Each run once, however many of its changes are asked for: whole to make it new,
+            // from the first of them on to read it, and for a look only what came after them.)
+            let looks = sees && !read && !back;
+            let runs = runs
+                .query_map(params![serde_json::to_string(&seqs)?, tree_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(if looks { 3 } else { 2 })?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut items: BTreeSet<u64> = seqs.iter().copied().collect();
+            for (key, from, first) in runs {
+                let mut run: Vec<(i64, bool, bool, bool)> = Vec::new();
+                let mut rows = changes.query(params![tree_id, key, person, from, if anew || read { from } else { first }])?;
+                while let Some(r) = rows.next()? {
+                    if !r.get::<_, bool>(1)? {
+                        break;
+                    }
+                    run.push((r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?));
+                }
+                let gone = run.last().is_some_and(|(_, archived, ..)| *archived);
+                // (Their own as far as nobody else's news comes between.)
+                let mut next = true;
+                for (seq, archived, kept, own) in run {
+                    if read && seq < first {
+                        if kept {
+                            items.insert(seq as u64);
+                        }
+                        continue;
+                    }
+                    let before = past.get(&key).is_none_or(|past| (seq as u64) < *past);
+                    let marked = if anew { back || !(gone || archived) } else { seq > first && (before && (read && kept || sees && own && next) || back && archived) };
+                    next = marked || items.contains(&(seq as u64)) || next && archived;
+                    if marked {
+                        items.insert(seq as u64);
+                    } else if anew {
+                        items.remove(&(seq as u64));
+                    } else if read && kept && !before {
+                        news.push(seq as u64);
+                    }
+                }
             }
-            drop(run);
-            seqs.extend(more);
+            seqs = items.into_iter().collect();
+        }
+        for seq in news {
+            tx.execute("UPDATE activity_marks SET unread = 0 WHERE seq = ?1 AND person = ?2 AND tree_id = ?3", params![seq as i64, person, tree_id])?;
         }
         // (A turn's end told again (`corrects`) is that turn's end: a mark put on the one
         // before, by an app that listed it before the second came, is put on the second too,
-        // and on one that corrects that. The second is its agent's next turn's end, so each
-        // marked is looked past once, by its key's index, in one statement.)
+        // and on one that corrects that; not made new where that one is archived. The second
+        // is its agent's next turn's end, so each marked is looked past once, by its key's
+        // index, in one statement.)
         {
             let mut again = tx.prepare_cached(
-                "SELECT c.seq FROM json_each(?1) j JOIN events h ON h.seq = j.value AND h.tree_id = ?2 AND h.act = 'idle'
+                "SELECT c.seq FROM json_each(?1) j CROSS JOIN events h ON h.seq = j.value AND h.tree_id = ?2 AND h.act = 'idle'
                  JOIN events c ON c.seq = (SELECT MIN(n.seq) FROM events n WHERE n.tree_id = h.tree_id AND n.act_key = h.act_key AND n.seq > h.seq AND n.act = 'idle')
-                 WHERE json_extract(c.payload_json, '$.corrects') = h.seq",
+                 WHERE json_extract(c.payload_json, '$.corrects') = h.seq
+                   AND (?4 OR NOT EXISTS (SELECT 1 FROM activity_marks m WHERE m.seq = c.seq AND m.person = ?3 AND m.archived = 1))",
             )?;
             let mut asked = seqs.clone();
+            let mut marked: HashSet<u64> = seqs.iter().copied().collect();
             while !asked.is_empty() {
-                let found: Vec<u64> = again.query_map(params![serde_json::to_string(&asked)?, tree_id], |r| r.get::<_, i64>(0).map(|s| s as u64))?.collect::<Result<_, _>>()?;
-                asked = found.into_iter().filter(|s| !seqs.contains(s)).collect();
+                let found: Vec<u64> =
+                    again.query_map(params![serde_json::to_string(&asked)?, tree_id, person, !anew || archived == Some(false)], |r| r.get::<_, i64>(0).map(|s| s as u64))?.collect::<Result<_, _>>()?;
+                asked = found.into_iter().filter(|s| marked.insert(*s)).collect();
                 seqs.extend(&asked);
             }
         }
         for seq in &seqs {
-            marked += tx.execute(
+            tx.execute(
                 "INSERT INTO activity_marks(seq, person, tree_id, seen_at, archived)
                  SELECT seq, ?2, tree_id, NULL, 0 FROM events WHERE seq = ?1 AND tree_id = ?3
                  ON CONFLICT(seq, person) DO NOTHING",
                 params![*seq as i64, person, tree_id],
             )?;
-            if let Some(seen) = seen {
-                tx.execute("UPDATE activity_marks SET seen_at = ?3 WHERE seq = ?1 AND person = ?2 AND tree_id = ?4", params![*seq as i64, person, seen.then_some(now), tree_id])?;
+            let seq = *seq as i64;
+            if unread == Some(false) {
+                tx.execute("UPDATE activity_marks SET unread = 0 WHERE seq = ?1 AND person = ?2 AND tree_id = ?3", params![seq, person, tree_id])?;
+            }
+            if unread == Some(true) {
+                tx.execute(
+                    "UPDATE activity_marks SET unread = 1, seen_at = NULL WHERE seq = ?1 AND person = ?2 AND tree_id = ?3 AND (SELECT act NOT IN ('people', 'message') OR act_key = 'reply:' || ?2 FROM events WHERE seq = ?1)",
+                    params![seq, person, tree_id],
+                )?;
+            }
+            if let Some(seen) = seen.filter(|_| unread != Some(true)) {
+                // (Seen as the person looks: not where they keep it unread. Unseen always.)
+                tx.execute(
+                    "UPDATE activity_marks SET seen_at = ?3 WHERE seq = ?1 AND person = ?2 AND tree_id = ?4 AND (?3 IS NULL OR unread = 0 OR seen_at IS NOT NULL)",
+                    params![seq, person, seen.then_some(now), tree_id],
+                )?;
+                if seen && unread.is_none() {
+                    Self::looked_at(tx, tree_id, person, seq as u64)?;
+                }
             }
             if let Some(archived) = archived {
-                tx.execute("UPDATE activity_marks SET archived = ?3 WHERE seq = ?1 AND person = ?2 AND tree_id = ?4", params![*seq as i64, person, archived as i64, tree_id])?;
+                tx.execute("UPDATE activity_marks SET archived = ?3 WHERE seq = ?1 AND person = ?2 AND tree_id = ?4", params![seq, person, archived as i64, tree_id])?;
             }
         }
-        Ok(marked)
+        Ok(seqs)
+    }
+
+    /// The pins whose changes are among events `seqs` of `tree_id`, by name.
+    pub fn pins_changed_in(&self, tree_id: &str, seqs: &[u64]) -> Result<Vec<String>, DbError> {
+        let c = self.read_conn();
+        let mut stmt = c.prepare_cached("SELECT DISTINCT e.act_key FROM json_each(?1) j CROSS JOIN events e ON e.seq = j.value AND e.tree_id = ?2 WHERE e.act = 'pin_changed'")?;
+        Ok(stmt.query_map(params![serde_json::to_string(seqs)?, tree_id], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Who has archived event `seq`.
+    pub fn archived_by(&self, seq: u64) -> Result<HashSet<String>, DbError> {
+        let c = self.read_conn();
+        let mut stmt = c.prepare_cached("SELECT person FROM activity_marks WHERE seq = ?1 AND archived = 1")?;
+        Ok(stmt.query_map(params![seq as i64], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// `person` looked at event `seq`: where they keep it unread it stays so, and says they did.
+    fn looked_at(c: &Connection, tree_id: &str, person: &str, seq: u64) -> Result<(), DbError> {
+        c.prepare_cached("UPDATE activity_marks SET unread = ?4 WHERE seq = ?1 AND person = ?2 AND tree_id = ?3 AND unread > 0 AND seen_at IS NULL")?
+            .execute(params![seq as i64, person, tree_id, LOOKED])?;
+        Ok(())
+    }
+
+    /// Event `seq`, a pin's changes just written, kept unread by each person who keeps the
+    /// changes before it in the same run so: a run is one item, marked on its newest. (Not by
+    /// one who has archived it since.) They haven't looked at it yet, but where they made it
+    /// themselves and had looked at what came before.
+    fn keep_pin_run_unread(c: &Connection, seq: u64) -> Result<(), DbError> {
+        c.prepare_cached(
+            "INSERT INTO activity_marks(seq, person, tree_id, seen_at, archived, unread)
+             SELECT e.seq, m.person, m.tree_id, NULL, 0, CASE WHEN e.handle IS NULL AND e.act_by IS m.person THEN m.unread ELSE 1 END FROM events e JOIN activity_marks m
+                 ON m.seq = (SELECT MAX(b.seq) FROM events b WHERE b.tree_id = e.tree_id AND b.act_key = e.act_key AND b.act = 'pin_changed' AND b.seq < e.seq AND b.seq >= COALESCE(e.act_from, e.seq))
+             WHERE e.seq = ?1 AND e.act = 'pin_changed' AND m.unread > 0 AND m.seen_at IS NULL
+             ON CONFLICT(seq, person) DO UPDATE SET unread = excluded.unread, seen_at = NULL WHERE archived = 0",
+        )?
+        .execute(params![seq as i64])?;
+        Ok(())
     }
 
     pub fn list_events_since(&self, tree_id: &str, since_seq: u64, kinds: &[EventKind], limit: usize) -> Result<Vec<ArmadaEvent>, DbError> {
@@ -2159,12 +3175,43 @@ impl Db {
         Ok(seq.unwrap_or(0) as u64)
     }
 
-    pub fn set_role_cursor(&self, tree_id: &str, role: &str, seq: u64) -> Result<(), DbError> {
+    /// An explicit acknowledgment can repair a cursor saved by an older
+    /// host before it checked the number. Retention can remove a project's
+    /// last event. Only a number outside the range SQLite has ever issued
+    /// for events is known to be unusable.
+    pub(super) fn acknowledge_watch(&self, tree_id: &str, role: &str, seq: u64) -> Result<bool, DbError> {
         let c = self.conn.lock().unwrap();
+        let (old, issued, last): (i64, i64, i64) = c.query_row(
+            "SELECT COALESCE((SELECT last_seq FROM cursors WHERE tree_id=?1 AND role=?2),0),
+                    COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0),
+                    COALESCE((SELECT MAX(seq) FROM events WHERE tree_id=?1),0)",
+            params![tree_id, role],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let valid = (0..=issued).contains(&old);
+        if valid && seq <= old as u64 {
+            return Ok(true);
+        }
+        if seq > last as u64 {
+            return Ok(false);
+        }
+        Self::record_cursor(&c, tree_id, role, seq, (!valid).then_some(old))?;
+        Ok(true)
+    }
+
+    pub fn set_role_cursor(&self, tree_id: &str, role: &str, seq: u64) -> Result<(), DbError> {
+        Self::record_cursor(&self.conn.lock().unwrap(), tree_id, role, seq, None)
+    }
+
+    // A replay or a watch that finishes late must not rewind another
+    // reader's acknowledgment. Only replace the broken value we read.
+    fn record_cursor(c: &Connection, tree_id: &str, role: &str, seq: u64, repair: Option<i64>) -> Result<(), DbError> {
+        let seq = i64::try_from(seq).map_err(|why| rusqlite::Error::ToSqlConversionFailure(Box::new(why)))?;
         c.execute(
             "INSERT INTO cursors(tree_id, role, last_seq, updated_at) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(tree_id, role) DO UPDATE SET last_seq=excluded.last_seq, updated_at=excluded.updated_at",
-            params![tree_id, role, seq as i64, now_ms()],
+             ON CONFLICT(tree_id, role) DO UPDATE SET last_seq=excluded.last_seq, updated_at=excluded.updated_at
+             WHERE (cursors.last_seq >= 0 AND cursors.last_seq < excluded.last_seq) OR cursors.last_seq = ?5",
+            params![tree_id, role, seq, now_ms(), repair],
         )?;
         Ok(())
     }
@@ -2191,32 +3238,51 @@ impl Db {
         given: Option<DeliveryRoad>,
         of: &EntryOf,
     ) -> Result<InboxItem, DbError> {
-        let c = self.conn.lock().unwrap();
-        let item = match &of.comment {
-            // (Both or neither, and before it can be given: an agent that took it at once
-            // left no word that it had, where the others' roads were still being tried. Neither
-            // where the comment has other words now, or none: those would reach the agent after
-            // the newer ones. Nor where the agent has gone since it was looked up: mail is
-            // kept by name, so the next agent of that name would get it.)
-            Some(CommentTo { comment, agent_id }) => {
-                let tx = write_tx(&c)?;
-                if agent_id_of(&tx, tree_id, handle)?.as_ref() != Some(agent_id) {
-                    return Err(DbError::AgentLeft);
-                }
-                let item = Self::add_entry_in(&tx, tree_id, handle, body, envelope, pinned, kind, given, of)?;
-                if !pin_board::put_receipt(&tx, *comment, handle, Some(&item.id), None)? {
-                    return Err(DbError::CommentChanged);
-                }
-                tx.commit()?;
-                item
+        Ok(self.add_entry_told(tree_id, handle, body, envelope, pinned, kind, given, of, &|_| Vec::new())?.0)
+    }
+
+    /// [`Db::add_entry_of`], with the events `told` makes of the entry: all are kept or none
+    /// is, and no road has the entry before its events are in the project's order. The events,
+    /// for the apps to be told of.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_entry_told(
+        &self,
+        tree_id: &str,
+        handle: &str,
+        body: &str,
+        envelope: &MessageEnvelope,
+        pinned: bool,
+        kind: InboxKind,
+        given: Option<DeliveryRoad>,
+        of: &EntryOf,
+        told: &dyn Fn(&InboxItem) -> Vec<NewEvent>,
+    ) -> Result<(InboxItem, Vec<ArmadaEvent>), DbError> {
+        let (item, events) = {
+            let c = self.conn.lock().unwrap();
+            let tx = write_tx(&c)?;
+            // (Mail is kept by name: the next agent of the name would get it.)
+            if let Some(agent_id) = &of.for_agent {
+                still_there(&tx, tree_id, handle, agent_id)?;
             }
-            None => Self::add_entry_in(&c, tree_id, handle, body, envelope, pinned, kind, given, of)?,
+            let item = Self::add_entry_in(&tx, tree_id, handle, body, envelope, pinned, kind, given, of)?;
+            // (Before it can be given: an agent that took it at once left no word that it had,
+            // where the others' roads were still being tried. Nothing where the comment has
+            // other words now, or none: those would reach the agent after the newer ones.)
+            if let Some(comment) = of.comment
+                && !pin_board::put_receipt(&tx, comment, handle, Some(&item.id), None)?
+            {
+                return Err(DbError::CommentChanged);
+            }
+            let events = told(&item).into_iter().map(|new| Self::write_new_event(&tx, new)).collect::<Result<Vec<_>, _>>()?;
+            tx.commit()?;
+            (item, events)
         };
+        events.iter().for_each(|ev| self.event_appended(ev));
         if pinned {
             *self.pinned_inbox.lock().unwrap_or_else(|e| e.into_inner()).entry((tree_id.to_owned(), handle.to_owned())).or_insert(0) += 1;
         }
         self.bump_inbox_gen();
-        Ok(item)
+        Ok((item, events))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2242,12 +3308,17 @@ impl Db {
             words_by: of.words_by.clone(),
             files: of.files.clone(),
             about: of.about.clone(),
+            reply_to: of.reply_to.clone(),
+            thread: of.thread.clone(),
+            asks_reply: of.asks_reply,
         };
+        let person = of.person(kind, envelope, pinned);
+        let owes = if of.asks_reply && person.is_some() { replies::OWES } else { 0 };
         // (Its place in the queue is its row's: entries made in one millisecond keep the
         // order they were made in, `ORDER BY created_at, rowid`.)
         c.execute(
-            "INSERT INTO inbox(id, tree_id, agent_handle, pinned, body, envelope_json, created_at, delivered_at, consumed_at, kind, via, reminder_of, after_compaction, words_by, files, about, from_bar, drain_notice)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO inbox(id, tree_id, agent_handle, pinned, body, envelope_json, created_at, delivered_at, consumed_at, kind, via, reminder_of, after_compaction, words_by, files, about, from_bar, drain_notice, reply_to, thread, asks_reply, owes, person, writer)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 item.id,
                 item.tree_id,
@@ -2265,7 +3336,13 @@ impl Db {
                 (!item.files.is_empty()).then(|| serde_json::to_string(&item.files)).transpose()?,
                 item.about,
                 of.from_bar,
-                of.drain_notice
+                of.drain_notice,
+                item.reply_to,
+                item.thread,
+                item.asks_reply,
+                owes,
+                person,
+                of.writer
             ],
         )?;
         Ok(item)
@@ -2322,6 +3399,9 @@ impl Db {
             [tree],
         )?;
         replace(&mut now);
+        if agent.manifest.cli == olo_armada_proto::CliKind::Claude && (now.manifest.cli != agent.manifest.cli || now.lineage.conversation_id != agent.lineage.conversation_id) {
+            tx.execute("DELETE FROM daemon_meta WHERE key = ?1", [clear_choice_key(&agent.agent_id)])?;
+        }
         now.updated_at = write_agent(&tx, &now, self.save_time())?;
         tx.commit()?;
         self.sync_standing_approval(tree, handle, &now.state);
@@ -2334,6 +3414,19 @@ impl Db {
     pub(super) fn handover_pending(&self, tree: &str, handle: &str) -> Result<bool, DbError> {
         let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(c.prepare_cached("SELECT 1 FROM inbox WHERE tree_id = ?1 AND agent_handle = ?2 AND kind = 'harness_handover' AND (delivered_at IS NULL OR handing = 1)")?.exists(params![tree, handle])?)
+    }
+
+    pub(super) fn return_stopped_handover(&self, tree: &str, handle: &str, id: &str) -> Result<(), DbError> {
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if c.execute(
+            "UPDATE inbox SET delivered_at = NULL, via = NULL, handing = 0
+             WHERE tree_id = ?1 AND agent_handle = ?2 AND id = ?3 AND via = ?4 AND kind = 'harness_handover' AND handing = 1",
+            params![tree, handle, id, DeliveryRoad::Typed.as_str()],
+        )? != 0
+        {
+            self.bump_inbox_gen();
+        }
+        Ok(())
     }
 
     /// Record a road that passed over the queue without marking any message as given.
@@ -2416,9 +3509,11 @@ impl Db {
     }
 
     /// Entries a road took known given ([`Self::take_kept`]): no longer put back by a daemon
-    /// that starts after this one ends. The receipts of the pins' comments among them say so from
-    /// now on: returns the pins those are on, and the number as of which their threads say it
-    /// ([`Db::pin_threads`]: one read under a later number does too).
+    /// that starts after this one ends. A reminder of messages without a reply counts as given
+    /// for those it names in the same transaction: kept apart, a daemon that ended between the
+    /// two left them owed a reply for good. The receipts of the pins' comments among them say so
+    /// from now on: returns the pins those are on, and the number as of which their threads say
+    /// it ([`Db::pin_threads`]: one read under a later number does too).
     pub fn confirm_given(&self, ids: &[String]) -> Result<(u64, BTreeSet<String>), DbError> {
         let mut pins = BTreeSet::new();
         if ids.is_empty() {
@@ -2430,6 +3525,7 @@ impl Db {
         let now = now_ms();
         for id in ids {
             stmt.execute(params![id])?;
+            replies::reminder_given(&tx, id)?;
             pin_board::receipt_given(&tx, id, now, &mut pins)?;
         }
         drop(stmt);
@@ -2587,7 +3683,7 @@ impl Db {
             let c = self.read_conn();
             c.query_row("SELECT record_json FROM jobs WHERE job_id = ?1", params![job_id], |r| r.get(0)).optional()?
         };
-        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
 
     pub fn list_inbox(&self, tree_id: &str, handle: &str, pinned_only: bool) -> Result<Vec<InboxItem>, DbError> {
@@ -2831,8 +3927,10 @@ impl Db {
     pub fn list_pins(&self, tree_id: &str) -> Result<Vec<olo_armada_proto::PinInfo>, DbError> {
         let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = c.prepare("SELECT pin_json FROM pins WHERE tree_id = ?1 ORDER BY created_at DESC, name")?;
-        let rows = stmt.query_map(params![tree_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        let mut pins: Vec<olo_armada_proto::PinInfo> = rows.iter().filter_map(|json| serde_json::from_str(json).ok()).collect();
+        let mut pins = Vec::new();
+        for row in stmt.query_map(params![tree_id], |r| r.get::<_, String>(0))? {
+            pins.push(serde_json::from_str(&row?)?);
+        }
         pin_board::fill(&c, tree_id, None, &mut pins)?;
         Ok(pins)
     }
@@ -2858,7 +3956,7 @@ impl Db {
         let mut stmt = c.prepare("SELECT pin_json FROM pins WHERE tree_id = ?1 AND name = ?2")?;
         let mut rows = stmt.query_map(params![tree_id, name], |r| r.get::<_, String>(0))?;
         let mut pin: Option<olo_armada_proto::PinInfo> = match rows.next() {
-            Some(json) => serde_json::from_str(&json?).ok(),
+            Some(json) => Some(serde_json::from_str(&json?)?),
             None => None,
         };
         if let Some(pin) = pin.as_mut() {
@@ -3314,20 +4412,14 @@ impl Db {
         Ok(QueuedNotification { id, ts, tree_id: tree_id.to_owned(), handle: handle.map(str::to_owned), title: title.to_owned(), body: body.to_owned(), urgent })
     }
 
+    pub(crate) fn notice_batch(&self) -> NoticeBatch<'_> {
+        NoticeBatch { db: self, user: String::new(), ids: Vec::new() }
+    }
+
     pub fn drain_notifications(&self, user_handle: &str) -> Result<Vec<QueuedNotification>, DbError> {
-        let c = self.conn.lock().unwrap();
-        let tx = write_tx(&c)?;
-        let items = {
-            let mut stmt = tx.prepare_cached("SELECT id, ts, tree_id, handle, title, body, urgent FROM notifications WHERE user_handle = ?1 AND delivered = 0 ORDER BY id ASC LIMIT 200")?;
-            stmt.query_map(params![user_handle], |r| {
-                Ok(QueuedNotification { id: r.get::<_, i64>(0)? as u64, ts: r.get(1)?, tree_id: r.get(2)?, handle: r.get(3)?, title: r.get(4)?, body: r.get(5)?, urgent: r.get::<_, i64>(6)? != 0 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        if let Some(last) = items.last() {
-            tx.execute("UPDATE notifications SET delivered = 1 WHERE user_handle = ?1 AND delivered = 0 AND id <= ?2", params![user_handle, last.id as i64])?;
-        }
-        tx.commit()?;
+        let mut batch = self.notice_batch();
+        let items = batch.reserve(user_handle)?;
+        batch.delivered()?;
         Ok(items)
     }
 
@@ -3617,15 +4709,102 @@ impl Db {
     /// (their Activity marks with them), the notifications given, and the messages given
     /// (their sender's words, kept since ARMADA-HOST-1 D as a queue: given ones were never
     /// taken away). Never a message not yet given, nor a reminder (a pinned entry: a standing
-    /// instruction, given again after each compaction). How many of each: events,
-    /// notifications, messages.
+    /// instruction, given again after each compaction). What a removed agent left goes with its
+    /// events, given or not. How many of each: events, notifications, messages.
     pub fn purge_retention(&self, tree_id: &str, cutoff: i64) -> Result<(usize, usize, usize), DbError> {
+        let mut events = Ok(0);
+        let mut take = || {
+            events = self.purge_events(tree_id, cutoff);
+            matches!(events, Ok(gone) if gone > 0)
+        };
+        match self.retention.get() {
+            Some(within) => within(tree_id, &mut take),
+            None => _ = take(),
+        }
+        let events = events?;
         let c = self.conn.lock().unwrap();
-        let events = c.execute("DELETE FROM events WHERE tree_id = ?1 AND ts < ?2", params![tree_id, cutoff])?;
         let notices = c.execute("DELETE FROM notifications WHERE tree_id = ?1 AND delivered = 1 AND ts < ?2", params![tree_id, cutoff])?;
         let messages = c.execute("DELETE FROM inbox WHERE tree_id = ?1 AND pinned = 0 AND delivered_at IS NOT NULL AND delivered_at < ?2", params![tree_id, cutoff])?;
-        Ok((events, notices, messages))
+        c.execute("DELETE FROM replies WHERE tree_id = ?1 AND created_at < ?2", params![tree_id, cutoff])?;
+        let left = replies::purge_left(&c, tree_id, cutoff)?;
+        Ok((events, notices, messages + left))
     }
+
+    /// Its events. Where the host's clock was set back between a pin's changes, a later one goes
+    /// before an earlier one does. The earlier is then the newest of their row, and has the marks
+    /// people put on it. And while a change from before a pin was last made or removed stays, so
+    /// does the event that says that: without it, the pin's next changes would be on the row of an
+    /// earlier pin by its name.
+    fn purge_events(&self, tree_id: &str, cutoff: i64) -> Result<usize, DbError> {
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = write_tx(&c)?;
+        {
+            // (Each run of changes with one that goes: the newest that does, and the newest
+            // before that which stays. `+ts`: found by the pin, never through all the tree's.)
+            let mut runs = tx.prepare_cached(
+                "SELECT g.act_key, g.first, g.newest, (SELECT MAX(e.seq) FROM events e WHERE e.tree_id = ?1 AND e.act_key = g.act_key AND e.act = 'pin_changed' AND e.seq BETWEEN g.first AND g.newest AND +e.ts >= ?2)
+                 FROM (SELECT act_key, COALESCE(act_from, seq) AS first, MAX(seq) AS newest FROM events WHERE tree_id = ?1 AND ts < ?2 AND act = 'pin_changed' GROUP BY 1, 2) g",
+            )?;
+            // (Each mark in its turn, the newest last: seen up to it, archived or kept unread as
+            // it says.)
+            let mut marks = tx.prepare_cached(
+                "INSERT INTO activity_marks(seq, person, tree_id, seen_at, archived, unread)
+                 SELECT ?3, m.person, m.tree_id, m.seen_at, m.archived, m.unread FROM events e JOIN activity_marks m ON m.seq = e.seq
+                 WHERE e.tree_id = ?1 AND e.act_key = ?2 AND e.act = 'pin_changed' AND e.seq > ?3 AND e.seq <= ?4 ORDER BY e.seq
+                 ON CONFLICT(seq, person) DO UPDATE SET seen_at = CASE WHEN excluded.unread = 0 THEN COALESCE(excluded.seen_at, seen_at) END,
+                     archived = excluded.archived, unread = excluded.unread",
+            )?;
+            let runs = runs.query_map(params![tree_id, cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<Vec<(String, i64, i64, Option<i64>)>, _>>()?;
+            for (pin, first, goes, stays) in runs {
+                if let Some(stays) = stays {
+                    marks.execute(params![tree_id, pin, stays, goes])?;
+                    recount_after_gap(&tx, tree_id, &pin, first, goes, cutoff)?;
+                }
+            }
+        }
+        let events = tx.execute(
+            "DELETE FROM events WHERE tree_id = ?1 AND ts < ?2 AND NOT (act IS 'pin'
+                 AND seq = (SELECT MAX(p.seq) FROM events p WHERE p.tree_id = ?1 AND p.act_key = events.act_key AND p.act = 'pin')
+                 AND EXISTS (SELECT 1 FROM events e WHERE e.tree_id = ?1 AND e.act_key = events.act_key AND e.act = 'pin_changed' AND e.seq < events.seq AND +e.ts >= ?2))",
+            params![tree_id, cutoff],
+        )?;
+        tx.commit()?;
+        if events > 0 {
+            self.forget_older(0, |tree, _| tree == tree_id);
+        }
+        Ok(events)
+    }
+}
+
+/// Only a clock rollback can expire a change after an earlier one survives.
+/// Recount the surviving changes after the first such gap. The prefix still
+/// has its original counts, which pin_run uses to subtract earlier expirations.
+fn recount_after_gap(c: &Connection, tree: &str, pin: &str, first: i64, last_expired: i64, cutoff: i64) -> rusqlite::Result<()> {
+    let mut at: i64 = c
+        .prepare_cached(
+            "SELECT MIN(seq) FROM events WHERE tree_id = ?1 AND act_key = ?2 AND act = 'pin_changed' AND +ts < ?5 AND seq <= ?4
+         AND seq > (SELECT MIN(seq) FROM events WHERE tree_id = ?1 AND act_key = ?2 AND act = 'pin_changed' AND seq BETWEEN ?3 AND ?4 AND +ts >= ?5)",
+        )?
+        .query_row(params![tree, pin, first, last_expired, cutoff], |r| r.get(0))?;
+    let mut before = run_before(c, tree, pin, at)?;
+    let mut next = c.prepare_cached(
+        "SELECT seq, COALESCE(act_from, seq), handle, payload_json FROM events WHERE tree_id = ?1 AND act_key = ?2
+         AND act = 'pin_changed' AND seq > ?3 AND +ts >= ?4 ORDER BY seq LIMIT 1",
+    )?;
+    let mut update = c.prepare_cached("UPDATE events SET act_n = ?2, act_by_from = ?3 WHERE seq = ?1")?;
+    loop {
+        let row = next.query_row(params![tree, pin, at, cutoff], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))).optional()?;
+        let Some((seq, run, handle, payload)) = row else { break };
+        if run != first {
+            break;
+        }
+        let payload = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
+        let after = run_after(before.as_ref(), handle.as_deref(), &payload);
+        update.execute(params![seq, after.n, after.by_from])?;
+        before = Some(RunStands { change: true, n: after.n, from: first, by: after.by, by_from: after.by_from.unwrap_or(seq) });
+        at = seq;
+    }
+    Ok(())
 }
 
 /// The meta key that says the update making every project's Vault its agents' was made.
@@ -3720,6 +4899,11 @@ fn raw_read_agent(c: &Connection, tree_id: &str, handle: &str) -> Result<RawAgen
 
 fn agent_id_of(c: &Connection, tree_id: &str, handle: &str) -> Result<Option<String>, DbError> {
     Ok(c.query_row("SELECT agent_id FROM agents WHERE tree_id = ?1 AND handle = ?2 AND pruned = 0", params![tree_id, handle], |r| r.get(0)).optional()?)
+}
+
+/// Refused where the agent now named `handle` in `tree_id` isn't `agent_id`, or none is.
+fn still_there(c: &Connection, tree_id: &str, handle: &str, agent_id: &str) -> Result<(), DbError> {
+    if agent_id_of(c, tree_id, handle)?.as_deref() == Some(agent_id) { Ok(()) } else { Err(DbError::AgentLeft) }
 }
 
 fn raw_agents_on(c: &Connection, tree_id: Option<&str>) -> Result<Vec<RawAgentRow>, DbError> {
@@ -3828,10 +5012,22 @@ fn write_agent(c: &Connection, agent: &StoredAgent, now: i64) -> Result<i64, DbE
 /// a person removes it.)
 fn forget_agent(tx: &rusqlite::Transaction<'_>, tree_id: &str, handle: &str) -> Result<usize, DbError> {
     let now = now_ms();
-    let n = tx.execute("DELETE FROM agents WHERE tree_id = ?1 AND handle = ?2", params![tree_id, handle])?;
+    let removed = tx.query_row("DELETE FROM agents WHERE tree_id = ?1 AND handle = ?2 RETURNING agent_id", params![tree_id, handle], |r| r.get::<_, String>(0)).optional()?;
+    // The source runs as its owner. Never leave a command for a
+    // replacement agent if a pin can't be read or updated.
+    if let Some(id) = &removed {
+        tx.execute("DELETE FROM daemon_meta WHERE key = ?1", [clear_choice_key(id)])?;
+        pin_board::agent_left(tx, tree_id, id)?;
+        tx.execute(
+            "UPDATE pins SET pin_json = json_remove(pin_json, '$.source', '$.source_state')
+             WHERE tree_id = ?1 AND json_extract(pin_json, '$.source.set_by') = ?2",
+            params![tree_id, handle],
+        )?;
+    }
     // (Its mail goes with it: kept by the name, a message queued while it was stopped was
-    // the next one's of that name, a person's terminal's too, and typed into its shell.)
-    tx.execute("DELETE FROM inbox WHERE tree_id = ?1 AND agent_handle = ?2", params![tree_id, handle])?;
+    // the next one's of that name, a person's terminal's too, and typed into its shell. What
+    // of it is a message, or a reply of its own, stays in Activity, no agent's.)
+    replies::leave_messages(tx, tree_id, handle)?;
     // (Its asks for the person with a pin go with it: kept by the name, a new agent of
     // that name was refused its first asks for the old one's.)
     tx.execute("DELETE FROM daemon_meta WHERE key = ?1", params![pin_asks_key(tree_id, handle)])?;
@@ -3843,7 +5039,7 @@ fn forget_agent(tx: &rusqlite::Transaction<'_>, tree_id: &str, handle: &str) -> 
         tree.owner_role_handle = None;
         tx.execute("UPDATE trees SET manifest_json = ?2, updated_at = ?3 WHERE tree_id = ?1", params![tree_id, serde_json::to_string(&tree)?, now])?;
     }
-    Ok(n)
+    Ok(usize::from(removed.is_some()))
 }
 
 /// The jobs of tree `tree_id` that `handle` asked for ([`JobRecord::requested_by`]).
@@ -3910,17 +5106,51 @@ pub struct EntryOf {
     /// Which message bar sent this entry (`"agent"`, `"status"`, `"pins"`, `"pin_press"`, or
     /// none for CLI/agent messages), for [`Db::list_message_history`].
     pub from_bar: Option<String>,
-    /// The comment on a pin it carries: its receipt is kept with it.
-    pub comment: Option<CommentTo>,
+    /// The comment on a pin it carries, by its id and revision: its receipt is kept with it.
+    pub comment: Option<(u64, u64)>,
+    /// The agent it is for, by its id: kept only while that agent is there
+    /// ([`DbError::AgentLeft`]).
+    pub for_agent: Option<String>,
+    /// The id of the agent that wrote it, and the person who did as Activity knows them: from
+    /// who asked, never read again from a name.
+    pub writer: Option<String>,
+    pub person: Option<String>,
+    /// The message it answers, and the one its conversation began with.
+    pub reply_to: Option<String>,
+    pub thread: Option<String>,
+    /// Its sender expects an answer (`InboxItem::asks_reply`).
+    pub asks_reply: bool,
 }
 
-/// A pin's comment as an entry carries it to an agent.
+impl EntryOf {
+    /// The person whose message an entry of `kind` from `envelope` is; none where it is an
+    /// agent's, a press or a comment on a pin (which have answers of their own), a reminder
+    /// or the daemon's own notice.
+    fn person<'a>(&'a self, kind: InboxKind, envelope: &'a MessageEnvelope, pinned: bool) -> Option<&'a str> {
+        let MessageEnvelope::Human { user, .. } = envelope else { return None };
+        let message = kind == InboxKind::Message && !pinned && !self.drain_notice && self.account_notice.is_none() && self.screen_reload_notice.is_none();
+        (message && !matches!(self.from_bar.as_deref(), Some(PIN_PRESS_FROM_BAR | "pin_comment"))).then(|| self.person.as_deref().unwrap_or(&user.handle))
+    }
+}
+
+/// An event about to be written with what it says ([`Db::add_entry_told`]).
 #[derive(Clone, Debug)]
-pub struct CommentTo {
-    /// Its id, and at which revision.
-    pub comment: (u64, u64),
-    /// The agent it is for ([`StoredAgent::agent_id`]).
-    pub agent_id: String,
+pub struct NewEvent {
+    pub tree_id: String,
+    pub agent_id: Option<String>,
+    pub handle: Option<String>,
+    pub kind: EventKind,
+    pub summary: String,
+    pub payload: serde_json::Value,
+    pub last_message: Option<String>,
+}
+
+impl NewEvent {
+    /// One of agent `ag`, in its project.
+    pub fn of(ag: &StoredAgent, kind: EventKind, summary: String, payload: serde_json::Value, last_message: Option<String>) -> NewEvent {
+        let m = &ag.manifest;
+        NewEvent { tree_id: m.tree_id.clone(), agent_id: Some(ag.agent_id.clone()), handle: Some(m.handle.clone()), kind, summary, payload, last_message }
+    }
 }
 
 /// The board's columns as [`board_row`] reads them.
@@ -3943,7 +5173,7 @@ fn board_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BoardEntry> {
 }
 
 /// The inbox's columns as [`inbox_row`] reads them.
-const INBOX_COLUMNS: &str = "id, tree_id, agent_handle, pinned, body, envelope_json, created_at, delivered_at, consumed_at, last_given_at, edited_at, kind, via, reminder_of, after_compaction, words_by, files, about, kept_because";
+const INBOX_COLUMNS: &str = "id, tree_id, agent_handle, pinned, body, envelope_json, created_at, delivered_at, consumed_at, last_given_at, edited_at, kind, via, reminder_of, after_compaction, words_by, files, about, kept_because, reply_to, thread, asks_reply";
 
 fn read_inbox(c: &Connection, tree: &str, handle: &str, pinned_only: bool) -> Result<Vec<InboxItem>, DbError> {
     let sql = if pinned_only {
@@ -3983,13 +5213,14 @@ fn inbox_kind_str(kind: InboxKind) -> &'static str {
         InboxKind::AgentScreenStalled => "agent_screen_stalled",
         InboxKind::AgentQuestion => "agent_question",
         InboxKind::Elevation => "elevation",
+        InboxKind::ReplyUnanswered => "reply_unanswered",
     }
 }
 
 fn init_schema(c: &Connection) -> Result<(), rusqlite::Error> {
     init_tables(c)?;
     // (Agent Pins' board and comments, kept beside the pins: a store from before has none.)
-    c.execute_batch(pin_board::SCHEMA)?;
+    pin_board::init(c)?;
     // An empty project key has always meant every project. Keep the original
     // IDs, revisions and copy records until the skill files are safe.
     if c.prepare("SELECT 1 FROM integrations LIMIT 1")?.exists([])? {
@@ -4052,6 +5283,7 @@ fn init_schema(c: &Connection) -> Result<(), rusqlite::Error> {
     if !has("kept_because")? {
         c.execute_batch("ALTER TABLE inbox ADD COLUMN kept_because TEXT")?;
     }
+    replies::init(c)?;
     c.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_inbox_agent_created ON inbox(tree_id, agent_handle, created_at DESC) WHERE kind = 'message';
          CREATE INDEX IF NOT EXISTS idx_inbox_tree_created ON inbox(tree_id, created_at DESC) WHERE kind = 'message';
@@ -4081,6 +5313,26 @@ fn init_schema(c: &Connection) -> Result<(), rusqlite::Error> {
     } else if !c.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'act_by'")?.exists([])? {
         // (A database a build of this before `act_by` made: its runs said by no one alone.)
         c.execute_batch("ALTER TABLE events ADD COLUMN act_by TEXT; ALTER TABLE events ADD COLUMN act_by_from INTEGER;")?;
+    }
+    // (Which agent wrote the message an event says, by its id: `replies::message_said`.)
+    if !c.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'act_by_id'")?.exists([])? {
+        c.execute_batch("ALTER TABLE events ADD COLUMN act_by_id TEXT")?;
+    }
+    // An unlisted event can have a null classification even when the
+    // writer checked it. Only a writer that omits the new column needs a
+    // later pass. On installation, check the existing history once in the
+    // background. The first sequence is an index lookup.
+    if !c.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'act_checked'")?.exists([])? {
+        let tx = write_tx(c)?;
+        tx.execute_batch(&format!(
+            "ALTER TABLE events ADD COLUMN act_checked INTEGER;
+             CREATE TRIGGER activity_late AFTER INSERT ON events WHEN NEW.act_checked IS NULL
+             BEGIN
+                 INSERT OR IGNORE INTO daemon_meta(key, value) VALUES('{FILL_LATE}', NEW.seq);
+             END;
+             INSERT OR IGNORE INTO daemon_meta(key, value) SELECT '{FILL_LATE}', seq FROM events ORDER BY seq LIMIT 1;"
+        ))?;
+        tx.commit()?;
     }
     // (Who changed a Status Board entry, a person or not, and how the host knew them:
     // ARMADA-HOST-7 part 2. An entry not changed since is said by no one's word.)
@@ -4115,6 +5367,18 @@ fn init_schema(c: &Connection) -> Result<(), rusqlite::Error> {
         "CREATE INDEX IF NOT EXISTS idx_jobs_archived ON jobs(tree_id, updated_at) WHERE {JOB_ARCHIVED};
          CREATE INDEX IF NOT EXISTS idx_jobs_not_archived ON jobs(tree_id, updated_at) WHERE {JOB_NOT_ARCHIVED};"
     ))?;
+    // (An Activity item a person keeps unread till they read it, #191: a column of its own,
+    // which a build from before neither reads nor writes. A seen mark it puts on one says
+    // the person has read it: `ACT_COLS`.)
+    if !c.prepare("SELECT 1 FROM pragma_table_info('activity_marks') WHERE name = 'unread'")?.exists([])? {
+        c.execute_batch("ALTER TABLE activity_marks ADD COLUMN unread INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // (What a person keeps unread, or archived, past a list's reach: a few of their marks,
+    // found without reading the rest.)
+    c.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_activity_marks_kept ON activity_marks(tree_id, person, seq) WHERE unread > 0;
+         CREATE INDEX IF NOT EXISTS idx_activity_marks_archived ON activity_marks(tree_id, person, seq) WHERE archived = 1;",
+    )?;
     // (What waits keep, after Activity's step (ARMADA-HOST-5 after 2 B). Its index of each
     // agent's events is made once, at the first start after an update: 1.2 s on 1.35M
     // events, measured on a database of this host's size; 0.05 ms at a start after.)
@@ -4169,7 +5433,8 @@ fn fill_candidates() -> String {
         .map(|kind| format!("'{}'", k(kind)))
         .collect();
     format!(
-        "SELECT seq, tree_id, handle, kind, payload_json, ts FROM events WHERE seq BETWEEN ?1 AND ?2 AND (kind IN ({}) OR (kind = '{}' AND payload_json LIKE '%quota_exhausted%') OR (kind = '{}' AND payload_json LIKE '%failed%') OR (kind IN ({}) AND payload_json LIKE '%\"by_person\"%')) ORDER BY seq",
+        "SELECT seq, tree_id, handle, kind, payload_json, ts, act IS NOT NULL FROM events
+         WHERE seq BETWEEN ?1 AND ?2 AND (act IN ('pin', 'pin_changed') OR (act IS NULL AND (kind IN ({}) OR (kind = '{}' AND payload_json LIKE '%quota_exhausted%') OR (kind = '{}' AND payload_json LIKE '%failed%') OR (kind IN ({}) AND payload_json LIKE '%\"by_person\"%')))) ORDER BY seq",
         plain.join(", "),
         k(EventKind::StateChanged),
         k(EventKind::JobFinished),
@@ -4186,8 +5451,9 @@ fn run_before(c: &Connection, tree: &str, name: &str, seq: i64) -> rusqlite::Res
 
 /// Events `lo` to `hi` of an older database made what they are to Activity, by
 /// [`activity_of`] as a new one's are; a pin's changes counted into their runs, and what a
-/// person did themselves marked seen. A terminal's end is no failure: an older database says
-/// no terminal on the event, its agent's record does.
+/// person did themselves marked seen; a message knows its event, as a new one does. A
+/// terminal's end is no failure: an older database says no terminal on the event, its agent's
+/// record does.
 fn fill_batch(c: &Connection, state: &mut FillState, lo: i64, hi: i64) -> rusqlite::Result<()> {
     if state.terminals.is_none() {
         let terminals = c
@@ -4196,11 +5462,17 @@ fn fill_batch(c: &Connection, state: &mut FillState, lo: i64, hi: i64) -> rusqli
             .collect::<Result<_, _>>()?;
         state.terminals = Some(terminals);
     }
-    type Raw = (i64, String, Option<String>, String, String, i64);
-    let rows: Vec<Raw> = c.prepare_cached(&fill_candidates())?.query_map(params![lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?;
-    let mut write = c.prepare_cached("UPDATE events SET act = ?2, act_key = ?3, act_n = ?4, act_from = ?5, act_by = ?6, act_by_from = ?7 WHERE seq = ?1")?;
+    type Raw = (i64, String, Option<String>, String, String, i64, bool);
+    let rows: Vec<Raw> =
+        c.prepare_cached(&fill_candidates())?.query_map(params![lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?;
+    // A recovered pin change can extend a later run. Keep existing marks,
+    // including an explicit decision to leave one's own update unread.
+    let mut write = c.prepare_cached(
+        "UPDATE events SET act = ?2, act_key = ?3, act_n = ?4, act_from = ?5, act_by = ?6, act_by_from = ?7
+        WHERE seq = ?1 AND (act IS NULL OR act_n IS NOT ?4 OR act_from IS NOT ?5 OR act_by IS NOT ?6 OR act_by_from IS NOT ?7)",
+    )?;
     let mut seen = c.prepare_cached("INSERT OR IGNORE INTO activity_marks(seq, person, tree_id, seen_at, archived) VALUES(?1, ?2, ?3, ?4, 0)")?;
-    for (seq, tree, handle, kind, payload, ts) in rows {
+    for (seq, tree, handle, kind, payload, ts, classified) in rows {
         let Ok(kind) = serde_json::from_str::<EventKind>(&kind) else { continue };
         let payload: serde_json::Value = serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null);
         if kind == EventKind::AgentExited && handle.as_ref().is_some_and(|h| state.terminals.as_ref().is_some_and(|t| t.contains(&(tree.clone(), h.clone())))) {
@@ -4226,6 +5498,11 @@ fn fill_batch(c: &Connection, state: &mut FillState, lo: i64, hi: i64) -> rusqli
         };
         let (n, from, by, by_from) = after.map_or((None, None, None, None), |a| (Some(a.n), a.from, a.by, a.by_from));
         write.execute(params![seq, act, key, n, from, by, by_from])?;
+        if classified {
+            continue;
+        }
+        // (A person's: those between agents are read after, `Db::fill_messages_step`.)
+        replies::message_said(c, seq, &tree, None, kind, &payload)?;
         if let Some(person) = payload.get("by_person").and_then(|v| v.as_str()).filter(|p| !p.is_empty())
             && payload.get("by_others_too").and_then(|v| v.as_bool()) != Some(true)
         {
@@ -4267,6 +5544,21 @@ impl BoardBy<'_> {
 /// apart: a pin's run is read by pin, a turn's end by agent; a person's doings, ARMADA-HOST-7).
 pub const LISTED: &str = "('file', 'pin', 'wants', 'agent', 'job', 'people')";
 
+/// File and pin events name their agent directly. Older sent files
+/// can also identify the sender by the delivery. Jobs keep the
+/// requester's ID in their Activity column, including job events
+/// that only Watch shows (no Activity category).
+const ACTIVITY_WRITER: &str = "CASE
+    WHEN e.act = 'job' OR e.act IS NULL THEN COALESCE(e.agent_id, e.act_by)
+    WHEN e.act = 'file' THEN COALESCE(e.agent_id, (
+        SELECT CASE WHEN json_valid(d.delivery_json) THEN json_extract(d.delivery_json, '$.from_agent_id') END
+        FROM deliveries d WHERE d.tree_id = e.tree_id AND d.item_id = e.act_key))
+    WHEN e.act IN ('pin','pin_changed') OR (e.act = 'wants' AND e.act_key GLOB 'pin-ask:*') THEN e.agent_id END";
+
+/// Of an approval, a question or a decision asked again, its newest asking alone, as a list
+/// has it: as SQL, of an event `e`.
+const NEWEST_ASKING: &str = "(e.act <> 'wants' OR e.seq = (SELECT MAX(n.seq) FROM events n WHERE n.tree_id = e.tree_id AND n.act_key = e.act_key AND n.act = 'wants'))";
+
 /// An event as a tree's Activity first reads it, before its words: where and whose it is,
 /// what it is to Activity and about, and the asking person's marks on it.
 #[derive(Clone, Debug)]
@@ -4278,9 +5570,21 @@ pub struct ActRow {
     pub key: String,
     pub seen: bool,
     pub archived: bool,
+    /// The person keeps it unread ([`Db::mark_activity`]'s `unread`).
+    pub kept_unread: bool,
+    /// They have looked at it since ([`LOOKED`]).
+    pub looked: bool,
+    /// Of a message between agents ([`act::MESSAGE`]): who wrote it.
+    pub sender: Option<String>,
 }
 
+/// What [`act_row`] reads, of an event `e` and the person's marks on it `m`. Kept unread
+/// where it is marked so and no seen mark was put on it since (an older build's, which
+/// knows no such mark, says the person has read it).
+const ACT_COLS: &str = "e.seq, e.ts, e.handle, e.act, e.act_key, m.seen_at IS NOT NULL, COALESCE(m.archived, 0), CASE WHEN m.seen_at IS NULL THEN COALESCE(m.unread, 0) ELSE 0 END";
+
 fn act_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActRow> {
+    let unread = r.get::<_, i64>(7)?;
     Ok(ActRow {
         seq: r.get::<_, i64>(0)? as u64,
         ts: r.get(1)?,
@@ -4289,21 +5593,71 @@ fn act_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActRow> {
         key: r.get(4)?,
         seen: r.get::<_, i64>(5)? != 0,
         archived: r.get::<_, i64>(6)? != 0,
+        kept_unread: unread != 0,
+        looked: unread == LOOKED,
+        sender: None,
     })
 }
+
+/// Who wrote a message between agents, by its event's `payload`: its handle, or
+/// `TREE/HANDLE` where it is another project's than `tree_id`.
+pub(crate) fn message_sender(tree_id: &str, payload: &serde_json::Value) -> Option<String> {
+    match serde_json::from_value(payload.get("envelope")?.clone()).ok()? {
+        MessageEnvelope::Peer { sender_agent, sender_tree, .. } if sender_tree == tree_id => Some(sender_agent),
+        MessageEnvelope::Peer { sender_agent, sender_tree, .. } => Some(format!("{sender_tree}/{sender_agent}")),
+        MessageEnvelope::Relayed { via_agent, .. } => Some(via_agent),
+        MessageEnvelope::Human { .. } => None,
+    }
+}
+
+/// Which of the events of an Activity a search goes through ([`Db::activity_find_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindIn {
+    /// Those a list reaches ([`LISTED`]).
+    Listed,
+    /// The messages between agents.
+    AgentsMessages,
+}
+
+impl FindIn {
+    /// As a condition on events `e`.
+    fn sql(self) -> String {
+        match self {
+            FindIn::Listed => format!("e.act IN {LISTED}"),
+            FindIn::AgentsMessages => format!("e.act_key = '{}'", act::AGENTS_MESSAGES),
+        }
+    }
+}
+
+/// What [`Db::count_activity_older`] counts an event `e` as: its act, a person's message and
+/// a reply to a person each apart from the rest of what people did.
+fn counted_as() -> String {
+    format!(
+        "CASE WHEN e.act = 'people' AND e.act_key = '{}' THEN '{COUNT_WROTE}' WHEN e.act = 'people' AND substr(e.act_key, 1, {}) = '{}' THEN '{COUNT_REPLIED}' ELSE e.act END",
+        act::PERSONS_MESSAGE,
+        act::REPLY_TO.len(),
+        act::REPLY_TO
+    )
+}
+
+/// A person's message to an agent, and an agent's reply to a person, in [`ActCounts`].
+pub const COUNT_WROTE: &str = "wrote";
+pub const COUNT_REPLIED: &str = "replied";
 
 /// A pin's changes in a row ([`Db::pin_run`]).
 #[derive(Clone, Debug)]
 pub struct PinRun {
     /// The newest, with the person's marks.
     pub head: ActRow,
+    /// The person who made the newest, where one did.
+    pub by_person: Option<String>,
     /// Changes in the run, and where it began.
     pub total: u64,
     pub from: u64,
     /// Who made the newest of them alone, and from which on (each of those theirs alone).
     pub by: Option<String>,
     pub by_from: u64,
-    /// The number of the newest ([`Db::pin_number`]). None where an older build wrote it.
+    /// The number of the newest ([`Db::pin_numbers`]). None where an older build wrote it.
     pub to: Option<u64>,
     /// Of them, those after the newest the person has seen, and the first of those.
     pub unseen: u64,
@@ -4322,6 +5676,7 @@ pub struct AgentNow {
     pub last_message: Option<String>,
     /// When its conversation was marked unsure, while it is (ARMADA-HOST-20).
     pub unsure_at_ms: Option<i64>,
+    pub unsure_reported: Option<String>,
 }
 
 fn init_tables(c: &Connection) -> Result<(), rusqlite::Error> {
@@ -4578,6 +5933,9 @@ fn inbox_row(r: &rusqlite::Row<'_>, unreadable: impl FnOnce() -> MessageEnvelope
         words_by: words_by.and_then(|w| serde_json::from_str(&w).ok()),
         files: files.and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default(),
         about: r.get(17)?,
+        reply_to: r.get(19)?,
+        thread: r.get(20)?,
+        asks_reply: r.get(21)?,
     })
 }
 
@@ -4737,6 +6095,60 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// Looking at a pin or identifying the writer of its change should cost
+    /// the same with a long unrelated history in the same project.
+    #[test]
+    fn a_pin_mark_and_its_writer_skip_unrelated_events() {
+        use olo_armada_proto::activity::PinCounted;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering::Relaxed},
+        };
+
+        let dir = crate::engine::tests::short_test_dir("pin-lookup");
+        let db = Db::open(dir.join("marks.db")).unwrap();
+        let append = |name: &str, n: u64| {
+            let events = (1..=n)
+                .map(|to| PinEvent {
+                    kind: EventKind::PinChanged,
+                    agent_id: Some("writer".into()),
+                    handle: Some("builder".into()),
+                    summary: name.into(),
+                    payload: serde_json::json!({"name": name, "title": name, "count": 1}),
+                    to,
+                    marks: Vec::new(),
+                })
+                .collect();
+            db.append_pin_events("site", name, events).unwrap()
+        };
+        let seq = append("build", 1)[0].seq;
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = steps.clone();
+        db.with_conn(|c| {
+            c.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Relaxed);
+                    false
+                }),
+            )
+            .unwrap()
+        });
+        let cost = || {
+            steps.store(0, Relaxed);
+            let (seen, next) = db.pin_events_shown("site", "reader", &[seq], &[PinCounted { name: "build".into(), to: 1 }]).unwrap();
+            assert_eq!(seen, [seq]);
+            assert!(next.is_empty());
+            let mark = steps.swap(0, Relaxed);
+            assert_eq!(db.activity_writers("site", &[seq]).unwrap()[&seq], "writer");
+            (mark, steps.load(Relaxed))
+        };
+        let before = cost();
+        append("other", 500);
+        let after = cost();
+        assert!(after.0 <= 2 * before.0 + 100 && after.1 <= 2 * before.1 + 100, "SQLite steps for the mark and its writer grew from {before:?} to {after:?}");
+    }
+
     /// Every transaction of the crate begins through [`write_tx`], IMMEDIATE: one begun any
     /// other way (DEFERRED, as rusqlite's `transaction()` begins one) is refused at its first
     /// write, at once, while another connection writes, as the settle of the old tree of
@@ -4825,9 +6237,9 @@ mod tests {
 
         let seq = db.append_event("elsewhere", None, None, EventKind::DaemonNotice, "noticed", serde_json::Value::Null, None).unwrap().seq;
         let meanwhile = written_meanwhile(&path, &format!("UPDATE events SET tree_id = 'site' WHERE seq = {seq}"));
-        let marked = db.mark_activity("site", "acct", &[seq], Some(true), None);
+        let marked = db.mark_activity("site", "acct", &[seq], Some(true), None, None);
         meanwhile.join().unwrap();
-        assert_eq!(marked.unwrap(), 1, "an event moved into the project meanwhile wasn't marked");
+        assert_eq!(marked.unwrap(), [seq], "an event moved into the project meanwhile wasn't marked");
         let meanwhile = written_meanwhile(&path, &format!("INSERT INTO daemon_meta(key, value) VALUES('{MARKS_CARRIED}sam', 'carried')"));
         let carried = db.carry_marks("acct", "sam");
         meanwhile.join().unwrap();

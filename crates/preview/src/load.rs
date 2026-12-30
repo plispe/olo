@@ -20,7 +20,7 @@ use olo_kit_base::files::{self as fs, Kind};
 use resvg::usvg::{self, ImageHrefResolver, ImageKind};
 use sha2::{Digest, Sha256};
 
-use crate::{Bitmap, Item};
+use crate::{Bitmap, Item, edit::Leaf};
 
 /// Largest image side kept for display, in pixels. Bigger images are
 /// scaled down as they are decoded (a 48-megapixel photo would otherwise
@@ -70,6 +70,8 @@ pub enum Body {
     /// Spreadsheets and CSV: each sheet's rows.
     Table {
         sheets: Vec<(String, crate::table::Rows)>,
+        /// The note explains the search limit when a CSV or TSV has more rows.
+        limited: bool,
         note: String,
     },
     /// Folders and archives.
@@ -98,6 +100,7 @@ pub struct FilePicture {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PictureStamp {
+    pub(crate) leaf: Leaf,
     file: fs::Identity,
     changed: (i64, i64),
     linked_images: Option<[u8; 32]>,
@@ -151,7 +154,7 @@ pub fn load(entry: &Item, want: Want, cancel: &Arc<AtomicBool>, send: Send) {
             (_, "pdf") => return pdf::load(&entry.path, cancel, send),
             (_, "pptx" | "ppsx" | "potx") => return crate::pptx::load(&entry.path, cancel, send),
             (_, "md" | "markdown" | "mdown") => doc::markdown(&entry.path),
-            (_, "docx" | "odt" | "rtf" | "odp") => doc::office(&entry.path, &ext),
+            (_, "docx" | "odt" | "rtf" | "odp") => doc::office_while(&entry.path, &ext, cancel),
             (_, "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" | "csv" | "tsv") => doc::table(&entry.path, &ext),
             (_, "ttf" | "otf" | "ttc" | "otc") => font(&entry.path),
             (Kind::Image, _) => image(&entry.path, max_image),
@@ -164,7 +167,7 @@ pub fn load(entry: &Item, want: Want, cancel: &Arc<AtomicBool>, send: Send) {
                 }
                 match open_text(&entry.path) {
                     Ok(Some(reader)) => return text::load_from(&entry.path, reader, cancel, send),
-                    Ok(None) => Ok(Update::Body(Body::Card { note: entry.kind.name().into() })),
+                    Ok(None) => Ok(Update::Body(Body::Card { note: entry.kind.display_name().into() })),
                     Err(why) => Err(why),
                 }
             }
@@ -243,11 +246,80 @@ pub(crate) fn reopen_regular_file(file: &File) -> io::Result<File> {
     File::options().read(true).custom_flags(libc::O_NONBLOCK).open(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>, String> {
-    let (mut file, _) = open_regular_file(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| io_failure(path, &e))?;
-    Ok(bytes)
+/// A snapshot for a decoder that needs the whole document as a slice.
+/// Large files stay on disk in a private copy. Mapping the original
+/// would let a writer truncating it crash the decoder.
+pub enum DocumentBytes {
+    Memory(Vec<u8>),
+    Disk(memmap2::Mmap),
+}
+
+impl AsRef<[u8]> for DocumentBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::Disk(map) => map,
+        }
+    }
+}
+
+/// Read through one regular file descriptor. Viewer gets its identity
+/// before reading so it can track changes while the PDF opens.
+pub fn read_document(path: &Path, found: impl FnOnce(Metadata), cancelled: impl Fn() -> bool) -> Result<(DocumentBytes, fs::Identity), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    const MEMORY: u64 = 64 << 20;
+    let (mut file, meta) = open_regular_file(path)?;
+    let id = fs::Identity::of(&meta);
+    found(meta);
+    // Some virtual files report zero even when they contain data.
+    let limit = if id.size == 0 { isize::MAX as u64 } else { id.size };
+    let mut read = || -> io::Result<DocumentBytes> {
+        if limit > isize::MAX as u64 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let mut bytes = Vec::new();
+        let mut copy = None;
+        let mut read = 0;
+        loop {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut part = Read::by_ref(&mut file).take((limit - read + 1).min(4 << 20));
+            let n = if (1..=MEMORY).contains(&id.size) || (id.size == 0 && read < MEMORY) {
+                part.read_to_end(&mut bytes)? as u64
+            } else {
+                if copy.is_none() {
+                    let mut draft = olo_xdg::scratch_file()?;
+                    draft.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+                    draft.write_all(&bytes)?;
+                    bytes = Vec::new();
+                    copy = Some(draft);
+                }
+                io::copy(&mut part, copy.as_mut().unwrap())?
+            };
+            read += n;
+            if read > limit || (id.size == 0 && file.metadata()?.len() != 0) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        if fs::Identity::of(&file.metadata()?) != id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let Some(copy) = copy else { return Ok(DocumentBytes::Memory(bytes)) };
+        let meta = copy.metadata()?;
+        if !meta.is_file() || meta.nlink() != 0 || meta.mode() & 0o377 != 0 || meta.len() != read {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: scratch_file creates an unnamed O_TMPFILE. Nothing
+        // else has the descriptor. Its only writer closes here and the
+        // kernel frees the file with the last mapping, or on error.
+        unsafe { memmap2::Mmap::map(&copy) }.map(DocumentBytes::Disk)
+    };
+    read().map(|bytes| (bytes, id)).map_err(|e| io_failure(path, &e))
 }
 
 /// The opened, nonempty file expected by image, drawing and font decoders.
@@ -317,13 +389,40 @@ fn image_failure(path: &Path, error: &str) -> String {
     said.to_owned()
 }
 
-fn picture_stamp(file: &File, path: &Path) -> Result<PictureStamp, String> {
+/// A turn replaces the final entry, even when it is a link. Hold that
+/// entry at open. For a link, check it again after opening its target.
+fn open_picture(path: &Path) -> Result<(File, Leaf), String> {
+    let failure = |e: io::Error| io_failure(path, &e);
+    let entry = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path).map_err(failure)?;
+    let meta = entry.metadata().map_err(failure)?;
+    let id = fs::Identity::of(&meta);
+    if meta.is_symlink() {
+        let file = open_file(path)?;
+        if Leaf::at(path).ok() != Some(Leaf::Link(id)) {
+            return Err(picture_changed(path));
+        }
+        return Ok((file, Leaf::Link(id)));
+    }
+    if !meta.is_file() {
+        return Err(olo_kit_base::words::tr("This isn’t a file that can be shown.").to_owned());
+    }
+    if meta.len() == 0 {
+        return Err(olo_kit_base::words::tr("This file is empty.").to_owned());
+    }
+    Ok((reopen_regular_file(&entry).map_err(failure)?, Leaf::File(id)))
+}
+
+fn picture_stamp(file: &File, path: &Path, leaf: Leaf) -> Result<PictureStamp, String> {
     let meta = file.metadata().map_err(|e| io_failure(path, &e))?;
-    Ok(PictureStamp { file: fs::Identity::of(&meta), changed: (meta.ctime(), meta.ctime_nsec()), linked_images: None })
+    let file = fs::Identity::of(&meta);
+    if matches!(leaf, Leaf::File(id) if id != file) {
+        return Err(picture_changed(path));
+    }
+    Ok(PictureStamp { leaf, file, changed: (meta.ctime(), meta.ctime_nsec()), linked_images: None })
 }
 
 fn check_picture_stamp(file: &File, path: &Path, before: PictureStamp) -> Result<(), String> {
-    if picture_stamp(file, path)? != before {
+    if picture_stamp(file, path, before.leaf)? != before {
         return Err(picture_changed(path));
     }
     Ok(())
@@ -344,12 +443,17 @@ pub(crate) fn sharper(path: &Path, drawing: bool) -> Option<FilePicture> {
 }
 
 fn image(path: &Path, max: u32) -> Result<Update, String> {
-    let file = open_file(path)?;
-    image_from(file, path, max)
+    image_from(open_picture(path)?, path, max)
 }
 
-fn image_from(file: File, path: &Path, max: u32) -> Result<Update, String> {
-    let source = picture_stamp(&file, path)?;
+/// Decode the same GIF whose file identity the caller checked.
+#[cfg(feature = "kit")]
+pub(crate) fn recording_gif(file: File, metadata: &Metadata, path: &Path) -> Result<Update, String> {
+    image_from((file, Leaf::File(fs::Identity::of(metadata))), path, MAX_ZOOMABLE)
+}
+
+fn image_from((file, leaf): (File, Leaf), path: &Path, max: u32) -> Result<Update, String> {
+    let source = picture_stamp(&file, path, leaf)?;
     let name = if told_by_name(path) { path } else { Path::new("") };
     // (A photo wider than sRGB kept in Display P3: shown whole in a window
     // drawing in P3, Viewer's; converted as drawn in any other.)
@@ -366,8 +470,8 @@ fn image_from(file: File, path: &Path, max: u32) -> Result<Update, String> {
 fn svg(path: &Path, max: u32) -> Result<Update, String> {
     use olo_kit_base::words::tr;
     let too_big = || tr("This drawing is too big to show.").to_owned();
-    let file = open_file(path)?;
-    let source = picture_stamp(&file, path)?;
+    let (file, leaf) = open_picture(path)?;
+    let source = picture_stamp(&file, path, leaf)?;
     let data = read_capped(&file, DRAWING_LIMIT).map_err(|e| io_failure(path, &e))?.ok_or_else(too_big)?;
     check_picture_stamp(&file, path, source)?;
     // (Said plainly, as the rest; the decompressor's and the parser's own
@@ -435,8 +539,8 @@ struct LinkedImage {
 fn resolve_linked_image(href: &str, opts: &usvg::Options<'_>) -> Result<Option<LinkedImage>, String> {
     let path = opts.get_abs_path(Path::new(href));
     let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else { return Ok(None) };
-    let Ok(file) = open_file(&path) else { return Ok(None) };
-    let Ok(before) = picture_stamp(&file, &path) else { return Ok(None) };
+    let Ok((file, leaf)) = open_picture(&path) else { return Ok(None) };
+    let Ok(before) = picture_stamp(&file, &path, leaf) else { return Ok(None) };
     let bytes = read_capped(&file, before.file.size);
     check_picture_stamp(&file, &path, before)?;
     let bytes = match bytes {
@@ -492,7 +596,7 @@ fn font(path: &Path) -> Result<Update, String> {
 
 /// Facts about an item for its footer when nothing else says more.
 pub fn summary(e: &Item) -> String {
-    if e.is_dir { e.kind.name().into() } else { format!("{}, {}", e.kind.name(), fs::format_size(e.size)) }
+    if e.is_dir { e.kind.display_name().into() } else { format!("{}, {}", e.kind.display_name(), fs::format_size(e.size)) }
 }
 
 #[cfg(test)]
@@ -667,10 +771,13 @@ mod tests {
         let empty = dir.path().join("empty.txt");
         let link = dir.path().join("linked.txt");
         let cut = dir.path().join("cut.txt");
+        let script = dir.path().join("backup.sh");
         let binary = dir.path().join("binary.unknown");
         File::create(&empty).unwrap();
         std::os::unix::fs::symlink(&empty, &link).unwrap();
         std::fs::write(&cut, b"caf\xc3").unwrap();
+        std::fs::write(&script, "echo done\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(&binary, b"words\0more").unwrap();
         let preview = |path: &Path| {
             let mut updates = Vec::new();
@@ -683,6 +790,7 @@ mod tests {
         }
         assert!(matches!(preview(&cut).as_slice(), [Update::Body(Body::Text(t))] if t.lines == ["caf\u{FFFD}"]), "the cut character wasn't shown as text");
         assert!(matches!(preview(&binary).as_slice(), [Update::Body(Body::Card { .. })]));
+        assert!(matches!(preview(&script).first(), Some(Update::Body(Body::Text(t))) if t.lines == ["echo done"]), "a script that can be run isn't shown as text");
     }
 
     #[test]
@@ -708,10 +816,12 @@ mod tests {
         let replacement = dir.path().join("other.tga");
         image::RgbImage::from_pixel(12, 8, image::Rgb([220, 0, 0])).save(&name).unwrap();
         image::RgbImage::from_pixel(8, 12, image::Rgb([0, 220, 0])).save(&replacement).unwrap();
-        let opened = open_file(&name).unwrap();
+        let original = Leaf::at(&name).unwrap();
+        let opened = open_picture(&name).unwrap();
         std::fs::rename(&replacement, &name).unwrap();
 
-        let Update::Picture(FilePicture { image, full, .. }) = image_from(opened, &name, 100).unwrap() else { panic!("the picture wasn't decoded") };
+        let Update::Picture(FilePicture { image, full, source, .. }) = image_from(opened, &name, 100).unwrap() else { panic!("the picture wasn't decoded") };
+        assert_eq!(source.leaf, original);
         assert_eq!(full, [12., 8.]);
         assert_eq!(&image.rgba[..4], &[220, 0, 0, 255]);
     }

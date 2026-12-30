@@ -4,7 +4,7 @@ shows in its layout lint and its pictures, written from what Olo Rex
 Client itself says.
 
     tools/dev/rex-pages            # writes apps/preferences/fixtures/rex-hosts.json, rex-server.json and rex-windows.json
-    tools/dev/rex-pages --check    # exit 1 (and a diff's first lines) where they'd be written otherwise
+    tools/dev/rex-pages --check    # exit 1 and name the stale fixtures
 
 A host's page in the pane is drawn from records the app says over its
 manage socket (crates/rex-manage; the records are crates/rex-panels').
@@ -27,20 +27,24 @@ file it reads each time a window's page is asked for,
 which has repositories (`OLO_REX_DEMO_REPOS=1`: the first run's hosts are
 as they were without them).
 
+The fixtures show a desktop with all three host helpers. Development
+builds can omit their binaries. The release checks exercise the helpers
+in the actual package.
+
 Run it again when a record changes shape (Preferences' test
 `the_made_up_pages_of_a_host_are_read` fails then), or the demo's hosts
-change. Needs the dev builds: jato build -p olo-rex -p app_server.
+change. Needs the dev builds: tools/dev/dev-build -p olo-rex -p app_server.
 
 Nothing of the person's is touched: the test desktop has a home, a Rex
 server socket and a manage socket of its own (`tsession`).
 """
-import json, os, select, shutil, socket, subprocess, sys, time
+import json, os, runpy, select, socket, subprocess, sys, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TSESSION = os.path.join(REPO, "tools/dev/tsession")
 OUT = os.path.join(REPO, "apps/preferences/fixtures")
 # (Where `tsession` keeps each test desktop's folder.)
-BASE = "/var/tmp/olo-dev"
+PATHS = runpy.run_path(TSESSION + "-paths")
 # The demo's far hosts, and the tab each page is asked at. (dev-box at
 # Tweaks, so that what root found of the machine is in its page: the
 # pane's Tweaks tab draws from it. Written down at its first tab.)
@@ -51,8 +55,8 @@ HOSTS = [("dev-box", "tweaks"), ("build", None), ("nas", None), ("staging", None
 # and a page drawn from them a week on would say "a week ago". So every
 # time is written as if the app had been asked at this moment, and the
 # pane reads them as if it were now (`rex_live::MADE_UP_AT`, the same
-# number; the times are the records' `SystemTime`s, in seconds, and the
-# moment root last looked at a host, `read`, in milliseconds).
+# number). Backups use seconds for last_ok. The root probe uses
+# milliseconds for read.
 MADE_UP_AT = 1_790_000_000
 # The states of each of the other windows, by the demo's names for them
 # (apps/rex/src: account.rs and hub.rs's demo_account, carry.rs's
@@ -62,7 +66,7 @@ WINDOWS = {
     "carry": ["plain", "multi", "new-multi", "json", "long", "tall", "merged", "remembered", "empty"],
     "setup": ["looking", "confirm", "confirm-sudo", "confirm-ends", "confirm-fedora", "unsupported", "refused", "root", "key", "nokeys", "working", "stopping", "failed", "failed-later"],
     "move": ["choosing", "choosing-none", "looking", "confirm", "confirm-tight", "refused", "copying-start", "copying", "switching", "switching-later", "done", "failed",
-             "failed-stopped", "going-back", "went-back"],
+             "failed-stopped", "going-back", "canceling-copy", "undo-failed", "went-back"],
 }
 
 
@@ -72,10 +76,6 @@ def ts(*args, env=None):
         e.pop(k, None)
     e.update(env or {})
     return subprocess.run(["/usr/bin/python3", TSESSION, *args], capture_output=True, text=True, env=e)
-
-
-def session_dir(name):
-    return os.path.join(BASE, name)
 
 
 class Asked:
@@ -144,12 +144,16 @@ def demo(name, more, then):
     """The app's demo in a test desktop of its own (`more`: what else its
     environment has), and what `then` makes of it (its manage socket,
     asked; the desktop's folder)."""
+    with PATHS["check_folders"](name) as folders:
+        return capture(name, os.path.join(folders.desks, name), more, then)
+
+
+def capture(name, d, more, then):
     r = ts("start", name, "1280x800", "--light", "--scale", "1", "--owner", str(os.getpid()))
     if r.returncode:
         raise SystemExit("rex-pages: tsession start: " + (r.stderr or r.stdout).strip()[-400:])
     try:
-        d = session_dir(name)
-        env = json.load(open(os.path.join(d, "env.json")))
+        env = runpy.run_path(TSESSION)["load_env"](name)
         sock = env.get("OLO_REX_MANAGE_SOCK")
         if not sock:
             raise SystemExit("rex-pages: the test desktop has no manage socket of its own (tsession's OLO_REX_MANAGE_SOCK)")
@@ -166,8 +170,6 @@ def demo(name, more, then):
         return then(a, d)
     finally:
         ts("stop", name)
-        # (Its folder too: the test desktop was this run's own.)
-        shutil.rmtree(session_dir(name), ignore_errors=True)
 
 
 def windows():
@@ -263,12 +265,18 @@ def as_of(said, captured_at):
         out = {}
         for key, value in said.items():
             whole = isinstance(value, int) and not isinstance(value, bool)
-            if key == "secs_since_epoch" and whole:
+            if key in ("secs_since_epoch", "last_ok") and whole:
                 out[key] = snap(value)
             elif key == "nanos_since_epoch" and whole:
                 out[key] = 0
             elif key == "read" and whole:
                 out[key] = snap(value / 1000.0) * 1000
+            elif key == "carries":
+                # Exercise all the helper controls when dev builds skip
+                # cross-compilation. A changed contract still needs review.
+                if not isinstance(value, dict) or set(value) != {"helper", "pool", "backup"} or not all(type(v) is bool for v in value.values()):
+                    raise SystemExit("rex-pages: review the host helper list")
+                out[key] = dict.fromkeys(value, True)
             else:
                 out[key] = as_of(value, captured_at)
         return out

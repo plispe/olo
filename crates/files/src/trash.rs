@@ -4,24 +4,29 @@
 //! Screens; moving across volumes is the caller's (Tracker's, with progress).
 
 use std::{
-    ffi::{OsStr, OsString},
+    collections::HashSet,
+    ffi::{CStr, CString, OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
-    os::unix::{
-        ffi::{OsStrExt as _, OsStringExt as _},
-        fs::{MetadataExt as _, OpenOptionsExt as _},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{
+            ffi::{OsStrExt as _, OsStringExt as _},
+            fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _},
+        },
     },
     path::{Path, PathBuf},
 };
 
-use crate::file::rename_new;
+use crate::file::{OwnFolder, rename_new};
+use crate::kept::{Locked, id_of, open_at, stat_at, stat_of};
 
 /// The longest a file name may be, in bytes.
 const NAME_MAX: usize = 255;
 
 /// The longest a record can be: a path's most (4096 bytes) with every byte
 /// escaped (three), and the two lines around it.
-const RECORD_MAX: u64 = 16 * 1024;
+pub const RECORD_MAX: u64 = 16 * 1024;
 
 pub fn trash_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())).join(".local/share")).join("Trash")
@@ -61,7 +66,7 @@ pub fn unique(dir: &Path, name: impl AsRef<OsStr>) -> PathBuf {
 /// "Makefile" and ".bashrc" have no ending. By its bytes, as they are: a
 /// name that isn't UTF-8 keeps every one of them (told as text it came back
 /// with U+FFFD in it, at another path: BUG-26).
-fn split(name: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().rposition(|&b| b == b'.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, &[]),
@@ -148,6 +153,7 @@ struct Slot {
     record: File,
     made: (u64, u64),
     said: String,
+    marked: bool,
 }
 
 /// Whether a slot's record is still the one it made.
@@ -163,6 +169,14 @@ enum Hold {
 }
 
 impl Slot {
+    fn published(&self) {
+        if self.marked {
+            // SAFETY: the descriptor remains open. Losing the optional
+            // marker never affects the record or the move.
+            unsafe { libc::fremovexattr(self.record.as_raw_fd(), RESERVED.as_ptr()) };
+        }
+    }
+
     fn hold(&self) -> Hold {
         match fs::symlink_metadata(&self.info) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Hold::Emptied,
@@ -206,6 +220,72 @@ fn read_at(f: &File, most: usize) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
+// A freedesktop record alone can't distinguish an interrupted reservation
+// from another program's record. With no marker, leave the name taken.
+const RESERVED: &CStr = c"user.olo.trash_reservation";
+
+fn hold_record(file: &File) -> bool {
+    // SAFETY: this file stays open through the move.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// The reservation belongs to this record at this name, for this
+/// version of its source. The attribute holds only fixed-width numbers,
+/// the date and one file name. The original path stays in the record.
+fn reservation(record: &File, info: &Path, from: &Path, text: &str) -> Option<Vec<u8>> {
+    let m = record.metadata().ok()?;
+    let src = fs::symlink_metadata(from).ok()?;
+    let name = info.file_name()?.as_bytes();
+    let (_, date) = text.split_once("\nDeletionDate=")?;
+    if !m.is_file() || m.nlink() != 1 || name.len() > NAME_MAX || date.len() != 20 {
+        return None;
+    }
+    let mut tag = vec![1];
+    for value in [m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64, src.dev(), src.ino(), src.ctime() as u64, src.ctime_nsec() as u64] {
+        tag.extend_from_slice(&value.to_le_bytes());
+    }
+    tag.extend_from_slice(date.as_bytes());
+    tag.extend_from_slice(name);
+    Some(tag)
+}
+
+fn mark_reservation(record: &File, info: &Path, from: &Path, text: &str) -> bool {
+    let Some(tag) = reservation(record, info, from, text) else { return false };
+    // SAFETY: tag supplies the indicated number of bytes.
+    unsafe { libc::fsetxattr(record.as_raw_fd(), RESERVED.as_ptr(), tag.as_ptr().cast(), tag.len(), 0) == 0 }
+}
+
+/// Retry a move interrupted after it reserved a name. The folders are
+/// already held. Lock the record too, then check both names again.
+/// Reuse that descriptor so a replacement is never unlinked or rewritten.
+fn interrupted_reservation(info: &Path, target: &Path, from: &Path, text: &str) -> Option<File> {
+    let pinned = File::options().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(info).ok()?;
+    if !pinned.metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = File::options().read(true).write(true).open(held_path(&pinned)).ok()?;
+    if !hold_record(&file) {
+        return None;
+    }
+    let mut tag = [0u8; 384];
+    // SAFETY: the record is open and the buffer has the indicated size.
+    let n = unsafe { libc::fgetxattr(file.as_raw_fd(), RESERVED.as_ptr(), tag.as_mut_ptr().cast(), tag.len()) };
+    if n <= 0 {
+        return None;
+    }
+    let old = read_at(&file, text.len() + 1).ok()?;
+    let old = std::str::from_utf8(&old).ok()?;
+    if old.len() != text.len()
+        || old.split_once("\nDeletionDate=")?.0 != text.split_once("\nDeletionDate=")?.0
+        || tag[..n as usize] != reservation(&file, info, from, old)?
+        || !owns_file(&file, info)
+        || !matches!(fs::symlink_metadata(target), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    Some(file)
+}
+
 /// A place in `trash` for something called `name`, taken from `origin`: the
 /// record made new (`O_EXCL`, as the Trash's specification asks), a name
 /// taken passed over, and a name too long for its record cut short on a
@@ -213,17 +293,12 @@ fn read_at(f: &File, most: usize) -> io::Result<Vec<u8>> {
 /// so a move whose place is taken goes on rather than round again. `check` is
 /// asked before each name, so a job stopped while names are passed over is
 /// stopped here too, however many of them the Trash holds.
-fn reserve(trash: &Path, name: &OsStr, origin: &Path, next: &mut u32, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<Slot> {
+fn reserve(trash: &Path, name: &OsStr, origin: &Path, from: &Path, held: &FoldersHeld, next: &mut u32, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<Slot> {
     let files = trash.join("files");
     let info = trash.join("info");
     fs::create_dir_all(&files)?;
     fs::create_dir_all(&info)?;
-    let said = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", percent_encode(&std::path::absolute(origin)?), format_iso_now());
-    // (A record its own reader would refuse is never written: the writer must
-    // not make what may not be read back.)
-    if said.len() as u64 > RECORD_MAX {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the record of where “{}” came from would be longer than one can be", leaf(origin).to_string_lossy())));
-    }
+    let said = record_for(&std::path::absolute(origin)?)?;
     loop {
         check()?;
         let n = *next;
@@ -240,9 +315,18 @@ fn reserve(trash: &Path, name: &OsStr, origin: &Path, next: &mut u32, check: &mu
         let record_path = info.join(record_name);
         // (Read as well as written: what is in it is checked before it is
         // ever let go of.)
-        let mut record = match OpenOptions::new().read(true).write(true).create_new(true).open(&record_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+        let (mut record, locked) = match OpenOptions::new().read(true).write(true).create_new(true).open(&record_path) {
+            Ok(f) => {
+                let locked = held._lock.is_some() && hold_record(&f);
+                (f, locked)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if held._lock.is_none() {
+                    continue;
+                }
+                let Some(retry) = interrupted_reservation(&record_path, &target, from, &said) else { continue };
+                (retry, true)
+            }
             Err(e) => return Err(e),
         };
         let md = record.metadata()?;
@@ -250,7 +334,11 @@ fn reserve(trash: &Path, name: &OsStr, origin: &Path, next: &mut u32, check: &mu
         // (Written through before anything moves: after a power cut the item
         // in the Trash has the record that says where it came from, never an
         // empty one — BUG-25.)
-        if let Err(e) = record.write_all(said.as_bytes()).and_then(|()| record.sync_data()) {
+        let mut marked = false;
+        if let Err(e) = record.write_all(said.as_bytes()).and_then(|()| {
+            marked = locked && mark_reservation(&record, &record_path, from, &said);
+            record.sync_data()
+        }) {
             // (Only its own name is let go of — the file this call made, where
             // it still is; the descriptor keeps that inode from being
             // another's.)
@@ -259,7 +347,7 @@ fn reserve(trash: &Path, name: &OsStr, origin: &Path, next: &mut u32, check: &mu
             }
             return Err(e);
         }
-        let slot = Slot { target, info: record_path, record, made, said: said.clone() };
+        let slot = Slot { target, info: record_path, record, made, said: said.clone(), marked };
         // (Its place taken without a record meanwhile: let go of, and on to
         // the next.)
         if fs::symlink_metadata(&slot.target).is_ok() {
@@ -270,10 +358,39 @@ fn reserve(trash: &Path, name: &OsStr, origin: &Path, next: &mut u32, check: &mu
     }
 }
 
+/// The record of an item taken from `origin` (a full path) into the Trash now,
+/// as the Trash's specification has it: what Tracker writes, and the Armada
+/// daemon in a host's Trash. A record its own reader would refuse is never
+/// made: the writer must not make what may not be read back.
+pub fn record_for(origin: &Path) -> io::Result<String> {
+    let said = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", percent_encode(origin), format_iso_now());
+    if said.len() as u64 > RECORD_MAX {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the record of where “{}” came from would be longer than one can be", leaf(origin).to_string_lossy())));
+    }
+    Ok(said)
+}
+
+/// Where a record's text says its item came from: its `Path=`, decoded, a
+/// relative one read from `top` (the Trash's top directory: a file system's,
+/// for a `$topdir/.Trash-uid`). None where it says nowhere.
+pub fn record_origin(text: &str, top: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = text.lines().find_map(|l| l.strip_prefix("Path="))?;
+    let path = PathBuf::from(std::ffi::OsString::from_vec(percent_decode(path)));
+    Some(if path.is_absolute() { path } else { top.join(path) })
+}
+
+/// The `n`th name to try for `name` in a folder where it is taken: `name`
+/// itself, then "name 2", "name 3", … each a file name's most at most, its
+/// ending kept where it fits (as [`unique`] names them, for a caller that
+/// makes each by a descriptor and takes the next where one is there).
+pub fn nth_name(name: &OsStr, n: u32) -> OsString {
+    numbered(name, n, NAME_MAX)
+}
+
 /// Where an item in the Trash came from, by its .trashinfo (beside
 /// Trash/files, in Trash/info), and that info file.
 pub fn trash_origin(item: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
-    use std::os::unix::ffi::OsStringExt;
     let name = item.file_name().ok_or_else(|| std::io::Error::other("not in the Trash"))?;
     let trash = item.parent().and_then(Path::parent).ok_or_else(|| std::io::Error::other("not in the Trash"))?;
     let mut info_name = name.to_os_string();
@@ -283,11 +400,10 @@ pub fn trash_origin(item: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
         io::ErrorKind::NotFound => std::io::Error::other(format!("there’s no record of where “{}” came from", name.to_string_lossy())),
         _ => std::io::Error::other(format!("the record of where “{}” came from can’t be read: {e}", name.to_string_lossy())),
     })?;
-    let path = text.lines().find_map(|l| l.strip_prefix("Path=")).ok_or_else(|| std::io::Error::other(format!("the record of where “{}” came from is damaged", name.to_string_lossy())))?;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(percent_decode(path)));
     // Relative paths are relative to the Trash's top directory (the
     // file system's, for a $topdir/.Trash-uid); ours is the home one.
-    let path = if path.is_absolute() { path } else { trash.parent().and_then(Path::parent).unwrap_or(Path::new("/")).join(path) };
+    let top = trash.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
+    let path = record_origin(&text, top).ok_or_else(|| std::io::Error::other(format!("the record of where “{}” came from is damaged", name.to_string_lossy())))?;
     Ok((path, info))
 }
 
@@ -371,7 +487,7 @@ pub fn move_to_trash_in(
     check: impl FnMut() -> io::Result<()>,
     move_into: impl FnMut(&Path, &Path) -> Result<(), Moved>,
 ) -> io::Result<PathBuf> {
-    place(trash, from, name.as_ref(), origin, check, move_into).map(|(slot, _, ())| slot.target)
+    place(trash, from, name.as_ref(), origin, check, move_into).map(|(slot, _, (), _held)| slot.target)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -387,12 +503,31 @@ impl Identity {
         Self { dev: md.dev(), ino: md.ino(), created: md.created().ok(), changed: (md.ctime(), md.ctime_nsec()) }
     }
 
-    fn at(&self, path: &Path) -> io::Result<bool> {
+    fn at(&self, path: &Path, linked: Option<&LinkedFile>) -> io::Result<bool> {
         match fs::symlink_metadata(path) {
-            Ok(md) => Ok(*self == Self::of(&md)),
+            Ok(md) => Ok(match linked {
+                Some(original) => self.dev == md.dev() && self.ino == md.ino() && self.created.is_some() && self.created == md.created().ok() && *original == LinkedFile::of(&md),
+                None => *self == Self::of(&md),
+            }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LinkedFile {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    links: u64,
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl LinkedFile {
+    fn of(md: &fs::Metadata) -> Self {
+        Self { mode: md.mode(), uid: md.uid(), gid: md.gid(), links: md.nlink(), size: md.size(), modified: (md.mtime(), md.mtime_nsec()) }
     }
 }
 
@@ -405,17 +540,29 @@ pub struct Receipt {
     info: PathBuf,
     item: Identity,
     record: Identity,
+    linked: Option<Box<LinkedFile>>,
 }
 
 impl Receipt {
     /// Claim only the pair we moved. A missing or replaced entry ends
     /// this Undo step. A busy lock or an I/O error can be tried again.
     pub fn claim(&self) -> io::Result<Option<Claim>> {
-        if !self.item.at(&self.at)? || !self.record.at(&self.info)? {
+        self.claim_with(None)
+    }
+
+    /// Moving another hard link in DiskUsage changes ctime for every name.
+    /// For a multiply linked regular file with a known birth time, check
+    /// the other file attributes instead. The record must still match exactly.
+    pub fn claim_after_link_rename(&self) -> io::Result<Option<Claim>> {
+        self.claim_with(self.linked.as_deref())
+    }
+
+    fn claim_with(&self, linked: Option<&LinkedFile>) -> io::Result<Option<Claim>> {
+        if !self.item.at(&self.at, linked)? || !self.record.at(&self.info, None)? {
             return Ok(None);
         }
         let held = claim(&self.at)?;
-        if held.origin().as_os_str() != self.origin.as_os_str() || Identity::of(&held.record.metadata()?) != self.record || !self.item.at(&self.at)? {
+        if held.origin().as_os_str() != self.origin.as_os_str() || Identity::of(&held.record.metadata()?) != self.record || !self.item.at(&self.at, linked)? {
             return Ok(None);
         }
         Ok(Some(held))
@@ -425,15 +572,22 @@ impl Receipt {
 /// Like [`move_to_trash_in`], but for Undo. The mover opens the item
 /// before publishing it (the staged copy on a different volume). Compare
 /// it with the file that arrived while both it and the record are open.
+///
+/// The Trash's folders are kept from the record to the receipt
+/// ([`hold_folders`]): an emptying that had taken the item with them would
+/// give it back changed, and nothing would find it by its receipt. `check`
+/// is asked while an emptying has them.
 pub fn move_to_trash_recorded(trash: &Path, from: &Path, origin: &Path, check: impl FnMut() -> io::Result<()>, move_into: impl FnMut(&Path, &Path) -> Result<File, Moved>) -> io::Result<Receipt> {
     let name = origin.file_name().unwrap_or_default();
     let origin = std::path::absolute(origin)?;
-    let (slot, there, published) = place(trash, from, name, &origin, check, move_into)?;
-    let item = Identity::of(&published.metadata()?);
+    let (slot, there, published, _held) = place(trash, from, name, &origin, check, move_into)?;
+    let metadata = published.metadata()?;
+    let item = Identity::of(&metadata);
     if item != Identity::of(&there) {
         return Err(io::Error::new(io::ErrorKind::NotFound, "the item moved to the Trash is gone"));
     }
-    Ok(Receipt { origin, at: slot.target, info: slot.info, item, record: Identity::of(&slot.record.metadata()?) })
+    let linked = (metadata.is_file() && metadata.nlink() > 1 && item.created.is_some()).then(|| Box::new(LinkedFile::of(&metadata)));
+    Ok(Receipt { origin, at: slot.target, info: slot.info, item, record: Identity::of(&slot.record.metadata()?), linked })
 }
 
 fn place<T>(
@@ -443,15 +597,23 @@ fn place<T>(
     origin: &Path,
     mut check: impl FnMut() -> io::Result<()>,
     mut move_into: impl FnMut(&Path, &Path) -> Result<T, Moved>,
-) -> io::Result<(Slot, fs::Metadata, T)> {
+) -> io::Result<(Slot, fs::Metadata, T, FoldersHeld)> {
     let name = check_name(name)?;
+    check()?;
+    // Every writer needs the same folders from reservation through
+    // publication. Keep the hold for callers that also issue a receipt.
+    fs::create_dir_all(trash.join("info"))?;
+    let held = hold_folders(&File::open(trash)?, Folders::Stay, &mut check)?;
     // (As a person reads it, in what is said of it.)
     let said = name.to_string_lossy();
     let mut next = 1;
     loop {
-        check()?;
-        let slot = reserve(trash, name, origin, &mut next, &mut check)?;
-        match move_into(from, &slot.target) {
+        let slot = reserve(trash, name, origin, from, &held, &mut next, &mut check)?;
+        let moved = move_into(from, &slot.target);
+        if !matches!(moved, Err(Moved::Nowhere(_))) {
+            slot.published();
+        }
+        match moved {
             Ok(published) => {
                 // (It is there only if nothing has taken it, or its record,
                 // meanwhile: nothing is ever moved back over what another
@@ -469,7 +631,7 @@ fn place<T>(
                 }
                 match hold {
                     Hold::Ours => match fs::symlink_metadata(&slot.target) {
-                        Ok(there) => return Ok((slot, there, published)),
+                        Ok(there) => return Ok((slot, there, published, held)),
                         // (Nothing there is not the same as nothing to be seen:
                         // a lookup that fails for another reason is said as it
                         // is, never taken for the item having gone.)
@@ -512,7 +674,12 @@ fn place<T>(
                 return Err(e);
             }
             // (It is there: the record stays, or nothing could put it back.)
-            Err(Moved::There(e)) => return Err(e),
+            Err(Moved::There(e)) => {
+                return Err(match slot.hold() {
+                    Hold::Ours => e,
+                    _ => io::Error::other(format!("{e}. The Trash record for “{said}” can no longer be verified.")),
+                });
+            }
         }
     }
 }
@@ -566,19 +733,129 @@ fn made_free<T>(dir: &Path, name: &OsStr, mut make: impl FnMut(&Path) -> io::Res
     }
 }
 
-/// `bytes` as a new file called `name` in `dir`, or the next free numbered
-/// name: never over a file that is there, or comes to be as this writes.
-/// Where it is. (What it couldn't finish writing is taken away again: it
-/// is this call's own.)
-pub fn write_new(dir: &Path, name: impl AsRef<OsStr>, bytes: &[u8]) -> io::Result<PathBuf> {
-    use std::io::Write as _;
-    let (to, mut file) = made_free(dir, name.as_ref(), |to| fs::OpenOptions::new().write(true).create_new(true).open(to))?;
-    if let Err(e) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(&to);
-        return Err(e);
+/// A clipping can take the next free name. A copy whose caller already
+/// chose its path must report a collision there.
+pub(crate) enum Collision {
+    Number,
+    Refuse,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Finish the file privately on the destination volume. No failed
+/// writer ever unlinks the final name, which another file can take.
+pub(crate) fn save_new(dir: &Path, name: &OsStr, collision: Collision, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
+    let name = check_name(name)?;
+    let parent = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let destination = File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(parent)?;
+    let base = held_path(&destination);
+    if matches!(collision, Collision::Refuse) && fs::symlink_metadata(base.join(name)).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
     }
-    Ok(to)
+    let finish = |file: &mut File, stage: Option<&Path>| {
+        write(file)?;
+        if !same_file(&destination, &fs::metadata(parent)?) {
+            return Err(io::Error::other("the destination folder was replaced"));
+        }
+        let publish = |to: &Path| {
+            if let Some(from) = stage {
+                if !owns_file(file, from) {
+                    return Err(io::Error::other("the temporary file was replaced"));
+                }
+                return crate::file::publish_new(from, to).map(|_| ());
+            }
+            let from = CString::new(held_path(file).as_os_str().as_bytes())?;
+            let leaf = CString::new(leaf(to).as_bytes())?;
+            // SAFETY: both names are terminated. The file and destination
+            // descriptors remain held until the link is made.
+            if unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), destination.as_raw_fd(), leaf.as_ptr(), libc::AT_SYMLINK_FOLLOW) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        };
+        let to = match collision {
+            Collision::Number => made_free(&base, name, publish)?.0,
+            Collision::Refuse => {
+                let to = base.join(name);
+                publish(&to)?;
+                to
+            }
+        };
+        let saved = dir.join(leaf(&to));
+        if !owns_file(file, &saved) {
+            return Err(io::Error::other("the new file was moved or replaced"));
+        }
+        Ok(saved)
+    };
+    let unnamed = File::options().write(true).custom_flags(libc::O_TMPFILE).mode(0o666).open(&base);
+    #[cfg(test)]
+    let unnamed = if NAMED.get() { Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)) } else { unnamed };
+    match unnamed {
+        Ok(mut file) => finish(&mut file, None),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)) => in_private_folder(&base, |file, from| finish(file, Some(from))),
+        Err(e) => Err(e),
+    }
+}
+
+fn held_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn same_file(file: &File, m: &fs::Metadata) -> bool {
+    file.metadata().is_ok_and(|ours| (ours.dev(), ours.ino()) == (m.dev(), m.ino()))
+}
+
+fn owns_file(file: &File, path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| same_file(file, &m))
+}
+
+/// On a volume without unnamed files, keep the file in a directory
+/// only this user can open. Use the held folder for cleanup too.
+fn in_private_folder(base: &Path, finish: impl FnOnce(&mut File, &Path) -> io::Result<PathBuf>) -> io::Result<PathBuf> {
+    use std::{
+        os::unix::fs::DirBuilderExt as _,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = format!(".olo-save-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let (path, ()) = made_free(base, OsStr::new(&tmp), |p| fs::DirBuilder::new().mode(0o700).create(p))?;
+    let made = fs::symlink_metadata(&path)?;
+    let stage = match File::options().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path) {
+        Ok(stage) if same_file(&stage, &made) => stage,
+        Ok(_) => return Err(io::Error::other("the temporary folder was replaced")),
+        Err(error) => {
+            if fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == (made.dev(), made.ino())) {
+                let _ = fs::remove_dir(path);
+            }
+            return Err(error);
+        }
+    };
+    // Verify the permissions a volume actually applied before writing.
+    // SAFETY: geteuid takes no argument.
+    if made.mode() & 0o077 != 0 || made.uid() != unsafe { libc::geteuid() } {
+        if owns_file(&stage, &path) {
+            let _ = fs::remove_dir(path);
+        }
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let from = held_path(&stage).join("item");
+    let result = File::options().write(true).create_new(true).open(&from).and_then(|mut file| {
+        let result = finish(&mut file, &from);
+        if owns_file(&file, &from) {
+            let _ = fs::remove_file(&from);
+        }
+        result
+    });
+    if owns_file(&stage, &path) {
+        let _ = fs::remove_dir(path);
+    }
+    result
+}
+
+/// Write the bytes to a new file, numbering its name if taken.
+pub fn write_new(dir: &Path, name: impl AsRef<OsStr>, bytes: &[u8]) -> io::Result<PathBuf> {
+    save_new(dir, name.as_ref(), Collision::Number, |file| file.write_all(bytes))
 }
 
 /// A copy of the file `from` as a new file called `name` in `dir`, or the
@@ -587,13 +864,10 @@ pub fn write_new(dir: &Path, name: impl AsRef<OsStr>, bytes: &[u8]) -> io::Resul
 pub fn copy_new(from: &Path, dir: &Path, name: impl AsRef<OsStr>) -> io::Result<PathBuf> {
     let mut source = fs::File::open(from)?;
     let permissions = source.metadata()?.permissions();
-    let (to, mut file) = made_free(dir, name.as_ref(), |to| fs::OpenOptions::new().write(true).create_new(true).open(to))?;
-    if let Err(e) = io::copy(&mut source, &mut file).and_then(|_| file.set_permissions(permissions)) {
-        drop(file);
-        let _ = fs::remove_file(&to);
-        return Err(e);
-    }
-    Ok(to)
+    save_new(dir, name.as_ref(), Collision::Number, |file| {
+        io::copy(&mut source, file)?;
+        file.set_permissions(permissions)
+    })
 }
 
 /// Put `item` (in the Trash) back where it came from, by its .trashinfo: its
@@ -621,6 +895,8 @@ pub struct Claim {
     info: PathBuf,
     record: File,
     origin: PathBuf,
+    /// Empty Trash can swap a folder even with a locked record in it.
+    _folders: FoldersHeld,
 }
 
 /// [`Claim`] `item` (a path in a Trash's `files`): an error where it isn't
@@ -629,6 +905,8 @@ pub fn claim(item: &Path) -> io::Result<Claim> {
     use std::os::fd::AsRawFd as _;
     let said = item.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let gone = || io::Error::other(format!("“{said}” isn't in the Trash any more"));
+    let trash = item.parent().and_then(Path::parent).ok_or_else(gone)?;
+    let folders = hold_folders(&File::open(trash)?, Folders::Stay, &mut || Err(io::Error::new(io::ErrorKind::WouldBlock, "the Trash is being emptied")))?;
     if fs::symlink_metadata(item).is_err() {
         return Err(gone());
     }
@@ -641,7 +919,7 @@ pub fn claim(item: &Path) -> io::Result<Claim> {
         let e = io::Error::last_os_error();
         return Err(if e.kind() == io::ErrorKind::WouldBlock { io::Error::other(format!("“{said}” is being put back already")) } else { e });
     }
-    let held = Claim { info, record, origin: PathBuf::new() };
+    let held = Claim { info, record, origin: PathBuf::new(), _folders: folders };
     // (The record that is there now, and the item still under it: one that
     // was put back between the look and the lock is another's, or gone.)
     if !held.is_there() || fs::symlink_metadata(item).is_err() {
@@ -677,10 +955,769 @@ impl Claim {
     }
 }
 
+/// Who may change which folders have the names `files` and `info` in a Trash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Folders {
+    /// They stay as they are, for a program that opens the two and moves items in or out of them.
+    /// Any number of programs can have this at once.
+    Stay,
+    /// They are about to be others, or emptied one item after another. Nobody else has either then.
+    Change,
+}
+
+/// [`hold_folders`]' hold, let go as it is dropped.
+pub struct FoldersHeld {
+    _lock: Option<Locked>,
+}
+
+/// The folders `files` and `info` of the Trash `trash` (its own folder, held) kept as `how` says,
+/// waited for while another program has them otherwise: `wait` is asked meanwhile, and its error
+/// ends that.
+///
+/// Empty Trash gives both names to empty folders, one after the other, and deletes what is in the
+/// two that had them. A program that has those open, as a host's daemon does, would put an item
+/// where it is about to be deleted, or take one out while that is being done to it. The lock is on
+/// the folder that has the name `info`, which changes last. Once it is locked its name is looked at
+/// again: where another folder has that by then, this waits for that one. So a program opens the two
+/// folders after this returns, not before.
+///
+/// This is apart from the turn of an emptying (a lock on the Trash's own folder, held until the last
+/// item has gone). A program that holds the turn waits for this, so one that holds this must never
+/// wait for the turn.
+///
+/// Where the lock can't be had, for `info` can't be opened to lock it or the disk fails to, that is
+/// the error, and nothing may be moved or swapped: another program can have it. Only on a disk
+/// that has no locks at all do the folders [`Folders::Stay`] without one, since no emptying can have
+/// its turn there.
+pub fn hold_folders(trash: &impl AsRawFd, how: Folders, wait: &mut dyn FnMut() -> io::Result<()>) -> io::Result<FoldersHeld> {
+    let mut waited = false;
+    loop {
+        let info = File::from(open_at(trash, c"info", libc::O_RDONLY | libc::O_DIRECTORY)?);
+        let id = id_of(&stat_of(&info)?);
+        let lock = if how == Folders::Stay { Locked::shared(info) } else { Locked::new(info) };
+        match lock {
+            Ok(lock) if id_of(&stat_at(trash, c"info")?) == id => {
+                // (A Stop since it was last asked.)
+                if waited {
+                    wait()?;
+                }
+                return Ok(FoldersHeld { _lock: Some(lock) });
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if how == Folders::Stay && matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => return Ok(FoldersHeld { _lock: None }),
+            Err(e) => return Err(e),
+        }
+        wait()?;
+        waited = true;
+        // (A lock has nothing to wait on and a Stop.)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The file, in a folder items are removed in (a stage: a folder beside the Trash's
+/// `files`, with a `files` and an `info` of its own), that keeps the own modes of the
+/// folders a removal opened up, to empty them or to move them there or back, so that what a
+/// crash left of it is put back with them.
+pub const MODES: &str = "modes";
+
+/// A folder that [`MODES`] says was opened up.
+pub struct OpenedUp {
+    /// Where it is under the stage's `files`.
+    pub path: PathBuf,
+    /// Its own mode.
+    mode: u32,
+    /// Its inode there, and the mode it was opened up to: none where an earlier release of
+    /// Tracker wrote the line.
+    was: Option<(u64, u32)>,
+    /// Its name in the Trash's own `files`, where it was opened up to be moved from there or to
+    /// there: it can be in either.
+    in_trash: Option<PathBuf>,
+    /// Where in [`MODES`] the line with its mode is.
+    at: u64,
+    /// It has had its own mode back since that line was read first ([`Restored`]).
+    restored: bool,
+}
+
+impl OpenedUp {
+    /// Its own mode given back to folder `own`, which has its path now: only where that is the
+    /// one opened up, and nobody has given it another mode since. One that has had it back is given
+    /// it once more only while it has it still: written again, as its disk couldn't say it was.
+    pub fn shut(&self, own: &OwnFolder) -> io::Result<()> {
+        match self.was {
+            Some((ino, _)) if own.stat()?.st_ino != ino => Ok(()),
+            _ if self.restored => own.shut_from(self.mode, self.mode),
+            Some((_, opened)) => own.shut_from(opened, self.mode),
+            None => own.shut_from(own.opened_from(self.mode)?, self.mode),
+        }
+    }
+}
+
+/// The lines of [`MODES`] for folder `own`, about to be opened up by `bits`
+/// ([`OwnFolder::widen`]), at `path` under the stage's `files`: `is`, its inode, the mode that will
+/// leave it with and, where it is to be moved from the Trash's own `files` or to there, its name in
+/// that one (`in_trash`), which an earlier release of Tracker passes over; then its own mode in
+/// octal, a tab, and the path (a `%`, a line feed or a carriage return in either as `%25`, `%0A`,
+/// `%0D`).
+pub fn mode_lines(path: &OsStr, in_trash: Option<&OsStr>, own: &OwnFolder, bits: u32) -> io::Result<Vec<u8>> {
+    let add = |line: &mut Vec<u8>, path: &OsStr| {
+        for &b in path.as_bytes() {
+            match b {
+                b'%' | b'\n' | b'\r' => line.extend(format!("%{b:02X}").bytes()),
+                _ => line.push(b),
+            }
+        }
+    };
+    let mut line = format!("is\t{}\t{:o}", own.stat()?.st_ino, own.opens_to(bits)?).into_bytes();
+    if let Some(name) = in_trash {
+        line.push(b'\t');
+        add(&mut line, name);
+    }
+    line.extend(format!("\n{:o}\t", own.mode()).bytes());
+    add(&mut line, path);
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// A path as [`mode_lines`] has it: only one that stays in the folder it is told from.
+fn path_in(mut rest: &[u8]) -> Option<PathBuf> {
+    let mut path = Vec::with_capacity(rest.len());
+    while let Some((&b, after)) = rest.split_first() {
+        match (b, after.get(..2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                path.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                path.push(b);
+                rest = after;
+            }
+        }
+    }
+    let path = PathBuf::from(OsString::from_vec(path));
+    let inside = !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    inside.then_some(path)
+}
+
+/// The folders [`MODES`] says the modes of, the deepest first: each is reached through the
+/// ones above it, which still have the bits the removal gave them. Only what is under the
+/// stage's own files, never a path that climbs out of it.
+pub fn modes_in(text: &[u8]) -> impl Iterator<Item = OpenedUp> + '_ {
+    let was = |line: &[u8]| {
+        let mut parts = line.strip_prefix(b"is\t")?.splitn(3, |&b| b == b'\t');
+        let mut number = || std::str::from_utf8(parts.next()?).ok();
+        let was = (number()?.parse().ok()?, u32::from_str_radix(number()?, 8).ok()?);
+        Some((was, parts.next().and_then(path_in)))
+    };
+    let mut lines = text.split(|&b| b == b'\n').rev().peekable();
+    std::iter::from_fn(move || lines.next().map(|line| (line, lines.peek().and_then(|before| was(before))))).filter_map(|(line, was)| {
+        let tab = line.iter().position(|&b| b == b'\t')?;
+        let mode = u32::from_str_radix(std::str::from_utf8(&line[..tab]).ok()?, 8).ok()?;
+        let path = path_in(&line[tab + 1..])?;
+        let (was, in_trash) = was.unzip();
+        // (`line` is part of `text`.)
+        let at = (line.as_ptr() as usize - text.as_ptr() as usize) as u64;
+        Some(OpenedUp { path, mode, was, in_trash: in_trash.flatten(), at, restored: false })
+    })
+}
+
+/// Whoever gives the folders of a stage their own modes again ([`give_modes_back`]), and what it
+/// does to the disk for that.
+pub trait GivesModes {
+    /// Whether to go on: asked before each folder is looked for.
+    fn goes_on(&self) -> bool {
+        true
+    }
+
+    /// Folder `own`, `at` a name in a folder held, given the mode that `folder` says is its own
+    /// ([`OpenedUp::shut`]).
+    fn shut(&mut self, folder: &OpenedUp, own: &OwnFolder, _at: (&OwnedFd, &CStr)) -> io::Result<()> {
+        folder.shut(own)
+    }
+
+    /// All that was done on the disk of `modes`, the file [`MODES`], since that was opened, written
+    /// to it.
+    fn write_through(&mut self, modes: &File) -> io::Result<()> {
+        write_through(modes)
+    }
+
+    /// The mode at `at` in `modes` crossed out: no release reads it as one.
+    fn cross(&mut self, modes: &File, at: u64) -> io::Result<()> {
+        cross(modes, at)
+    }
+}
+
+/// [`GivesModes::write_through`] as it is done.
+pub fn write_through(modes: &File) -> io::Result<()> {
+    #[cfg(test)]
+    crate::file::tests::before(crate::file::tests::Call::Sync)?;
+    // SAFETY: a descriptor of ours.
+    if unsafe { libc::syncfs(modes.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+/// [`GivesModes::cross`] as it is done.
+pub fn cross(modes: &File, at: u64) -> io::Result<()> {
+    #[cfg(test)]
+    crate::file::tests::before(crate::file::tests::Call::Cross)?;
+    modes.write_all_at(CROSSED, at)
+}
+
+/// The folders that have their own modes again though [`MODES`] says otherwise, by where it does:
+/// kept from one [`give_modes_back`] to the next by whoever has the stage, till that is crossed out.
+/// Their owner can give them another mode from the first one on.
+#[derive(Default)]
+pub struct Restored {
+    lines: HashSet<u64>,
+    /// Why the last try left some.
+    why: Option<io::Error>,
+    /// Those modes may not be on the disk: then the lines are all that says them.
+    unwritten: bool,
+}
+
+impl Restored {
+    /// The folder whose mode is at `at` in [`MODES`] has that again, though the disk couldn't say
+    /// that it has it too.
+    pub fn add(&mut self, at: u64, why: io::Error) {
+        self.lines.insert(at);
+        (self.why, self.unwritten) = (Some(why), true);
+    }
+
+    /// Why some are crossed out no more than that: none where all are.
+    pub fn left(&self) -> Option<&io::Error> {
+        self.why.as_ref().filter(|_| !self.lines.is_empty())
+    }
+
+    /// Whether what says the modes has to stay for them, whatever else is done with the stage.
+    pub fn are_wanted(&self) -> bool {
+        self.unwritten && !self.lines.is_empty()
+    }
+
+    /// All of them crossed out in `modes`, once their modes are on the disk: each by itself, so one
+    /// that can't be keeps none of the others.
+    fn cross_out(&mut self, modes: &File, by: &mut dyn GivesModes) {
+        self.why = None;
+        if self.lines.is_empty() {
+            return;
+        }
+        let written = by.write_through(modes);
+        self.unwritten = written.is_err();
+        let mut crossed = Vec::new();
+        let done = written.and_then(|()| {
+            for &at in &self.lines {
+                match by.cross(modes, at) {
+                    Ok(()) => crossed.push(at),
+                    Err(error) => self.why = Some(error),
+                }
+            }
+            modes.sync_data()
+        });
+        match done {
+            Ok(()) => {
+                for at in crossed {
+                    self.lines.remove(&at);
+                }
+            }
+            Err(error) => self.why = Some(error),
+        }
+    }
+}
+
+/// An item with a folder that couldn't have its own mode again ([`give_modes_back`]).
+pub struct Unshut {
+    /// Its name under the stage's `files`.
+    pub item: OsString,
+    /// The folder's inode, where it was opened up to be moved to the Trash's own `files` or from
+    /// there: it is the item, and can be there.
+    pub moved: Option<u64>,
+    pub why: io::Error,
+}
+
+/// The folders that `modes`, the file [`MODES`] of a stage (opened to be read and written), says a
+/// removal opened up given their own modes again by `by`, the deepest first, each reached from the
+/// stage's `files` and never through a link: the items with one that couldn't be, and why. One opened
+/// up to be moved is looked for in the folders `elsewhere` too, by which it is: the Trash's own
+/// `files` and those of its other stages, for an emptying can have taken all that is in the Trash
+/// out of it since (all held). The folders one that couldn't be is in stay open, for it to be
+/// reached by the next time. Those done are crossed out for that time, by which their owner can have
+/// given them another mode, and are in `restored` where they can't be.
+///
+/// Only the first `whole` bytes are gone by, where that is said. An error where they can't be read,
+/// or aren't a file to read, or `by` doesn't go on (`Interrupted`; those done by then are crossed out,
+/// and the others are as they were): then nothing is known of any item.
+pub fn give_modes_back(modes: &File, whole: Option<u64>, (files, elsewhere): (&OwnedFd, &[OwnedFd]), by: &mut dyn GivesModes, restored: &mut Restored) -> io::Result<Vec<Unshut>> {
+    if !modes.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = Vec::new();
+    modes.take(whole.unwrap_or(u64::MAX)).read_to_end(&mut text)?;
+    let dev = stat_of(files)?.st_dev;
+    // (With its inode, looked at once: asked again, the disk could fail.)
+    let within = |files: &OwnedFd, path: &Path| -> io::Result<Option<(OwnFolder, u64, OwnedFd, CString)>> {
+        let mut parts = path.iter().map(|part| Ok(CString::new(part.as_bytes())?)).collect::<io::Result<Vec<_>>>()?;
+        let Some(name) = parts.pop() else { return Ok(None) };
+        let mut dir = open_at(files, c".", libc::O_PATH | libc::O_DIRECTORY)?;
+        for part in parts {
+            dir = open_at(&dir, &part, libc::O_PATH | libc::O_DIRECTORY)?;
+        }
+        let own = OwnFolder::open_at(dir.as_raw_fd(), &name)?;
+        let st = own.stat()?;
+        Ok((st.st_dev == dev).then_some((own, st.st_ino, dir, name)))
+    };
+    // (One that went, isn't the person's own folder any more, or is in one that lets nobody in since,
+    // has no mode to have.)
+    let there = |files: &OwnedFd, path: &Path| match within(files, path) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied) => Ok(None),
+        found => found,
+    };
+    let find = |folder: &OpenedUp| {
+        let Some(name) = &folder.in_trash else { return there(files, &folder.path) };
+        let mut unseen = None;
+        for (files, path) in std::iter::once((files, &folder.path)).chain(elsewhere.iter().map(|files| (files, name))) {
+            match there(files, path) {
+                Ok(Some(found)) if folder.was.is_some_and(|(ino, _)| found.1 == ino) => return Ok(Some(found)),
+                Ok(_) => {}
+                Err(error) => unseen = Some(error),
+            }
+        }
+        unseen.map_or(Ok(None), Err)
+    };
+    // (Those that one that couldn't be is reached through, itself among them.)
+    let (mut unshut, mut ways, mut goes_on) = (Vec::new(), HashSet::new(), true);
+    for mut folder in modes_in(&text) {
+        if ways.contains(&folder.path) {
+            continue;
+        }
+        goes_on = by.goes_on();
+        if !goes_on {
+            break;
+        }
+        folder.restored = restored.lines.contains(&folder.at);
+        let shut = match find(&folder) {
+            Ok(Some((own, _, dir, name))) => by.shut(&folder, &own, (&dir, &name)),
+            Ok(None) => continue,
+            Err(error) => Err(error),
+        };
+        match shut {
+            Ok(()) => {
+                restored.lines.insert(folder.at);
+            }
+            Err(why) => {
+                restored.lines.remove(&folder.at);
+                ways.extend(folder.path.ancestors().map(Path::to_owned));
+                let item = folder.path.iter().next().unwrap_or_default().to_owned();
+                unshut.push(Unshut { item, moved: folder.in_trash.and(folder.was).map(|(ino, _)| ino), why });
+            }
+        }
+    }
+    // (Also where all are done: the item can have to stay for something else.)
+    restored.cross_out(modes, by);
+    if goes_on { Ok(unshut) } else { Err(io::ErrorKind::Interrupted.into()) }
+}
+
+/// Over the first digit of a mode in [`MODES`]: no release reads that as one.
+const CROSSED: &[u8] = b"x";
+
+/// The modes that `modes`, the file [`MODES`] of a stage (opened to be read and written), says after
+/// its first `whole` bytes crossed out, on the disk: what to do where that can't be cut off. What
+/// says which folder each is of stays: with that gone and the mode there, whatever ended this
+/// between the two, any folder with the path would be given it. It ends in a line's end after, also
+/// where a line was cut short there.
+pub fn cross_out(modes: &File, whole: u64) -> io::Result<()> {
+    let mut left = vec![0; usize::try_from(modes.metadata()?.len().saturating_sub(whole)).map_err(io::Error::other)?];
+    modes.read_exact_at(&mut left, whole)?;
+    let mut at = whole;
+    for line in left.split_inclusive(|&b| b == b'\n') {
+        if line[0].is_ascii_digit() {
+            modes.write_all_at(CROSSED, at)?;
+        }
+        at += line.len() as u64;
+    }
+    if left.last().is_some_and(|&b| b != b'\n') {
+        modes.write_all_at(b"\n", at - 1)?;
+    }
+    modes.sync_data()
+}
+
+/// Whether a record left in a stage with no item of its name there, `written` then (in seconds and
+/// nanoseconds since 1970), is that of an item that
+/// has gone for good: it was written before the stage was made. One written since is another
+/// program's, which put it in the Trash as a removal took what had its name there. Where the disk
+/// doesn't say when the stage was made (`stage`, held) that isn't known, and it isn't said.
+pub fn has_gone_with_its_item(written: (i64, i64), stage: &impl AsRawFd) -> bool {
+    // SAFETY: a plain old type, written by the call.
+    let mut made: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor of the caller's, an empty path, and `made` is ours.
+    let looked = unsafe { libc::statx(stage.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_BTIME, &mut made) } == 0;
+    let made_at = (made.stx_btime.tv_sec, i64::from(made.stx_btime.tv_nsec));
+    looked && made.stx_mask & libc::STATX_BTIME != 0 && written < made_at
+}
+
+/// The items' names in a Trash that a record is there for, among the `names` in its `info`: those of
+/// the records that `is_it` says are that one. More than one where putting its item back in the
+/// Trash was cut short: the record has the name it is to have there before the item comes, and the
+/// one it had till then ([`links_nothing`] says where it can't).
+pub fn slots_of(names: Vec<OsString>, mut is_it: impl FnMut(&OsStr) -> io::Result<bool>) -> io::Result<Vec<OsString>> {
+    let mut slots = Vec::new();
+    for name in names {
+        if let Some(slot) = name.as_bytes().strip_suffix(b".trashinfo")
+            && is_it(&name)?
+        {
+            slots.push(OsStr::from_bytes(slot).to_owned());
+        }
+    }
+    Ok(slots)
+}
+
+/// Whether `error`, of giving a file a second name, says that its disk has one name for each only.
+pub fn links_nothing(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EMLINK))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::tests::{Call, failing, failing_as, looks};
     use std::{sync::Arc, time::Duration};
+
+    /// A Trash and a stage beside it with `folders`, each `0500` of its own and opened up as it left
+    /// the one for the other.
+    fn opened_up(folders: &[&str]) -> tempfile::TempDir {
+        let scratch = crate::test_dir::new("modes-");
+        for dir in ["files", "stage/files"] {
+            std::fs::create_dir_all(scratch.path().join(dir)).unwrap();
+        }
+        let mut modes = Vec::new();
+        for name in folders {
+            let folder = scratch.path().join("stage/files").join(name);
+            std::fs::create_dir(&folder).unwrap();
+            given(&folder, 0o500);
+            let own = OwnFolder::open(&folder).unwrap();
+            modes.extend(mode_lines(name.as_ref(), Some(name.as_ref()), &own, 0o200).unwrap());
+            given(&folder, 0o700);
+        }
+        std::fs::write(scratch.path().join("stage/modes"), modes).unwrap();
+        scratch
+    }
+
+    fn given(folder: &Path, mode: u32) {
+        std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(folder: &Path) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(folder).unwrap().permissions()) & 0o7777
+    }
+
+    // (How they are asked for.)
+    #[derive(Default)]
+    struct Kept(Restored);
+
+    /// The folders of [`opened_up`]'s stage given their own modes again, and Stop pressed once `stops`
+    /// of them have theirs: the items that couldn't be.
+    fn give_back(scratch: &Path, kept: &mut Kept, stops: usize) -> io::Result<Vec<OsString>> {
+        struct Stops(usize);
+        impl GivesModes for Stops {
+            fn goes_on(&self) -> bool {
+                self.0 > 0
+            }
+
+            fn shut(&mut self, folder: &OpenedUp, own: &OwnFolder, _: (&OwnedFd, &CStr)) -> io::Result<()> {
+                folder.shut(own).inspect(|()| self.0 -= 1)
+            }
+        }
+        let modes = File::options().read(true).write(true).open(scratch.join("stage/modes")).unwrap();
+        let [files, trash] = ["stage/files", "files"].map(|dir| OwnedFd::from(File::open(scratch.join(dir)).unwrap()));
+        Ok(give_modes_back(&modes, None, (&files, &[trash]), &mut Stops(stops), &mut kept.0)?.into_iter().map(|unshut| unshut.item).collect())
+    }
+    // (To here.)
+
+    /// A folder opened up to be moved has its own mode again, or is said not to and has it the next
+    /// time, whichever look at it the disk fails. (Fault: one that failed once it was found was taken
+    /// for a folder that isn't there: it was open for good, and nothing said what it had.)
+    #[test]
+    fn a_folder_that_cannot_be_looked_at_has_its_mode_the_next_time() {
+        let (mut nth, mut ends) = (0, Vec::new());
+        loop {
+            let scratch = opened_up(&["locked"]);
+            let locked = scratch.path().join("stage/files/locked");
+            let (said, failed) = failing(Call::Stat, nth, || give_back(scratch.path(), &mut Kept::default(), 9));
+            let is_known = mode_of(&locked) == 0o500 || said.is_ok_and(|unshut| unshut == ["locked"]);
+            give_back(scratch.path(), &mut Kept::default(), 9).unwrap();
+            if !failed {
+                break;
+            }
+            ends.push((is_known, mode_of(&locked)));
+            nth += 1;
+        }
+        assert!(!ends.is_empty() && ends.iter().all(|end| *end == (true, 0o500)), "{ends:?}");
+    }
+
+    /// Stop while many folders have their own modes given back ends that at the next one: those that
+    /// have theirs keep what their owner gives them since, and the others have theirs the next time.
+    /// (Fault: each of the others was still looked for, however many.)
+    #[test]
+    fn a_stop_ends_the_giving_back_of_modes() {
+        let names = ["one", "two", "three", "four", "five"];
+        let (alone, scratch) = (opened_up(&["one"]), opened_up(&names));
+        let once = looks(|| drop(give_back(alone.path(), &mut Kept::default(), 1)));
+        let mut said = None;
+        let looked = looks(|| said = give_back(scratch.path(), &mut Kept::default(), 1).err().map(|e| e.kind()));
+        assert_eq!((looked, said), (once, Some(io::ErrorKind::Interrupted)));
+        let modes = || names.map(|name| mode_of(&scratch.path().join("stage/files").join(name)));
+        // (The last written down is the first.)
+        assert_eq!(modes(), [0o700, 0o700, 0o700, 0o700, 0o500]);
+        given(&scratch.path().join("stage/files/five"), 0o700);
+        assert!(give_back(scratch.path(), &mut Kept::default(), 9).unwrap().is_empty());
+        assert_eq!(modes(), [0o500, 0o500, 0o500, 0o500, 0o700]);
+    }
+
+    /// The folders that have their own modes again keep what their owner gives them since, though the
+    /// disk fails as that is to be said: whoever has the stage tries once more, and the next removal
+    /// finds nothing left to do. (Fault: nobody heard that it had failed, nor tried the others, and
+    /// each had its own mode again at the next removal.)
+    #[test]
+    fn a_mode_given_back_is_given_once_though_the_disk_fails() {
+        for fails in [Call::Sync, Call::Cross] {
+            let names = ["one", "two", "three"];
+            let scratch = opened_up(&names);
+            let folders = names.map(|name| scratch.path().join("stage/files").join(name));
+            let mut kept = Kept::default();
+            let (said, failed) = failing(fails, 0, || give_back(scratch.path(), &mut kept, 9));
+            assert!(failed && said.unwrap().is_empty());
+            assert_eq!(folders.each_ref().map(|folder| mode_of(folder)), [0o500; 3]);
+            folders.iter().for_each(|folder| given(folder, 0o700));
+            give_back(scratch.path(), &mut kept, 9).unwrap();
+            give_back(scratch.path(), &mut Kept::default(), 9).unwrap();
+            assert_eq!(folders.each_ref().map(|folder| mode_of(folder)), [0o700; 3], "{fails:?}");
+        }
+    }
+
+    #[test]
+    fn empty_trash_cannot_swap_the_folders_during_an_ordinary_delete() {
+        let scratch = crate::test_dir::new("trash-swap-");
+        let trash = scratch.path().join("Trash");
+        let note = scratch.path().join("Notes");
+        fs::write(&note, "notes").unwrap();
+        let swap = || hold_folders(&File::open(&trash).unwrap(), Folders::Change, &mut || Err(io::ErrorKind::WouldBlock.into())).map(drop);
+        let moved = move_to_trash_in(
+            &trash,
+            &note,
+            "Notes",
+            &note,
+            || Ok(()),
+            |from, to| {
+                // The record is present. Empty Trash must not be allowed
+                // to take it away before the file lands beside it.
+                assert_eq!(swap().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                rename_new(from, to).map_err(Moved::Nowhere)
+            },
+        )
+        .unwrap();
+        swap().unwrap();
+        assert_eq!(put_back(&moved).unwrap(), note);
+        assert_eq!(fs::read(note).unwrap(), b"notes");
+    }
+
+    #[test]
+    fn empty_trash_waits_for_every_item_being_put_back() {
+        let s = Scratch::new("trash-restore-lock-");
+        let trash = s.trash();
+        let (one, two) = (s.path("one"), s.path("two"));
+        fs::write(&one, "one").unwrap();
+        fs::write(&two, "two").unwrap();
+        let (a, b) = (s.trash_it(&one).unwrap(), s.trash_it(&two).unwrap());
+        let swap = || hold_folders(&File::open(&trash).unwrap(), Folders::Change, &mut || Err(io::ErrorKind::WouldBlock.into()));
+        let emptying = swap().unwrap();
+        assert!(matches!(claim(&a), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(emptying);
+        // Restorers may hold several items at once. Only an emptying
+        // needs to wait for all of them.
+        let first = claim(&a).unwrap();
+        let second = claim(&b).unwrap();
+        drop(first);
+        assert!(matches!(swap(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(second);
+        drop(swap().unwrap());
+        assert_eq!(put_back(&a).unwrap(), one);
+        assert_eq!(put_back(&b).unwrap(), two);
+    }
+
+    /// Where the lock on a Trash's folders can't be had nobody is told that they stay as they are, nor
+    /// that they may be swapped. Only a disk with no locks at all lets an item be moved without one: no
+    /// emptying can have its turn there. (Fault: whatever failed, both went on with no lock, and an
+    /// emptying deleted what another program was moving to the Trash.)
+    #[test]
+    fn a_trash_that_cannot_be_locked_is_not_held() {
+        let scratch = crate::test_dir::new("unlocked-");
+        std::fs::create_dir(scratch.path().join("info")).unwrap();
+        let trash = File::open(scratch.path()).unwrap();
+        let held = [libc::ENOLCK, libc::EIO, libc::EOPNOTSUPP].map(|how| {
+            [Folders::Stay, Folders::Change].map(|who| {
+                let (held, failed) = failing_as(Call::Lock, 0, how, || hold_folders(&trash, who, &mut || panic!("nobody has them")));
+                assert!(failed);
+                held.map(drop).map_err(|e| e.raw_os_error())
+            })
+        });
+        let refused = |how| Err(Some(how));
+        assert_eq!(held, [[refused(libc::ENOLCK); 2], [refused(libc::EIO); 2], [Ok(()), refused(libc::EOPNOTSUPP)]]);
+    }
+
+    /// A Stop that comes just before another program lets go of the folders ends the wait for them, as
+    /// one before does. (Fault: it was asked for only while they were taken, so the emptying or the
+    /// Restore stopped went on.)
+    #[test]
+    fn a_stop_as_the_folders_come_free_ends_the_wait() {
+        let scratch = crate::test_dir::new("stopped-");
+        std::fs::create_dir(scratch.path().join("info")).unwrap();
+        let trash = File::open(scratch.path()).unwrap();
+        for (theirs, ours) in [(Folders::Stay, Folders::Change), (Folders::Change, Folders::Stay)] {
+            let mut other = Some(hold_folders(&trash, theirs, &mut || panic!("nobody has them")).unwrap());
+            let said = hold_folders(&trash, ours, &mut || if other.take().is_some() { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) });
+            assert_eq!(said.map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::Interrupted));
+        }
+    }
+
+    /// Whatever ends a mode's being crossed out partway, no other folder at that path by then is given
+    /// the mode. (Fault: which folder it was of went first, so any at the path was shut.)
+    #[test]
+    fn a_mode_partly_crossed_out_is_given_to_no_other_folder() {
+        let scratch = opened_up(&["locked"]);
+        let (modes, locked) = (scratch.path().join("stage/modes"), scratch.path().join("stage/files/locked"));
+        let was = std::fs::read(&modes).unwrap();
+        cross_out(&File::options().read(true).write(true).open(&modes).unwrap(), 0).unwrap();
+        let crossed = std::fs::read(&modes).unwrap();
+        assert_ne!(crossed, was);
+        std::fs::rename(&locked, scratch.path().join("moved")).unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        given(&locked, 0o700);
+        for done in 0..=was.len() {
+            std::fs::write(&modes, [&crossed[..done], &was[done..]].concat()).unwrap();
+            give_back(scratch.path(), &mut Kept::default(), 9).unwrap();
+            assert_eq!(mode_of(&locked), 0o700, "{done} of {} bytes", was.len());
+        }
+    }
+
+    #[test]
+    fn a_file_taking_the_name_during_a_copy_keeps_its_bytes_and_gets_no_receipt() {
+        let scratch = crate::test_dir::new("clipping-copy-");
+        let dir = scratch.path().to_owned();
+        let expected = dir.join("Notes.txt");
+        let replacement = dir.join("other");
+        fs::write(&replacement, "Someone else's notes").unwrap();
+        let (saved, body) = crate::copy::tests::during_copy(
+            move |from| {
+                // Exercise the fallback for volumes without O_TMPFILE.
+                NAMED.set(true);
+                copy_new(from, &dir, "Notes.txt")
+            },
+            || fs::rename(replacement, &expected).unwrap(),
+        );
+        let saved = saved.unwrap();
+        assert_eq!(fs::read_to_string(&expected).unwrap(), "Someone else's notes");
+        assert_eq!(saved, scratch.path().join("Notes 2.txt"));
+        assert_eq!(fs::read(saved).unwrap(), body);
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_partial_move_reports_when_its_trash_record_has_been_replaced() {
+        let s = Scratch::new("trash-partial-record-");
+        let from = s.path("Notes");
+        let record = s.trash().join("info/Notes.trashinfo");
+        fs::write(&from, "ours").unwrap();
+        let problem = move_to_trash_in(
+            &s.trash(),
+            &from,
+            "Notes",
+            &from,
+            || Ok(()),
+            |f, to| {
+                fs::copy(f, to)?;
+                fs::remove_file(&record)?;
+                fs::write(&record, "another writer")?;
+                Err(Moved::There(io::Error::other("the source stayed")))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(problem.contains("the source stayed") && problem.contains("record") && problem.contains("Notes"), "{problem}");
+        assert_eq!(fs::read(&record).unwrap(), b"another writer");
+        assert_eq!(fs::read(&from).unwrap(), b"ours");
+        assert_eq!(fs::read(s.trash().join("files/Notes")).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn a_late_retry_never_reclaims_a_different_item_or_an_edited_record() {
+        for change in ["source", "record", "payload"] {
+            let s = Scratch::new("trash-replaced-");
+            let from = s.path("Notes");
+            fs::write(&from, "first").unwrap();
+            let trash = s.trash();
+            let at = trash.join("files/Notes");
+            let record = trash.join("info/Notes.trashinfo");
+            let stopped = std::panic::catch_unwind(|| move_to_trash_in(&trash, &from, "Notes", &from, || Ok(()), |_, _| panic!("interrupted before publication")));
+            assert!(stopped.is_err());
+            match change {
+                "source" => {
+                    fs::rename(&from, s.path("before")).unwrap();
+                    fs::write(&from, "second").unwrap();
+                }
+                "record" => fs::write(&record, record_for(&s.path("Other")).unwrap()).unwrap(),
+                _ => fs::write(&at, "already here").unwrap(),
+            }
+            let previous = fs::read(&record).unwrap();
+            let second = s.trash_it(&from).unwrap();
+            assert_eq!(second, trash.join("files/Notes 2"), "{change}");
+            assert_eq!(fs::read(&record).unwrap(), previous, "{change}");
+            if change == "payload" {
+                assert_eq!(fs::read(at).unwrap(), b"already here");
+            }
+        }
+    }
+
+    #[test]
+    fn a_retry_can_reclaim_its_interrupted_trash_reservation_only() {
+        let s = Scratch::new("trash-interrupted-");
+        let source = s.path("Notes");
+        let trash = s.trash();
+        let target = trash.join("files/Notes");
+        let record = trash.join("info/Notes.trashinfo");
+        fs::write(&source, "first").unwrap();
+        // End this operation once the record is durable, before the
+        // move. Closing the descriptors leaves no owner of either lock.
+        let interrupted = std::panic::catch_unwind(|| move_to_trash_in(&trash, &source, "Notes", &source, || Ok(()), |_, _| panic!("interrupted before the move")));
+        assert!(interrupted.is_err());
+        let original = fs::read(&record).unwrap();
+        let held = File::open(&record).unwrap();
+        // A writer still at work on this same file must keep its slot.
+        let busy = Locked::new(held).unwrap();
+        let _ = move_to_trash_in(
+            &trash,
+            &source,
+            "Notes",
+            &source,
+            || Ok(()),
+            |_, taken| {
+                assert_eq!(taken, trash.join("files/Notes 2"));
+                Err(Moved::Nowhere(io::ErrorKind::Interrupted.into()))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fs::read(&record).unwrap(), original);
+        drop(busy);
+        let saved = s.trash_it(&source).unwrap();
+        assert_eq!(saved, target);
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(trash_origin(&saved).unwrap().0, source);
+        // Published records and compatible records written elsewhere
+        // retain their places even if their payload has moved on.
+        fs::rename(&saved, &source).unwrap();
+        let foreign = trash.join("info/Notes 2.trashinfo");
+        fs::write(&foreign, &original).unwrap();
+        assert_eq!(s.trash_it(&source).unwrap(), trash.join("files/Notes 3"));
+        assert_eq!(fs::read(&foreign).unwrap(), original);
+        assert!(record.exists());
+    }
 
     /// Several writers of one name at one moment each keep their own file:
     /// none is written over another's (a name found free and then written

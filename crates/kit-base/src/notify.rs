@@ -23,9 +23,11 @@
 //! `.runs(key, args)`, for a program that doesn't stay (Screenshot's
 //! saved picture: Open, Copy, Delete from the history an hour on).
 
+pub mod settings;
+
 use olo_sync::{Condvar, Mutex};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     num::NonZeroU32,
     sync::{
         Arc,
@@ -90,8 +92,12 @@ pub struct Note {
     pub no_close: bool,
     /// No sound.
     pub silent: bool,
+    /// Freedesktop sound name and volume as a percentage of its recorded level.
+    pub cue: Option<(String, u8)>,
     /// How it looks, beyond its kind.
     pub look: NoteLook,
+    /// Where a capture's banner belongs while that display is connected.
+    pub output: Option<String>,
     /// What shows the thing it's about ([`Note::shows`]).
     pub shows: Vec<String>,
     /// What its actions do once it's no longer open at this app
@@ -104,9 +110,22 @@ impl Note {
         Note { summary: summary.into(), ..Default::default() }
     }
 
+    /// Show a saved capture's banner on the display it came from.
+    pub fn on_output(mut self, output: String) -> Self {
+        self.output = Some(output);
+        self
+    }
+
     /// A job under way, `fraction` done.
     pub fn progress(summary: impl Into<String>, fraction: f32) -> Note {
         Note { summary: summary.into(), kind: NoteKind::Progress, progress: Some(fraction.clamp(0.0, 1.0)), transient: true, silent: true, ..Default::default() }
+    }
+
+    /// Ask for a theme sound at a fraction of its recorded level. The
+    /// desktop's quiet hours, volume and per-app settings still apply.
+    pub fn cue(mut self, name: impl Into<String>, volume: f32) -> Note {
+        self.cue = Some((name.into(), (volume.clamp(0.0, 1.0) * 100.0).round() as u8));
+        self
     }
 
     pub fn body(mut self, body: impl Into<String>) -> Note {
@@ -133,6 +152,14 @@ impl Note {
     /// give both, doing the same.
     pub fn shows(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Note {
         self.shows = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Keep this note unread when a different tab or pane of the same app
+    /// is in front. Handle the default action and withdraw the note when
+    /// its target is seen. Only the sender knows which target to show.
+    pub fn live_target(mut self) -> Note {
+        self.look.live_target = true;
         self
     }
 
@@ -285,7 +312,8 @@ pub enum NoteEvent {
 }
 
 enum Ask {
-    Show(NoteId, Box<Note>),
+    Show(NoteId, Box<Note>, bool),
+    Cue(String, u8),
     Close(NoteId),
     Seen(NoteId),
     /// The count, and what waits where it's said (None: a count alone).
@@ -305,6 +333,15 @@ pub struct Notifier {
 }
 
 impl Notifier {
+    /// Play a theme sound with this app’s notification rules and no banner.
+    /// On older notification services this has no effect.
+    pub fn play_cue(&self, name: &str, volume: f32) {
+        let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if percent != 0 {
+            let _ = self.to.send(Ask::Cue(name.to_owned(), percent));
+        }
+    }
+
     /// `app` is the name shown, `desktop_entry` the app's id
     /// (`olo-tracker`), for its icon and for bringing it forward.
     pub fn new(proxy: Proxy, app: &str, desktop_entry: &str) -> Notifier {
@@ -335,8 +372,24 @@ impl Notifier {
 
     /// Show `note`, or update the one `id` names; its id.
     pub fn show(&self, id: Option<NoteId>, note: Note) -> NoteId {
+        self.queue(id, note, false)
+    }
+
+    /// Show a saved capture only on a service that can hide its banner
+    /// from the next picture. A desktop upgrade can replace the service
+    /// between taking the picture and saving it.
+    pub fn show_after_capture(&self, note: Note) -> NoteId {
+        self.queue(None, note, true)
+    }
+
+    fn queue(&self, id: Option<NoteId>, note: Note, needs_hold: bool) -> NoteId {
         let id = id.unwrap_or_else(|| self.new_id());
-        let _ = self.to.send(Ask::Show(id, Box::new(note)));
+        // A close can arrive while the sender is still busy with a
+        // different note. Count the update as soon as we queue it.
+        let mut updates = self.told.updates.lock().unwrap();
+        if self.to.send(Ask::Show(id, Box::new(note), needs_hold)).is_ok() {
+            *updates.entry(id).or_default() += 1;
+        }
         id
     }
 
@@ -440,65 +493,136 @@ pub fn service_comes() -> bool {
 /// picture of one may be what's wanted). On a thread of its own: a
 /// service that doesn't answer holds up nothing past `within`.
 pub fn put_away(desktop_entry: &str, within: Duration) -> bool {
-    put_away_via(session_stream, desktop_entry, within)
+    put_away_via(session_stream, desktop_entry, within, false).is_some()
+}
+
+/// Keep this private bus connection open until the compositor has
+/// delivered every frame requested by this capture.
+#[must_use]
+pub struct CaptureHold {
+    _connection: Connection,
+    socket: std::os::unix::net::UnixStream,
+}
+
+impl Drop for CaptureHold {
+    fn drop(&mut self) {
+        // The service observes this connection leaving the bus. The
+        // caller doesn't wait for another reply after taking its frame.
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Take the app's banners off screen. Older services can only hide
+/// them for the short interval allowed by `PutAway`.
+pub fn begin_capture(desktop_entry: &str, within: Duration) -> Option<CaptureHold> {
+    put_away_via(session_stream, desktop_entry, within, true)
+}
+
+/// Call from the sharing worker after publishing its status, before
+/// requesting a frame. An older desktop or one without a notification
+/// service continues as before. A timeout or refusal stops the share.
+pub fn before_sharing() -> Result<(), String> {
+    wait_via(session_stream, Duration::from_millis(1500), Barrier::Sharing).map(drop)
+}
+
+enum Barrier {
+    Banners { entry: String, hold: bool },
+    Sharing,
 }
 
 /// [`put_away`], asked over the socket `connect` opens.
-fn put_away_via(connect: impl FnOnce() -> std::io::Result<std::os::unix::net::UnixStream> + Send + 'static, desktop_entry: &str, within: Duration) -> bool {
+fn put_away_via(connect: impl FnOnce(Instant) -> std::io::Result<std::os::unix::net::UnixStream> + Send + 'static, desktop_entry: &str, within: Duration, hold: bool) -> Option<CaptureHold> {
+    wait_via(connect, within, Barrier::Banners { entry: desktop_entry.to_owned(), hold }).ok().flatten()
+}
+
+fn wait_via(connect: impl FnOnce(Instant) -> std::io::Result<std::os::unix::net::UnixStream> + Send + 'static, within: Duration, barrier: Barrier) -> Result<Option<CaptureHold>, String> {
+    let deadline = Instant::now().checked_add(within).ok_or("invalid notifications deadline")?;
     let (tx, rx) = mpsc::channel();
     // (Whether the caller has given up, and a hold on the socket.)
     let cut: Arc<Mutex<(bool, Option<std::os::unix::net::UnixStream>)>> = Arc::default();
-    let entry = desktop_entry.to_owned();
     let theirs = cut.clone();
-    let spawned = std::thread::Builder::new().name("notify-put-away".into()).spawn(move || {
-        // The bus's socket opened here, and a hold on it left for the
-        // caller: the whole of it (the bus's handshake, which comes
-        // before any call's time runs, as well as the call) is cut off
-        // when the caller gives up, and the thread and its socket go then
-        // too, never waiting on a bus that took the socket and said nothing.
-        let asked = connect().and_then(|s| {
-            let mut cut = theirs.lock().unwrap();
-            if cut.0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "given up on"));
+    std::thread::Builder::new()
+        .name("notify-put-away".into())
+        .spawn(move || {
+            // The bus's socket opened here, and a hold on it left for the
+            // caller: the whole of it (the bus's handshake, which comes
+            // before any call's time runs, as well as the call) is cut off
+            // when the caller gives up, and the thread and its socket go then
+            // too, never waiting on a bus that took the socket and said nothing.
+            let connected = connect(deadline);
+            if let Err(error) = &connected
+                && matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+            {
+                let _ = tx.send(Ok(None));
+                return;
             }
-            cut.1 = Some(s.try_clone()?);
-            Ok(s)
-        });
-        let asked = asked.map_err(zbus::Error::from).and_then(|s| zbus::blocking::connection::Builder::async_io_unix_stream(s).method_timeout(within).build()).and_then(|c| {
-            let r = c.call_method(Some(NAME), olo_protocol::notifications::CONTROL_PATH, Some(olo_protocol::notifications::CONTROL), "PutAway", &(entry.as_str(),)).map(|_| ());
-            let _ = c.close();
-            r
-        });
-        if let Err(e) = &asked {
-            tracing::debug!("notifications: their banners not put away: {e}");
-        }
-        let _ = tx.send(asked.is_ok());
-    });
-    let answered = spawned.is_ok() && rx.recv_timeout(within).unwrap_or(false);
-    // (Answered or given up on, done with: whatever it's still doing ends.)
+            let asked = connected.and_then(|s| {
+                let mut cut = theirs.lock().unwrap();
+                if cut.0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "given up on"));
+                }
+                cut.1 = Some(s.try_clone()?);
+                Ok(s)
+            });
+            let asked = asked
+                .map_err(zbus::Error::from)
+                .and_then(|s| zbus::blocking::connection::Builder::async_io_unix_stream(s).method_timeout(deadline.saturating_duration_since(Instant::now())).build())
+                .and_then(|c| {
+                    use olo_protocol::notifications::{CONTROL, CONTROL_PATH};
+                    let answer = match barrier {
+                        Barrier::Sharing => match c.call_method(Some(NAME), CONTROL_PATH, Some(CONTROL), "BeforeSharing", &()) {
+                            Err(e) if no_such_peer(&e) => return Ok(None),
+                            Err(zbus::Error::MethodError(name, ..))
+                                if matches!(name.as_str(), "org.freedesktop.DBus.Error.UnknownMethod" | "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.UnknownObject") =>
+                            {
+                                return Ok(None);
+                            }
+                            result => result?,
+                        },
+                        Barrier::Banners { entry, hold } => {
+                            let call = |method: &str| c.call_method(Some(NAME), CONTROL_PATH, Some(CONTROL), method, &(entry.as_str(),));
+                            match call(if hold { "BeginCapture" } else { "PutAway" }) {
+                                Err(zbus::Error::MethodError(name, ..)) if hold && name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => call("PutAway")?,
+                                result => result?,
+                            }
+                        }
+                    };
+                    answer.body().deserialize::<()>()?;
+                    Ok(Some(c))
+                });
+            let _ = tx.send(asked.map_err(|e| format!("notifications: {e}")));
+        })
+        .map_err(|e| e.to_string())?;
+    let answered = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Err("notifications did not confirm that the banners were hidden".to_owned()));
     let mut cut = cut.lock().unwrap();
     cut.0 = true;
-    if let Some(socket) = cut.1.take() {
-        let _ = socket.shutdown(std::net::Shutdown::Both);
+    match (answered, cut.1.take()) {
+        (Ok(Some(connection)), Some(socket)) => Ok(Some(CaptureHold { _connection: connection, socket })),
+        (result, socket) => {
+            if let Some(socket) = socket {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+            result.map(|_| None)
+        }
     }
-    answered
 }
 
 /// The session bus's socket, connected: a path's, or an abstract one's,
 /// as its address says (the only kinds Olo's session has).
-fn session_stream() -> std::io::Result<std::os::unix::net::UnixStream> {
+fn session_stream(deadline: Instant) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use olo_protocol::UnixDeadlineStream;
     use zbus::address::transport::{Transport, UnixSocket};
     let unsupported = || std::io::Error::new(std::io::ErrorKind::Unsupported, "the session bus isn't at a unix socket");
     let address = zbus::Address::session().map_err(|_| unsupported())?;
     let Transport::Unix(unix) = address.transport() else { return Err(unsupported()) };
-    match unix.path() {
-        UnixSocket::File(path) => std::os::unix::net::UnixStream::connect(path),
-        UnixSocket::Abstract(name) => {
-            use std::os::linux::net::SocketAddrExt as _;
-            std::os::unix::net::UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(name.as_encoded_bytes())?)
-        }
-        _ => Err(unsupported()),
+    let stream = match unix.path() {
+        UnixSocket::File(path) => UnixDeadlineStream::connect_until(path, deadline)?,
+        UnixSocket::Abstract(name) => UnixDeadlineStream::connect_abstract_until(name.as_encoded_bytes(), deadline)?,
+        _ => return Err(unsupported()),
     }
+    .into_stream();
+    stream.set_write_timeout(None)?;
+    Ok(stream)
 }
 
 /// Ours ↔ the service's ids, both ways; and who the service is.
@@ -527,6 +651,7 @@ struct Ids {
 /// for its callback, and those it has returned from.
 #[derive(Default)]
 struct Told {
+    updates: Mutex<HashMap<NoteId, usize>>,
     count: Mutex<Count>,
     changed: Condvar,
     #[cfg(test)]
@@ -582,19 +707,63 @@ impl Told {
 struct Delivery {
     events: Events,
     told: Arc<Told>,
-    to: Mutex<Option<mpsc::Sender<NoteEvent>>>,
+    callbacks: Mutex<Callbacks>,
+}
+
+#[derive(Default)]
+struct Callbacks {
+    to: Option<mpsc::Sender<NoteEvent>>,
+    /// A close waiting on an update and the events that came after it.
+    held: VecDeque<NoteEvent>,
 }
 
 impl Delivery {
     fn new(events: Events) -> Arc<Delivery> {
-        Arc::new(Delivery { events, told: Arc::default(), to: Mutex::new(None) })
+        Arc::new(Delivery { events, told: Arc::default(), callbacks: Mutex::default() })
+    }
+
+    fn waiting(&self, event: &NoteEvent) -> bool {
+        matches!(event, NoteEvent::Closed { id } if self.told.updates.lock().unwrap().contains_key(id))
+    }
+
+    /// An update succeeded or failed. A new card supersedes the close
+    /// of the old one. If every update failed, tell the app it closed.
+    fn shown(&self, id: NoteId, sent: bool) {
+        let mut callbacks = self.callbacks.lock().unwrap();
+        {
+            let mut updates = self.told.updates.lock().unwrap();
+            if let Some(count) = updates.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    updates.remove(&id);
+                }
+            }
+        }
+        if sent {
+            callbacks.held.retain(|e| !matches!(e, NoteEvent::Closed { id: closed } if *closed == id));
+        }
+        while let Some(event) = callbacks.held.pop_front() {
+            if self.waiting(&event) {
+                callbacks.held.push_front(event);
+                break;
+            }
+            self.enqueue(&mut callbacks.to, event);
+        }
     }
 
     /// Queues `event` for the app's callback. (Pushed under the ids'
     /// lock, by the listener and the sender alike: the queue's order is
     /// the order they were decided in.)
     fn push(&self, event: NoteEvent) {
-        let mut to = self.to.lock().unwrap();
+        let mut callbacks = self.callbacks.lock().unwrap();
+        if !callbacks.held.is_empty() || self.waiting(&event) {
+            callbacks.held.push_back(event);
+        } else {
+            self.enqueue(&mut callbacks.to, event);
+        }
+    }
+
+    fn enqueue(&self, to: &mut Option<mpsc::Sender<NoteEvent>>, event: NoteEvent) {
         if to.is_none() {
             let (tx, rx) = mpsc::channel::<NoteEvent>();
             let (events, told) = (self.events.clone(), self.told.clone());
@@ -763,6 +932,9 @@ fn args(note: &Note, entry: &str) -> (String, Vec<String>, HashMap<&'static str,
     use zbus::zvariant::Value;
     let mut hints: HashMap<&'static str, Value<'static>> = HashMap::new();
     hints.insert("desktop-entry", Value::from(entry.to_owned()));
+    if let Some(output) = &note.output {
+        hints.insert(hint::OUTPUT, Value::from(output.clone()));
+    }
     let (kind, urgency) = match note.kind {
         NoteKind::Information => ("information", 1u8),
         NoteKind::Important => ("important", 1),
@@ -782,8 +954,11 @@ fn args(note: &Note, entry: &str) -> (String, Vec<String>, HashMap<&'static str,
         hints.insert(hint::NO_CLOSE, Value::from(true));
         hints.insert("resident", Value::from(true));
     }
-    if note.silent {
+    if note.silent || matches!(note.cue, Some((_, 0))) {
         hints.insert("suppress-sound", Value::from(true));
+    } else if let Some((name, volume)) = &note.cue {
+        hints.insert("sound-name", Value::from(name.clone()));
+        hints.insert(hint::SOUND_VOLUME, Value::from((*volume).min(100)));
     }
     let look = &note.look;
     if let Some([r, g, b]) = look.accent {
@@ -814,6 +989,9 @@ fn args(note: &Note, entry: &str) -> (String, Vec<String>, HashMap<&'static str,
     }
     if look.answers {
         hints.insert(hint::ANSWERS, Value::from(true));
+    }
+    if look.live_target {
+        hints.insert(hint::LIVE_TARGET, Value::from(true));
     }
     if !note.shows.is_empty() {
         hints.insert(hint::SHOW, Value::from(note.shows.clone()));
@@ -856,13 +1034,38 @@ fn serve(from: mpsc::Receiver<Ask>, delivery: Arc<Delivery>, app: String, entry:
                 .and_then(|conn| Subscription::start(conn, delivery.clone()).inspect_err(|e| tracing::warn!("could not listen for notification actions: {e}")).ok());
         }
         let Some(s) = &subscription else {
+            if let Ask::Show(id, ..) = ask {
+                delivery.shown(id, false);
+            }
             unsent = true;
             continue;
         };
         let ids = &s.ids;
         let r = match ask {
             Ask::Sync(_) => Ok(()),
-            Ask::Show(id, note) => {
+            Ask::Cue(name, volume) => {
+                let controls = (olo_protocol::notifications::CONTROL_PATH, olo_protocol::notifications::CONTROL);
+                s.ask(NAME, controls, "PlayCue", &(app.as_str(), name.as_str(), volume)).map(|_| ())
+            }
+            Ask::Show(id, note, needs_hold) => {
+                let capture_peer = if needs_hold {
+                    // Address Notify to the very connection that advertised
+                    // the hold, even if another service takes its name.
+                    let peer = s.ask(NAME, SERVICE, "GetCapabilities", &()).ok().and_then(|r| {
+                        let capabilities = r.body().deserialize::<Vec<String>>().ok()?;
+                        if !capabilities.iter().any(|c| c == olo_protocol::notifications::CAPTURE_HOLD) {
+                            return None;
+                        }
+                        r.header().sender().map(|n| n.to_string())
+                    });
+                    if peer.is_none() {
+                        delivery.shown(id, false);
+                        continue;
+                    }
+                    peer
+                } else {
+                    None
+                };
                 // An update goes to the service that has the note, by its
                 // own connection: one started again since knows nothing of
                 // its number (another app's note may have it now). Gone, the
@@ -891,7 +1094,7 @@ fn serve(from: mpsc::Receiver<Ask>, delivery: Arc<Delivery>, app: String, entry:
                         }
                         other => other,
                     },
-                    _ => notify(NAME, 0),
+                    _ => notify(capture_peer.as_deref().unwrap_or(NAME), 0),
                 };
                 #[cfg(test)]
                 s.delivery.told.seams.at(&tests_seam::Point::Answered);
@@ -899,6 +1102,7 @@ fn serve(from: mpsc::Receiver<Ask>, delivery: Arc<Delivery>, app: String, entry:
                 // (Its number known, or nothing sent: what was kept
                 // meanwhile reaches the app before any read after.)
                 let mut ids = ids.lock().unwrap();
+                s.delivery.shown(id, sent.is_ok());
                 for event in ids.settled(id, sent.as_ref().ok()) {
                     s.delivery.push(event);
                 }
@@ -1180,154 +1384,7 @@ impl Subscription {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A note the service gave a new number (it sent the note again as
-    /// its number before was closing) is closed only by a close of its new
-    /// number: a close of the one before closes nothing. Before, that close
-    /// let go of the new number and said the note was closed, and the app's
-    /// own close of it after did nothing.
-    #[test]
-    fn a_close_of_a_notes_number_before_closes_nothing() {
-        let mut ids = Ids::default();
-        let note = NoteId(7);
-        ids.sent(note, 4);
-        ids.tokens.insert(4, "token".into());
-        ids.sent(note, 9);
-        assert_eq!(ids.closed(4), None, "a close of the note's number before closed it");
-        assert_eq!((ids.server.get(&note), ids.tokens.get(&4)), (Some(&9), None));
-        assert_eq!(ids.closed(9), Some(note));
-        assert!(ids.server.is_empty() && ids.ours.is_empty());
-    }
-
-    /// The service that had a note gone from the bus (started again): its numbers are forgotten, and the
-    /// note is sent anew to whichever service there is, never by a number another note may have now.
-    #[test]
-    fn a_service_gone_from_the_bus_has_its_numbers_forgotten() {
-        assert!(no_such_peer(&zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(":1.42".into())))));
-        assert!(no_such_peer(&zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(":1.42".into())))));
-        assert!(!no_such_peer(&zbus::Error::Failure("refused".into())));
-        let ids = Mutex::new(Ids::default());
-        {
-            let mut i = ids.lock().unwrap();
-            i.answered_by(Some(":1.42".into()));
-            i.server.insert(NoteId(3), 7);
-            i.ours.insert(7, NoteId(3));
-        }
-        assert_eq!(known(&ids, NoteId(3)), (7, Some(":1.42".to_owned())));
-        assert!(forget_if_gone(&ids, Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(":1.42".into()))))).is_ok());
-        assert_eq!(known(&ids, NoteId(3)), (0, None));
-    }
-
-    /// A put-away given up on is given up on whole: a bus that takes the socket and then says nothing (in its
-    /// handshake, before any call's time runs) keeps neither the caller past its time nor the thread and its
-    /// socket after (they piled up, one a capture, while it said nothing).
-    #[test]
-    fn a_put_away_given_up_on_keeps_nothing() {
-        use std::io::Read as _;
-        let dir = crate::test_dir::with_limit("notify-", 107 - "/bus".len());
-        let path = dir.path().join("bus");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let started = std::time::Instant::now();
-        let to = path.clone();
-        assert!(!put_away_via(move || std::os::unix::net::UnixStream::connect(&to), "olo-screenshot", Duration::from_millis(200)));
-        assert!(started.elapsed() < Duration::from_secs(2), "the caller waited {:?}", started.elapsed());
-        // The bus's end: what the client said (its handshake's start), then the end of it, the socket let go of.
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut said = Vec::new();
-        let read = s.read_to_end(&mut said);
-        assert!(read.is_ok(), "the socket was kept open: {read:?}");
-        // (Nothing read passes too: on a busy machine the caller's time can run out after the
-        // connect and before the handshake's first word, or before the connect was handed over.
-        // Either is a put-away given up on whole, which is what this test asks; that the client
-        // spoke first, 200 ms doesn't promise.)
-        assert!(said.is_empty() || said.starts_with(b"\0AUTH"), "{said:?}");
-    }
-
-    #[test]
-    fn notify_arguments() {
-        let n = Note::progress("Copying", 0.425);
-        let (_, actions, hints, timeout) = args(&n, "olo-tracker");
-        assert!(actions.is_empty() && timeout == -1);
-        assert_eq!(hints["value"], zbus::zvariant::Value::from(43i32));
-        assert_eq!(hints["x-olo-type"], zbus::zvariant::Value::from("progress"));
-        assert_eq!(hints["transient"], zbus::zvariant::Value::from(true));
-        let e = Note::new("Couldn't copy").body("a < b").kind(NoteKind::Error).action("default", "Show");
-        let (body, actions, hints, timeout) = args(&e, "olo-tracker");
-        assert_eq!(body, "a &lt; b");
-        assert_eq!(actions, vec!["default".to_owned(), "Show".to_owned()]);
-        assert_eq!((hints["urgency"].clone(), timeout), (zbus::zvariant::Value::from(2u8), 0));
-        assert!(!hints.contains_key(hint::ACCENT), "no look unless asked");
-        let shot = Note::new("Screenshot").accent([0x25, 0xd3, 0x66]).badge("PNG").field("Size", "1.2 MB").image("/tmp/a.png").size(CardSize::Large);
-        let (_, _, hints, _) = args(&shot, "olo-screenshot");
-        assert_eq!(hints[hint::ACCENT], zbus::zvariant::Value::from("#25d366"));
-        assert_eq!(hints[hint::IMAGE], zbus::zvariant::Value::from("/tmp/a.png"));
-        assert_eq!(hints[hint::SIZE], zbus::zvariant::Value::from("large"));
-        assert_eq!(hints[hint::FIELDS], zbus::zvariant::Value::from(vec![("Size".to_owned(), "1.2 MB".to_owned())]));
-        let chat = Note::new("Ann").body("lunch?").action("default", "Show").reply("Reply to Ann");
-        let (_, actions, hints, _) = args(&chat, "olo-telegram");
-        assert_eq!(actions, ["default", "Show", "inline-reply", "Reply"]);
-        assert_eq!(hints["x-kde-reply-placeholder-text"], zbus::zvariant::Value::from("Reply to Ann"));
-        // What shows the thing it's about: only when said.
-        assert!(!hints.contains_key(hint::SHOW));
-        let agent = Note::new("Claude Code needs your answer").action("default", "Show").shows(["--show-shell", "17"]);
-        let (_, _, hints, _) = args(&agent, "olo-terminal");
-        assert_eq!(hints[hint::SHOW], zbus::zvariant::Value::from(vec!["--show-shell".to_owned(), "17".to_owned()]));
-        assert!(!hints.contains_key(hint::RUNS) && !hints.contains_key(hint::FILE));
-        // What each action does once the app has gone (the last said for a key is what's kept), and the file
-        // it's about.
-        let saved = Note::new("screenshot4.png")
-            .image("/p/screenshot4.png")
-            .file("/p/screenshot4.png")
-            .action("copy", "Copy")
-            .runs("copy", ["--saved", "copy"])
-            .runs("copy", ["--saved", "copy", "/p/screenshot4.png"])
-            .action("delete", "Delete")
-            .runs("delete", ["--saved", "delete", "/p/screenshot4.png"]);
-        let (_, actions, hints, _) = args(&saved, "olo-screenshot");
-        assert_eq!(actions, ["copy", "Copy", "delete", "Delete"]);
-        assert_eq!(hints[hint::FILE], zbus::zvariant::Value::from("/p/screenshot4.png"));
-        let runs: HashMap<String, Vec<String>> = HashMap::try_from(hints[hint::RUNS].try_clone().unwrap()).unwrap();
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs["copy"], ["--saved", "copy", "/p/screenshot4.png"]);
-        assert_eq!(runs["delete"], ["--saved", "delete", "/p/screenshot4.png"]);
-    }
-
-    /// `sync` is answered by the notifier's thread in its turn, without a connection made for it (a test
-    /// asks nothing else of it, so no bus is reached: nothing goes to a desktop's notifications), and a
-    /// notifier whose thread has gone doesn't wait.
-    #[test]
-    fn sync_is_answered_in_its_turn() {
-        let (to, from) = mpsc::channel();
-        let delivery = Delivery::new(Arc::new(|_| {}));
-        let thread = std::thread::spawn(move || run(from, delivery, "Screenshot".into(), "olo-screenshot".into()));
-        let notes = Notifier { to, next: Arc::new(AtomicU64::new(1)), told: Arc::default() };
-        assert!(notes.sync(Duration::from_secs(5)), "sync said nothing");
-        assert!(notes.sync(Duration::from_secs(5)));
-        let (to, from) = mpsc::channel::<Ask>();
-        drop(from);
-        assert!(!Notifier { to, next: Arc::new(AtomicU64::new(1)), told: Arc::default() }.sync(Duration::from_secs(5)));
-        drop(notes);
-        thread.join().unwrap();
-    }
-
-    /// A note that couldn't be sent (no bus to send it on: a test's, which reaches none) is said by the next
-    /// `sync`, and only by it.
-    #[test]
-    fn sync_says_a_note_went_unsent() {
-        let (to, from) = mpsc::channel();
-        let delivery = Delivery::new(Arc::new(|_| {}));
-        let thread = std::thread::spawn(move || serve(from, delivery, "Screenshot".into(), "olo-screenshot".into(), || Err(zbus::Error::Failure("no bus".into()))));
-        let notes = Notifier { to, next: Arc::new(AtomicU64::new(1)), told: Arc::default() };
-        notes.show(None, Note::new("screenshot1.png"));
-        assert!(!notes.sync(Duration::from_secs(5)), "an unsent note was said sent");
-        assert!(notes.sync(Duration::from_secs(5)), "nothing asked since");
-        drop(notes);
-        thread.join().unwrap();
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod bus;

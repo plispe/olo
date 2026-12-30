@@ -155,7 +155,7 @@ impl PinsPane {
             view.update(cx, |v, _| v.reveal_in(&scroll));
             self.link_views.insert(key.clone(), view);
         }
-        let link = LinkLook { dim: look.dim, bold: look.bold, mono: look.mono, size: Some(look.size(self.set)), ink: look.ink, surface: look.surface, width };
+        let link = LinkLook { dim: look.dim, bold: look.bold, mono: look.mono, size: Some(look.size(self.set)), ink: look.ink, surface: look.surface, width, unlabelled: false };
         let view = &self.link_views[&key];
         view.update(cx, |v, cx| v.set(words, link, cx));
         view.element()
@@ -174,7 +174,7 @@ impl PinsPane {
                 WordsLink { range: link.range, target: target.into(), tip: tip.into(), kind, written: link.written }
             })
             .collect();
-        Words { text: linked.text, links, quiet: linked.sites }
+        Words { text: linked.text, links, quiet: linked.sites, code: Vec::new() }
     }
 
     /// Where a link to a place goes, in words: its section and its pin by their titles.
@@ -199,7 +199,7 @@ impl PinsPane {
 /// A web link's tip: where it opens, and under that the address as its agent wrote it, cut
 /// in its middle past 120 characters with its scheme and host whole, then its host in ASCII
 /// where it was written otherwise.
-fn web_tip(written: &str, host: &str, idn: bool) -> String {
+pub(crate) fn web_tip(written: &str, host: &str, idn: bool) -> String {
     let cut = olo_kit::links::cut_address(written, 24, |s: &str| s.chars().count() <= 120);
     let opens = olo_kit::words::tr("Opens in your browser");
     if idn { format!("{opens}\n{cut} ({host})") } else { format!("{opens}\n{cut}") }
@@ -273,16 +273,32 @@ mod tests {
                 tabs += 1;
             }
         };
+        let opened_guide = || {
+            let until = std::time::Instant::now() + WAIT;
+            while !opened.exists() {
+                assert!(std::time::Instant::now() < until, "the browser never received the link");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(std::fs::read_to_string(&opened).unwrap(), "https://example.org/guide");
+            std::fs::remove_file(&opened).unwrap();
+        };
         tab_to("the guide");
         ask(&window, |_, cx| cx.headless_key("enter")).recv_timeout(WAIT).expect("the display thread takes the key");
-        let until = std::time::Instant::now() + WAIT;
-        while !opened.exists() {
-            assert!(std::time::Instant::now() < until, "Return opened nothing");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(std::fs::read_to_string(&opened).unwrap(), "https://example.org/guide");
+        opened_guide();
 
-        tab_to("http://mirror.example.org/");
+        let mirror = "http://mirror.example.org/";
+        tab_to(mirror);
+        let guide = named(&nodes, "Link", "the guide")[0];
+        let click = |x| {
+            let at = point(px(x), px(guide.y + guide.height / 2.));
+            ask(&window, move |_, cx| cx.headless_click(at)).recv_timeout(WAIT).expect("the display took the press");
+            olo_kit::lint::settle(&window);
+            assert!(named(&olo_kit::lint::nodes(&window), "Link", mirror)[0].focused, "the click took the keyboard from the mirror");
+        };
+        click(guide.x - 10.); // Inside the word “Read”.
+        assert!(!opened.exists());
+        click(guide.x + guide.width / 2.);
+        opened_guide();
         ask(&window, |_, cx| cx.headless_key("enter")).recv_timeout(WAIT).expect("the display thread takes the key");
         let alert = |nodes: &Vec<UiNode>| nodes.iter().any(|n| n.name.as_deref() == Some("The link couldn’t be opened."));
         let until = std::time::Instant::now() + WAIT;

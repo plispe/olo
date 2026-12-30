@@ -55,13 +55,9 @@ const REX: Option<&str> = Some("olo.rex");
 /// terminals are its window's heart, is one (Ben, 2026-12-05: its ⌘C and
 /// ⌘V reached the terminal as the program's Ctrl+C and Ctrl+V).
 ///
-/// **A terminal's window can't tell ⌘X from ⇧⌘X**: the Shift the command
-/// key brings and the person's own are one to it, and of two items with
-/// those keys the first that is on answers to both. Terminal has such
-/// pairs (Undo and Redo, Find Again and Find Previous: ⇧⌘Z undoes while
-/// only Undo is on); Rex's keys have none (the test below). Telling
-/// them apart is the keyboard path's to do, for both: docs/TODO.md,
-/// "The command key's Shift in a terminal".
+/// Terminal and Rex menus can distinguish paired shortcuts using
+/// version 2 of `olo_key_cancel_v1`. Older clients and compositors
+/// still see the same keys for ⌘X and ⇧⌘X.
 pub const OLO_TERMINALS: &[&str] = &["olo.terminal", "olo.rex", "olo.armada"];
 
 /// These apps can collect two-step menu shortcuts in the focused window.
@@ -82,6 +78,7 @@ const DOCTOR: Option<&str> = Some("olo.doctor");
 const SPEEDTEST: Option<&str> = Some("olo.speedtest");
 const TODO: Option<&str> = Some("olo.todo");
 const PHONE: Option<&str> = Some("olo.phone");
+const MAIL: Option<&str> = Some("olo.mail");
 const CALENDAR: Option<&str> = Some("olo.calendar");
 const WEATHER: Option<&str> = Some("olo.weather");
 const DISKBACKUP: Option<&str> = Some("olo.diskbackup");
@@ -116,6 +113,7 @@ pub const APPS: &[(&str, &str)] = &[
     ("olo.speedtest", "Speed Test"),
     ("olo.todo", "To-Do"),
     ("olo.phone", "Phone"),
+    ("olo.mail", "Mail"),
     ("olo.calendar", "Calendar"),
     ("olo.camera", "Camera"),
     ("olo.browser", "Browser"),
@@ -207,6 +205,9 @@ pub const APP_KEYS: &[AppKey] = &[
     // ⌘], Explorer's Alt+← and Alt+→), as Tracker's and Logs' have been.
     k("app.back", None, "back", "Back", &["Cmd+BracketLeft"], &["Alt+Left"], &["Alt+BracketLeft"]),
     k("app.forward", None, "forward", "Forward", &["Cmd+BracketRight"], &["Alt+Right"], &["Alt+BracketRight"]),
+    // The Controls example uses a profile shortcut without adding a
+    // demonstration app to Preferences' list.
+    k("controls.count", Some("olo.controls"), "count", "Count", &["Cmd+K"], &["Ctrl+K"], &["Alt+K"]),
     // Tracker: Finder's on a Mac, Explorer's on Windows, Tracker's on BeOS.
     // (A new window: ⌘N as Finder's, Ctrl+N as Explorer's; BeOS's Tracker
     // had none, Alt+N its New Folder.)
@@ -265,9 +266,8 @@ pub const APP_KEYS: &[AppKey] = &[
     // of panes' for the rest (⌘W closes the pane the keyboard is in, the
     // tab with its last; ⌘D splits). Its windows are terminal-style
     // ([`OLO_TERMINALS`]): on Windows these are Ctrl+Shift ones; and
-    // with a Mac's or BeOS's keys no two of them differ by Shift alone,
-    // which a terminal's window can't tell: Split Down, Copy Mode and
-    // Find Previous are the Option key's (⌥⌘D, ⌥⌘C, ⌥⌘G), not ⇧⌘'s.
+    // on Mac and BeOS profiles Split Down, Copy Mode and Find Previous
+    // retain the Option key (⌥⌘D, ⌥⌘C, ⌥⌘G).
     k("rex.new-window", REX, "app.new_window", "New Window", &["Cmd+N"], &["Ctrl+Shift+N"], &["Alt+N"]),
     k("rex.new-tab", REX, "window.new", "New Tab", &["Cmd+T"], &["Ctrl+Shift+T"], &["Alt+T"]),
     k("rex.close-pane", REX, "pane.close", "Close Pane", &["Cmd+W"], &["Ctrl+Shift+W"], &["Alt+W"]),
@@ -347,9 +347,12 @@ pub const APP_KEYS: &[AppKey] = &[
     k("viewer.zoom-out", VIEWER, "zoom-out", "Zoom Out", &["Cmd+Minus"], &["Ctrl+Minus"], &["Alt+Minus"]),
     k("viewer.zoom-100", VIEWER, "zoom-100", "Actual Size", &["Cmd+0"], &["Ctrl+0"], &["Alt+0"]),
     k("viewer.zoom-fit", VIEWER, "zoom-fit", "Zoom to Fit", &["Cmd+9"], &["Ctrl+9"], &["Alt+9"]),
+    k("viewer.video-fill", VIEWER, "video-fill", "Zoom to Fill", &["Cmd+Shift+9"], &["Ctrl+Shift+9"], &["Alt+Shift+9"]),
+    k("viewer.edit-video", VIEWER, "toggle-video-edit", "Start or Finish Editing a Video", &["Cmd+E"], &["Ctrl+E"], &["Alt+E"]),
+    k("viewer.trim", VIEWER, "trim", "Trim…", &["Cmd+T"], &["Ctrl+T"], &["Alt+T"]),
     k("viewer.rotate-left", VIEWER, "rotate-left", "Rotate Left", &["Cmd+L"], &["Ctrl+L"], &["Alt+L"]),
     k("viewer.rotate-right", VIEWER, "rotate-right", "Rotate Right", &["Cmd+R"], &["Ctrl+R"], &["Alt+R"]),
-    k("viewer.crop", VIEWER, "crop", "Crop", &["Cmd+K"], &["Ctrl+K"], &["Alt+K"]),
+    k("viewer.crop", VIEWER, "crop", "Crop Image or Add Mark", &["Cmd+K"], &["Ctrl+K"], &["Alt+K"]),
     k("viewer.prev-file", VIEWER, "prev-file", "Previous File", &["Cmd+BracketLeft"], &["Ctrl+BracketLeft"], &["Alt+BracketLeft"]),
     k("viewer.next-file", VIEWER, "next-file", "Next File", &["Cmd+BracketRight"], &["Ctrl+BracketRight"], &["Alt+BracketRight"]),
     k("viewer.tool-select", VIEWER, "tool-select", "Select tool", &["Cmd+1"], &["Ctrl+1"], &["Alt+1"]),
@@ -364,7 +367,7 @@ pub const APP_KEYS: &[AppKey] = &[
     k("viewer.fit-width", VIEWER, "fit-width", "Fit Width", &["Cmd+8"], &["Ctrl+8"], &["Alt+8"]),
     k("viewer.full-screen", VIEWER, "fullscreen", "Full Screen", &["Ctrl+Cmd+F"], &["F11"], &["Alt+Shift+F"]),
     k("viewer.presentation", VIEWER, "presentation", "Presentation", &["Cmd+Shift+P"], &["F5"], &["Alt+Shift+P"]),
-    k("viewer.export", VIEWER, "export", "Export Flattened PDF", &["Cmd+Shift+E"], &["Ctrl+Shift+E"], &["Alt+Shift+E"]),
+    k("viewer.export", VIEWER, "export", "Export Flattened PDF or Video", &["Cmd+Shift+E"], &["Ctrl+Shift+E"], &["Alt+Shift+E"]),
     k("viewer.flip-h", VIEWER, "flip-h", "Flip Horizontal", &["Cmd+Shift+H"], &["Ctrl+Shift+H"], &["Alt+Shift+H"]),
     k("viewer.flip-v", VIEWER, "flip-v", "Flip Vertical", &["Cmd+Shift+V"], &["Ctrl+Shift+V"], &["Alt+Shift+V"]),
     k("viewer.resize", VIEWER, "resize", "Adjust Size", &["Cmd+Shift+I"], &["Ctrl+Shift+I"], &["Alt+Shift+I"]),
@@ -411,7 +414,7 @@ pub const APP_KEYS: &[AppKey] = &[
     k("disk-usage.up", DISK_USAGE, "up", "Up a level", &["Cmd+Up"], &["Alt+Up"], &["Alt+Up"]),
     k("drive-setup.eject", Some("olo.drive-setup"), "eject", "Eject", &["Cmd+E"], &["Ctrl+E"], &["Alt+E"]),
     k("doctor.check", DOCTOR, "check", "Check Again", &["Cmd+R"], &["F5"], &["Alt+R"]),
-    k("doctor.fix-all", DOCTOR, "fix-all", "Fix and apply what's checked", &["Shift+Cmd+F"], &["Ctrl+Shift+F"], &["Shift+Alt+F"]),
+    k("doctor.fix-all", DOCTOR, "fix-all", "Fix and apply what’s checked", &["Shift+Cmd+F"], &["Ctrl+Shift+F"], &["Shift+Alt+F"]),
     k("doctor.choose-all", DOCTOR, "choose-all", "Check everything", &["Cmd+A"], &["Ctrl+A"], &["Alt+A"]),
     k("speedtest.start", SPEEDTEST, "start", "Start Test", &["Cmd+R"], &["F5"], &["Alt+R"]),
     k("speedtest.stop", SPEEDTEST, "stop", "Stop", &["Cmd+Period"], &["Ctrl+Period"], &["Alt+Period"]),
@@ -429,14 +432,17 @@ pub const APP_KEYS: &[AppKey] = &[
     k("todo.board", TODO, "layout:board", "As a board", &["Cmd+B"], &["Ctrl+B"], &["Alt+B"]),
     k("todo.list", TODO, "layout:list", "As a list", &["Cmd+L"], &["Ctrl+L"], &["Alt+L"]),
     k("todo.details", TODO, "details", "Hide or show the details", &["Cmd+I"], &["Ctrl+I"], &["Alt+I"]),
-    k("todo.paste-attachment", TODO, "paste-attachment", "Attach what's on the clipboard", &["Shift+Cmd+V"], &["Ctrl+Shift+V"], &["Alt+Shift+V"]),
+    k("todo.paste-attachment", TODO, "paste-attachment", "Attach what’s on the clipboard", &["Shift+Cmd+V"], &["Ctrl+Shift+V"], &["Alt+Shift+V"]),
     // Phone (its menus' keys were its own alone: not in Preferences, nor
     // on the shortcuts sheet, and the kit said so in the log at each
     // start).
     k("phone.new-message", PHONE, "new-message", "New message", &["Cmd+N"], &["Ctrl+N"], &["Alt+N"]),
     k("phone.messages", PHONE, "tab:messages", "Messages", &["Cmd+1"], &["Ctrl+1"], &["Alt+1"]),
     k("phone.contacts", PHONE, "tab:contacts", "Contacts", &["Cmd+2"], &["Ctrl+2"], &["Alt+2"]),
-    k("phone.music", PHONE, "music:toggle", "Play or pause the phone's music", &["Cmd+P"], &["Ctrl+P"], &["Alt+P"]),
+    k("phone.music", PHONE, "music:toggle", "Play or pause the phone’s music", &["Cmd+P"], &["Ctrl+P"], &["Alt+P"]),
+    // Mail's composer. Save Draft follows the standard Save binding.
+    k("mail.send", MAIL, "send", "Send", &["Shift+Cmd+D"], &["Ctrl+Shift+D"], &["Alt+Shift+D"]),
+    k("mail.attach", MAIL, "attach", "Attach File…", &["Shift+Cmd+A"], &["Ctrl+Shift+A"], &["Alt+Shift+A"]),
     // The others whose menus had keys of their own alone (found by the
     // window review, which now reports any: `app_menu::review`).
     k("calendar.new-event", CALENDAR, "new-event", "New event", &["Cmd+N"], &["Ctrl+N"], &["Alt+N"]),
@@ -463,7 +469,7 @@ pub const APP_KEYS: &[AppKey] = &[
     k("camera.take-photo", CAMERA, "take-photo", "Take Photo", &["Cmd+T"], &["Ctrl+T"], &["Alt+T"]),
     k("camera.record", CAMERA, "record", "Start or Stop Recording", &["Shift+Cmd+R"], &["Ctrl+Shift+R"], &["Alt+Shift+R"]),
     k("camera.next-camera", CAMERA, "next-camera", "Next Camera", &["Shift+Cmd+BracketRight"], &["Ctrl+Shift+BracketRight"], &["Alt+BracketRight"]),
-    k("styled-edit.code", STYLED_EDIT, "md:code", "Code", &["Cmd+E"], &["Ctrl+E"], &["Alt+E"]),
+    k("styled-edit.code", STYLED_EDIT, "md:code", "Code", &["Cmd+Shift+E"], &["Ctrl+Shift+E"], &["Alt+Shift+E"]),
     k("styled-edit.link", STYLED_EDIT, "md:link", "Link", &["Cmd+K"], &["Ctrl+K"], &["Alt+K"]),
     k("styled-edit.source", STYLED_EDIT, "source", "Show or hide the source", &["Cmd+Slash"], &["Ctrl+Slash"], &["Alt+Slash"]),
     k("passwords.open-website", PASSWORDS, "open-website", "Open the website", &["Cmd+O"], &["Ctrl+O"], &["Alt+O"]),
@@ -510,6 +516,7 @@ pub const APP_KEYS: &[AppKey] = &[
     k("armada.activity-pins", Some("olo.armada"), "activity.pins", "Pins", &["Alt+Cmd+W 3"], &["Ctrl+Alt+W 3"], &["Alt+Cmd+W 3"]),
     k("armada.activity-wants", Some("olo.armada"), "activity.wants", "Wants You", &["Alt+Cmd+W 4"], &["Ctrl+Alt+W 4"], &["Alt+Cmd+W 4"]),
     k("armada.activity-jobs", Some("olo.armada"), "activity.jobs", "Agents & Jobs", &["Alt+Cmd+W 5"], &["Ctrl+Alt+W 5"], &["Alt+Cmd+W 5"]),
+    k("armada.activity-messages", Some("olo.armada"), "activity.messages", "Messages", &["Alt+Cmd+W M"], &["Ctrl+Alt+W M"], &["Alt+Cmd+W M"]),
     k("armada.activity-people", Some("olo.armada"), "activity.people", "People", &["Alt+Cmd+W 6"], &["Ctrl+Alt+W 6"], &["Alt+Cmd+W 6"]),
     k("armada.activity-archived", Some("olo.armada"), "activity.archived", "Archived", &["Alt+Cmd+W 7"], &["Ctrl+Alt+W 7"], &["Alt+Cmd+W 7"]),
     k("armada.activity-visit", Some("olo.armada"), "activity.visit", "Open Selected Activity", &["Alt+Cmd+W V"], &["Ctrl+Alt+W V"], &["Alt+Cmd+W V"]),
@@ -518,6 +525,9 @@ pub const APP_KEYS: &[AppKey] = &[
     k("armada.activity-open", Some("olo.armada"), "activity.open", "Open Activity File", &["Alt+Cmd+W O"], &["Ctrl+Alt+W O"], &["Alt+Cmd+W O"]),
     k("armada.activity-show", Some("olo.armada"), "activity.show", "Show Activity File in Folder", &["Alt+Cmd+W H"], &["Ctrl+Alt+W H"], &["Alt+Cmd+W H"]),
     k("armada.activity-archive", Some("olo.armada"), "activity.archive", "Archive or Unarchive Activity", &["Alt+Cmd+W U"], &["Ctrl+Alt+W U"], &["Alt+Cmd+W U"]),
+    k("armada.activity-read", Some("olo.armada"), "activity.read", "Mark Activity as Read or Unread", &["Alt+Cmd+W R"], &["Ctrl+Alt+W R"], &["Alt+Cmd+W R"]),
+    k("armada.activity-copy-reference", Some("olo.armada"), "activity.copy_reference", "Copy Activity Reference", &["Alt+Cmd+W C"], &["Ctrl+Alt+W C"], &["Alt+Cmd+W C"]),
+    k("armada.activity-select-none", Some("olo.armada"), "activity.select_none", "Select No Activity", &["Alt+Cmd+W N"], &["Ctrl+Alt+W N"], &["Alt+Cmd+W N"]),
     k("armada.vault-share", Some("olo.armada"), "vault.share", "Share", &["Alt+Cmd+U S"], &["Ctrl+Alt+U S"], &["Alt+Cmd+U S"]),
     k("armada.integrations-scope", Some("olo.armada"), "integrations.scope", "Scope", &["Alt+Cmd+I S"], &["Ctrl+Alt+I S"], &["Alt+Cmd+I S"]),
     k("armada.integrations-details", Some("olo.armada"), "integrations.details", "Details", &["Alt+Cmd+I D"], &["Ctrl+Alt+I D"], &["Alt+Cmd+I D"]),
@@ -542,6 +552,9 @@ pub const APP_KEYS: &[AppKey] = &[
     k("armada.preview", Some("olo.armada"), "preview", "Show Preview", &["Alt+Cmd+P"], &["Ctrl+Alt+P"], &["Alt+Cmd+P"]),
     k("armada.find-agents", Some("olo.armada"), "edit.agents", "Find Agents", &["Alt+Cmd+F"], &["Ctrl+Alt+F"], &["Alt+Cmd+F"]),
     k("armada.message-focus", Some("olo.armada"), "message.focus", "Focus Message", &["Cmd+E"], &["Ctrl+Shift+E"], &["Alt+E"]),
+    // (⇧⌘M: ⌘M hides the window, and never comes to it.)
+    k("armada.messages", Some("olo.armada"), "messages", "Show Messages", &["Shift+Cmd+M"], &["Ctrl+Shift+M"], &["Alt+Shift+M"]),
+    k("armada.messages-next-new", Some("olo.armada"), "messages.next-new", "Next New Reply", &["Alt+Cmd+A N"], &["Ctrl+Alt+A N"], &["Alt+Cmd+A N"]),
     k("armada.attach", Some("olo.armada"), "message.attach", "Attach", &["Cmd+U"], &["Ctrl+Shift+U"], &["Alt+U"]),
     k("armada.hosts", Some("olo.armada"), "host.manage", "Manage Hosts", &["Alt+Cmd+H"], &["Ctrl+Alt+H"], &["Alt+Cmd+H"]),
     k("armada.terminal-in", Some("olo.armada"), "terminal.new_in", "New Terminal in Folder", &["Alt+Cmd+T"], &["Ctrl+Alt+T"], &["Alt+Cmd+T"]),
@@ -577,15 +590,15 @@ pub const APP_KEYS: &[AppKey] = &[
     // (The message bar's history: Option+Up/Down on Mac, Ctrl+Alt+Up/Down on Windows where
     // Alt+Up is Open Parent and bare Ctrl is the terminal's, Cmd+Up/Down on BeOS where Alt
     // is the command key.)
-    k("armada.message-earlier", Some("olo.armada"), "message.earlier", "Earlier message", &["Alt+Up"], &["Ctrl+Alt+Up"], &["Cmd+Up"]),
-    k("armada.message-later", Some("olo.armada"), "message.later", "Later message", &["Alt+Down"], &["Ctrl+Alt+Down"], &["Cmd+Down"]),
+    k("armada.message-earlier", Some("olo.armada"), "message.earlier", "Earlier Message", &["Alt+Up"], &["Ctrl+Alt+Up"], &["Cmd+Up"]),
+    k("armada.message-later", Some("olo.armada"), "message.later", "Later Message", &["Alt+Down"], &["Ctrl+Alt+Down"], &["Cmd+Down"]),
     // (Agent ▸ Interrupt: a turn stopped with the terminal locked.)
     k("armada.interrupt", Some("olo.armada"), "agent.interrupt", "Interrupt", &["Cmd+Period"], &["Ctrl+Shift+Period"], &["Alt+Period"]),
     // (Its terminals' text, as Terminal's and Rex's: Ctrl with Shift under the Windows
     // keys, where Ctrl alone is the program's in the terminal.)
-    k("armada.bigger", Some("olo.armada"), "term.bigger", "Bigger text", &["Cmd+Equal"], &["Ctrl+Shift+Equal"], &["Alt+Equal"]),
-    k("armada.smaller", Some("olo.armada"), "term.smaller", "Smaller text", &["Cmd+Minus"], &["Ctrl+Shift+Minus"], &["Alt+Minus"]),
-    k("armada.default-size", Some("olo.armada"), "term.default-size", "Text at its own size", &["Cmd+0"], &["Ctrl+Shift+0"], &["Alt+0"]),
+    k("armada.bigger", Some("olo.armada"), "term.bigger", "Bigger Text", &["Cmd+Equal"], &["Ctrl+Shift+Equal"], &["Alt+Equal"]),
+    k("armada.smaller", Some("olo.armada"), "term.smaller", "Smaller Text", &["Cmd+Minus"], &["Ctrl+Shift+Minus"], &["Alt+Minus"]),
+    k("armada.default-size", Some("olo.armada"), "term.default-size", "Default Text Size", &["Cmd+0"], &["Ctrl+Shift+0"], &["Alt+0"]),
     k("armada.host-choose", Some("olo.armada"), "host.choose", "Choose Host", &["Cmd+D H"], &["Ctrl+Shift+D H"], &["Alt+D H"]),
     k("armada.presence-show", Some("olo.armada"), "presence.show", "Who’s Here", &["Cmd+D W"], &["Ctrl+Shift+D W"], &["Alt+D W"]),
     k("armada.lead-show", Some("olo.armada"), "lead.show", "Show Lead", &["Cmd+D L"], &["Ctrl+Shift+D L"], &["Alt+D L"]),
@@ -656,6 +669,15 @@ pub const APP_KEYS: &[AppKey] = &[
     k("armada.files-reload", Some("olo.armada"), "files:reload", "Refresh Folder", &["Alt+Cmd+G R"], &["Ctrl+Alt+G R"], &["Alt+Cmd+G R"]),
     k("armada.files-upload", Some("olo.armada"), "files.upload", "Upload", &["Alt+Cmd+G U"], &["Ctrl+Alt+G U"], &["Alt+Cmd+G U"]),
     k("armada.files-close", Some("olo.armada"), "files.close", "Close File Manager", &["Alt+Cmd+G W"], &["Ctrl+Alt+G W"], &["Alt+Cmd+G W"]),
+    // A host's File Manager changes its files (U3: the ⌥⌘G group, Undo on ⌘Z, Cut on ⌘X).
+    k("armada.files-new-folder", Some("olo.armada"), "files:new-folder", "New Folder", &["Alt+Cmd+G N"], &["Ctrl+Alt+G N"], &["Alt+Cmd+G N"]),
+    k("armada.files-quick-look", Some("olo.armada"), "files:quick-look", "Quick Look", &["Alt+Cmd+G Y"], &["Ctrl+Alt+G Y"], &["Alt+Cmd+G Y"]),
+    k("armada.files-info", Some("olo.armada"), "files:info", "Get Info", &["Alt+Cmd+G I"], &["Ctrl+Alt+G I"], &["Alt+Cmd+G I"]),
+    k("armada.files-rename", Some("olo.armada"), "files:rename", "Edit Name", &["Alt+Cmd+G E"], &["Ctrl+Alt+G E"], &["Alt+Cmd+G E"]),
+    k("armada.files-duplicate", Some("olo.armada"), "files:duplicate", "Duplicate", &["Alt+Cmd+G D"], &["Ctrl+Alt+G D"], &["Alt+Cmd+G D"]),
+    k("armada.files-undo", Some("olo.armada"), "files.undo", "Undo in File Manager", &["Cmd+Z"], &["Ctrl+Shift+Z"], &["Alt+Z"]),
+    k("armada.files-redo", Some("olo.armada"), "files.redo", "Redo in File Manager", &["Alt+Cmd+G Z"], &["Ctrl+Alt+G Z"], &["Alt+Cmd+G Z"]),
+    k("armada.files-cut", Some("olo.armada"), "files.cut", "Cut Files", &["Cmd+X"], &["Ctrl+Shift+X"], &["Alt+X"]),
     k("armada.job-list", Some("olo.armada"), "job.list", "Jobs List", &["Alt+Cmd+J L"], &["Ctrl+Alt+J L"], &["Alt+Cmd+J L"]),
     k("armada.job-output", Some("olo.armada"), "job.output", "Show Output", &["Alt+Cmd+J O"], &["Ctrl+Alt+J O"], &["Alt+Cmd+J O"]),
     k("armada.job-holds", Some("olo.armada"), "job.holds", "Slots & Locks", &["Alt+Cmd+J H"], &["Ctrl+Alt+J H"], &["Alt+Cmd+J H"]),
@@ -693,7 +715,7 @@ pub const APP_KEYS: &[AppKey] = &[
     k("notifications.view-cards", NOTIFICATIONS, "view-cards", "Cards", &["Cmd+3"], &["Ctrl+3"], &["Alt+3"]),
     k("notifications.view-conversations", NOTIFICATIONS, "view-conversations", "Conversations", &["Cmd+4"], &["Ctrl+4"], &["Alt+4"]),
     k("notifications.archived", NOTIFICATIONS, "archived", "Cleared", &["Cmd+5"], &["Ctrl+5"], &["Alt+5"]),
-    k("palette.alternate", PALETTE, "alternate", "Do the result's other action", &["Cmd+Return"], &["Ctrl+Return"], &["Alt+Return"]),
+    k("palette.alternate", PALETTE, "alternate", "Do the result’s other action", &["Cmd+Return"], &["Ctrl+Return"], &["Alt+Return"]),
     // Telegram: Telegram Desktop's where it has them.
     k("telegram.contacts", TELEGRAM, "contacts", "Contacts", &["Cmd+K"], &["Ctrl+K"], &["Alt+K"]),
     k("telegram.attach", TELEGRAM, "attach", "Attach Files", &["Cmd+O"], &["Ctrl+O"], &["Alt+O"]),
@@ -715,16 +737,34 @@ pub const APP_KEYS: &[AppKey] = &[
     k("browser.close", BROWSER, "close", "Close Tab", &["Cmd+W"], &["Ctrl+W"], &["Alt+W"]),
     k("browser.close-window", BROWSER, "close-window", "Close Window", &["Shift+Cmd+W"], &["Ctrl+Shift+W"], &["Alt+Shift+W"]),
     k("browser.reopen", BROWSER, "reopen", "Reopen Closed Tab", &["Shift+Cmd+T"], &["Ctrl+Shift+T"], &["Alt+Shift+T"]),
-    k("browser.address", BROWSER, "address", "Address", &["Cmd+L"], &["Ctrl+L"], &["Alt+L"]),
-    k("browser.reload", BROWSER, "reload", "Reload", &["Cmd+R"], &["Ctrl+R", "F5"], &["Alt+R"]),
-    k("browser.hard-reload", BROWSER, "hard-reload", "Reload Without Cache", &["Shift+Cmd+R"], &["Ctrl+Shift+R"], &["Alt+Shift+R"]),
+    k("browser.prev-tab", BROWSER, "prev-tab", "Previous Tab", &["Shift+Cmd+BracketLeft"], &["Ctrl+Shift+BracketLeft"], &["Alt+Shift+BracketLeft"]),
+    k("browser.next-tab", BROWSER, "next-tab", "Next Tab", &["Shift+Cmd+BracketRight"], &["Ctrl+Shift+BracketRight"], &["Alt+Shift+BracketRight"]),
+    k("browser.tab-1", BROWSER, "tab-1", "Tab 1", &["Cmd+1"], &["Ctrl+1"], &["Alt+1"]),
+    k("browser.tab-2", BROWSER, "tab-2", "Tab 2", &["Cmd+2"], &["Ctrl+2"], &["Alt+2"]),
+    k("browser.tab-3", BROWSER, "tab-3", "Tab 3", &["Cmd+3"], &["Ctrl+3"], &["Alt+3"]),
+    k("browser.tab-4", BROWSER, "tab-4", "Tab 4", &["Cmd+4"], &["Ctrl+4"], &["Alt+4"]),
+    k("browser.tab-5", BROWSER, "tab-5", "Tab 5", &["Cmd+5"], &["Ctrl+5"], &["Alt+5"]),
+    k("browser.tab-6", BROWSER, "tab-6", "Tab 6", &["Cmd+6"], &["Ctrl+6"], &["Alt+6"]),
+    k("browser.tab-7", BROWSER, "tab-7", "Tab 7", &["Cmd+7"], &["Ctrl+7"], &["Alt+7"]),
+    k("browser.tab-8", BROWSER, "tab-8", "Tab 8", &["Cmd+8"], &["Ctrl+8"], &["Alt+8"]),
+    k("browser.last-tab", BROWSER, "last-tab", "Show Last Tab", &["Cmd+9"], &["Ctrl+9"], &["Alt+9"]),
+    k("browser.address", BROWSER, "address", "Address", &["Cmd+L", "Cmd+K", "F6"], &["Ctrl+L", "Ctrl+K", "Alt+D", "F6"], &["Alt+L", "Alt+K", "F6"]),
+    k("browser.reload", BROWSER, "reload", "Reload", &["Cmd+R", "F5"], &["Ctrl+R", "F5"], &["Alt+R", "F5"]),
+    k("browser.hard-reload", BROWSER, "hard-reload", "Reload Without Cache", &["Shift+Cmd+R", "Shift+F5"], &["Ctrl+Shift+R", "Shift+F5", "Ctrl+F5"], &["Alt+Shift+R", "Shift+F5"]),
     k("browser.zoom-in", BROWSER, "zoom-in", "Zoom In", &["Cmd+Equal"], &["Ctrl+Equal"], &["Alt+Equal"]),
     k("browser.zoom-out", BROWSER, "zoom-out", "Zoom Out", &["Cmd+Minus"], &["Ctrl+Minus"], &["Alt+Minus"]),
     k("browser.reset-zoom", BROWSER, "reset-zoom", "Actual Size", &["Cmd+0"], &["Ctrl+0"], &["Alt+0"]),
     k("browser.bookmark", BROWSER, "bookmark", "Bookmark This Tab", &["Cmd+D"], &["Ctrl+D"], &["Alt+D"]),
+    k("browser.bookmarks", BROWSER, "bookmarks", "Show Bookmarks", &["Shift+Cmd+B", "Alt+Cmd+B"], &["Ctrl+Shift+B", "Ctrl+Shift+O"], &["Alt+Shift+B", "Alt+Shift+O"]),
+    k("browser.history", BROWSER, "history", "History", &["Cmd+Y"], &["Ctrl+H"], &["Alt+Y"]),
+    k("browser.downloads", BROWSER, "downloads", "Downloads", &["Alt+Cmd+L"], &["Ctrl+J"], &["Alt+Shift+L"]),
+    k("browser.forget", BROWSER, "forget", "Clear History…", &["Shift+Cmd+Backspace"], &["Ctrl+Shift+Delete"], &["Alt+Shift+Backspace"]),
+    k("browser.inspector", BROWSER, "inspector", "Web Inspector", &["Alt+Cmd+I", "F12"], &["Ctrl+Shift+I", "F12"], &["Alt+Shift+I", "F12"]),
+    k("browser.tasks", BROWSER, "tasks", "Task Manager", &["Shift+Escape"], &["Shift+Escape"], &["Shift+Escape"]),
+    k("browser.full-screen", BROWSER, "full-screen", "Full Screen", &["F11"], &["F11"], &["F11"]),
     k("browser.darken-site", BROWSER, "darken-site", "Darken This Site", &["Shift+Cmd+D"], &["Ctrl+Shift+D"], &["Alt+Shift+D"]),
-    k("browser.find-again", BROWSER, "find-again", "Find Again", &["Cmd+G"], &["Ctrl+G", "F3"], &["Alt+G"]),
-    k("browser.find-previous", BROWSER, "find-previous", "Find Previous", &["Shift+Cmd+G"], &["Ctrl+Shift+G", "Shift+F3"], &["Alt+Shift+G"]),
+    k("browser.find-again", BROWSER, "find-again", "Find Again", &["Cmd+G", "F3"], &["Ctrl+G", "F3"], &["Alt+G", "F3"]),
+    k("browser.find-previous", BROWSER, "find-previous", "Find Previous", &["Shift+Cmd+G", "Shift+F3"], &["Ctrl+Shift+G", "Shift+F3"], &["Alt+Shift+G", "Shift+F3"]),
     // Chrome's own, each platform's as Chrome has them there (BeOS's as a
     // Mac's, Alt its command key); sent as Linux Chrome's (CHROME_NATIVE).
     k("chrome.new-tab", CHROME, "new-tab", "New Tab", &["Cmd+T"], &["Ctrl+T"], &["Alt+T"]),
@@ -798,11 +838,8 @@ pub fn app_title(app: Option<&str>) -> &'static str {
 mod tests {
     use super::*;
 
-    /// A terminal's window gets the command key's chords with Shift
-    /// whether Shift was pressed or not: no two of Rex's (or Olo Agent
-    /// Armada's) keys on a profile may differ by that alone. (Terminal's
-    /// own pairs, Undo and Redo, Find Again and Find Previous, are known
-    /// and listed here until the keyboard path tells them apart.)
+    /// Keep the default shortcuts usable on older compositors. The
+    /// two pairs in Terminal are the only existing conflicts there.
     #[test]
     fn a_terminals_keys_are_not_told_apart_by_shift_alone() {
         fn folded(chord: &str, command: &str) -> String {

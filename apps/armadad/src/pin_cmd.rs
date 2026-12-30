@@ -91,7 +91,7 @@ fn kinds_out(sock: &Path, one: Option<String>, json: bool) -> i32 {
 /// The status of the daemon at `sock`; where it doesn't say it, its refusal in its own words
 /// (its code, then why: "(forbidden) …"), never taken for a daemon older than what is asked.
 fn status_at(sock: &Path) -> Result<olo_armada_proto::DaemonStatus, String> {
-    let reply = call(sock, Request::DaemonStatus)?;
+    let reply = call(sock, Request::DaemonStatus).map_err(|why| format!("olo-armadad here didn’t say its status: {why}. Nothing was sent."))?;
     match reply.data {
         Some(ResponseData::DaemonStatus(status)) => Ok(status),
         _ => Err(format!(
@@ -224,6 +224,27 @@ fn set_asked(sock: &Path, args: &[String], rest: &[String], asked: Vec<(String, 
         eprintln!("error: olo-armadad here is older than a pin’s ask for the person (`oa status` says its version): update Olo on this host");
         return 1;
     }
+    // Only an agent can ask someone to look at a pin. Check before
+    // uploading pictures or saving a new title. Either role can say off.
+    if attention.as_deref().is_some_and(|why| why != "off") && matches!(req, Request::PinSet { .. } | Request::PinData { .. }) {
+        let caller = crate::cli::local_caller();
+        let who = Request::WhoAmI { harness_session_id: caller.harness_session_id, pid: caller.pid, agent_hint: caller.agent_hint };
+        match call(sock, who) {
+            Ok(RpcReply { ok: true, data: Some(ResponseData::WhoAmI { agent: Some(_), .. }), .. }) => {}
+            Ok(RpcReply { ok: true, data: Some(ResponseData::WhoAmI { agent: None, .. }), .. }) => {
+                eprintln!("error: only an agent can ask for attention on a pin. The pin is unchanged.");
+                return 1;
+            }
+            other => {
+                let why = match other {
+                    Err(why) => why,
+                    Ok(reply) => reply.error.unwrap_or_else(|| "the daemon didn’t identify the caller".into()),
+                };
+                eprintln!("error: {why}. The pin is unchanged.");
+                return 1;
+            }
+        }
+    }
     // (A daemon older than a pin's picture for its agent: the pins it answers, and that said.)
     let older = level < olo_armada_proto::PINS_FOLD;
     match &mut req {
@@ -256,7 +277,7 @@ fn set_asked(sock: &Path, args: &[String], rest: &[String], asked: Vec<(String, 
     }
     let asked = match &req {
         Request::PinSet { tree_id, name, .. } | Request::PinData { tree_id, name, .. } => {
-            attention.map(|why| Request::PinAttention { tree_id: tree_id.clone(), name: name.clone(), why: (why != "off").then_some(why) })
+            attention.map(|why| Request::PinAttention { expected_created_at: None, expected_ask_id: None, tree_id: tree_id.clone(), name: name.clone(), why: (why != "off").then_some(why) })
         }
         _ => None,
     };
@@ -486,24 +507,26 @@ pub fn press_attached(args: &[String]) -> Result<Option<PinAttached>, String> {
 /// first whether a press takes files (one older would send it alone, and nothing is put),
 /// then the pin as it is now, for its owner and its attach blocks; each file put in the
 /// owner's own folder and named by what the host answered, by the block it is for. One
-/// that can't be put: those put before it taken away again. A person's alone: an agent's
-/// `oa` puts nothing in another's folder.
-pub fn put_for_press(sock: &Path, user: Option<&olo_armada_proto::UserIdentity>, tree_id: &str, name: &str, asked: PinAttached) -> Result<PinAttached, String> {
+/// that can't be put: those put before it taken away again, and any left said. With the owner's id
+/// (`file_cmd::agent_id_of`). A person's alone: an agent's `oa` puts nothing in another's
+/// folder.
+pub fn put_for_press(sock: &Path, user: Option<&olo_armada_proto::UserIdentity>, tree_id: &str, name: &str, asked: PinAttached) -> Result<(PinAttached, Option<String>, i64), String> {
     if std::env::var(olo_armada_proto::ENV_AGENT).is_ok_and(|a| !a.is_empty()) {
         return Err("a pin is pressed by a person, in the app or their own `oa`: an agent presses none".into());
     }
     if status_at(sock)?.pin_attach < 1 {
         return Err("olo-armadad here is older than files sent with a pin’s press (`oa status` says its version): update Olo on this host. Nothing was sent (asked, it would have sent the press without them).".into());
     }
-    let pin = match call(sock, Request::PinList { tree_id: tree_id.to_owned() })? {
-        reply if !reply.ok => return Err(reply.error.unwrap_or_default()),
+    let unread = |why: String| format!("olo-armadad here didn’t say which pins the project has: {why}. Nothing was sent.");
+    let pin = match call(sock, Request::PinList { tree_id: tree_id.to_owned() }).map_err(unread)? {
+        reply if !reply.ok => return Err(unread(reply.error.unwrap_or_else(|| "it gave no reason".into()))),
         reply => match reply.data {
             Some(ResponseData::Pins(pins)) => pins.into_iter().find(|p| p.name == name),
             _ => None,
         },
     };
     let Some(pin) = pin else { return Err(format!("project `{tree_id}` has no pin `{name}`")) };
-    let blocks = olo_armada_proto::pin_view::attach_blocks(&pin.view);
+    let blocks = olo_armada_proto::pin_view::pin_attach_blocks(&pin);
     let mut by_block: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for (block, paths) in asked.files {
         let id = match (block.as_str(), blocks.as_slice()) {
@@ -515,22 +538,21 @@ pub fn put_for_press(sock: &Path, user: Option<&olo_armada_proto::UserIdentity>,
         };
         by_block.entry(id).or_default().extend(paths);
     }
+    let agent_id = crate::file_cmd::agent_id_of(sock, user, tree_id, &pin.owner)?;
     let mut put = PinAttached { owner: pin.owner.clone(), files: std::collections::BTreeMap::new() };
     for (block, paths) in by_block {
-        match crate::file_cmd::put_for_message(sock, user, tree_id, &pin.owner, &paths) {
+        match crate::file_cmd::put_for_message(sock, user, tree_id, &pin.owner, agent_id.as_deref(), &paths) {
             Ok(names) => {
                 put.files.insert(block, names);
             }
-            Err(why) => {
-                let names: Vec<String> = put.files.into_values().flatten().collect();
-                if !names.is_empty() {
-                    let _ = call(sock, Request::PastedRemove { tree_id: tree_id.to_owned(), handle: pin.owner.clone(), names, all: false });
-                }
-                return Err(why);
+            Err(mut not_put) => {
+                let names = put.files.into_values().flatten().collect();
+                not_put.left.extend(crate::file_cmd::take_away(sock, &crate::cli::local_caller(), tree_id, &pin.owner, agent_id.as_deref(), names));
+                return Err(not_put.said(tree_id, &pin.owner));
             }
         }
     }
-    Ok(put)
+    Ok((put, agent_id, pin.created_at))
 }
 
 /// The words of `args` left, and its `--picture KEY=PATH`s (each KEY and PATH).
@@ -696,7 +718,7 @@ fn source_at(sock: &Path, (tree_id, name, ask): (String, String, Option<SourceAs
         }
     }
     let req = match ask {
-        Some(ask) => Request::PinSource { tree_id: tree_id.clone(), name: name.clone(), ask },
+        Some(ask) => Request::PinSource { expected_created_at: None, expected_set_at: None, tree_id: tree_id.clone(), name: name.clone(), ask },
         None => Request::PinList { tree_id: tree_id.clone() },
     };
     match call(sock, req) {
@@ -870,9 +892,10 @@ mod tests {
     #[test]
     fn an_older_daemon_is_put_no_files_for_a_press() {
         const TEST: &str = "pin_cmd::tests::an_older_daemon_is_put_no_files_for_a_press";
-        const CHILD: &str = "OLO_TEST_PRESS_FOLDER";
         const PRESS_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(75);
-        if let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) {
+        let invocation = crate::test_invocation::Invocation { marker: "OLO_TEST_PRESS_PARENT", test: TEST, args: &["--exact", TEST, "--test-threads=1"] };
+        if invocation.is_child() {
+            let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
             let args: Vec<String> = ["pin", "press", "t", "bug", "send", "--attach", &format!("shot={}", dir.join("shot.png").display())].iter().map(|a| a.to_string()).collect();
             let Ok(Request::PinAction { tree_id, name, attached: Some(asked), .. }) = crate::cli::parse_request(&args) else { panic!("not a press with files") };
             assert_eq!(asked.files.keys().collect::<Vec<_>>(), ["shot"], "its block named");
@@ -888,7 +911,7 @@ mod tests {
             let who = agent.map_or("a person".to_owned(), |a| format!("agent {a}"));
             let _ = std::fs::remove_file(dir.join("said"));
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", TEST, "--test-threads=1"]).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &*dir).env("TMPDIR", &*dir).env(CHILD, &*dir);
+            invocation.prepare(child.env_clear()).env("PATH", "/usr/bin:/bin").env("HOME", &*dir).env("TMPDIR", &*dir);
             if let Some(agent) = agent {
                 child.env(olo_armada_proto::ENV_AGENT, agent);
             }
@@ -976,6 +999,10 @@ mod tests {
                     activity: false,
                     activity_sort: false,
                     activity_detail: false,
+                    activity_search: false,
+                    activity_show: false,
+                    activity_unread: false,
+                    replies: false,
                     message_files: false,
                     sent_about: false,
                     message_history: false,
@@ -991,6 +1018,9 @@ mod tests {
                     home_files: false,
                     ports: 0,
                     home_upload: false,
+                    home_changes: false,
+                    home_find: false,
+                    fs_make_folder: false,
                     containers: None,
                     pin_files: 0,
                     pin_kinds: 0,

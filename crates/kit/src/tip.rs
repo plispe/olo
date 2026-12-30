@@ -93,11 +93,24 @@ const PAD_Y: f32 = 2.0;
 /// Token Manager's footer, 2026-11-27).
 const LIFT_Y: f32 = 1.0;
 
+/// An action for one row of a card. Keep the key with the item if the rows move.
+#[derive(Clone)]
+pub struct CardAction {
+    key: SharedString,
+    run: Rc<dyn Fn()>,
+}
+
+impl CardAction {
+    pub fn new(key: impl Into<SharedString>, run: impl Fn() + 'static) -> Self {
+        Self { key: key.into(), run: Rc::new(run) }
+    }
+}
+
 /// What a tip shows: words, or a card.
 #[derive(Clone)]
 enum Body {
     Text(SharedString),
-    Card(Rc<Card>),
+    Card(Rc<Card>, Option<Rc<[CardAction]>>),
 }
 
 impl Body {
@@ -114,14 +127,14 @@ impl Body {
     fn size(&self) -> (f32, f32) {
         match self {
             Body::Text(t) => tip_size(t),
-            Body::Card(c) => c.size(),
+            Body::Card(c, _) => c.size(),
         }
     }
 
     fn same(&self, other: &Body) -> bool {
         match (self, other) {
             (Body::Text(a), Body::Text(b)) => a == b,
-            (Body::Card(a), Body::Card(b)) => Rc::ptr_eq(a, b),
+            (Body::Card(a, None), Body::Card(b, None)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -138,10 +151,30 @@ impl View for TipView {
         let text = match &self.body {
             Body::Text(t) => t.clone(),
             // (The pointer on it keeps it: `card_hovered`.)
-            Body::Card(card) => {
+            Body::Card(card, actions) => {
                 use olo_interface::InteractiveElement as _;
-                let card = card.clone();
-                return div().id("tip-card").size_full().on_hover(|on: &bool, cx| card_hovered(cx, *on)).child(olo_interface::canvas(move |g, b| card.paint(g, b)).size_full()).into_element();
+                let paint = card.clone();
+                let surface = div().id("tip-card").size_full().on_hover(|on: &bool, cx| card_hovered(cx, *on)).child(olo_interface::canvas(move |g, b| paint.paint(g, b)).size_full());
+                let Some(actions) = actions else { return surface.into_element() };
+                let mut buttons = Vec::new();
+                card.layout(|row, top, height| {
+                    let Some(action) = actions.get(buttons.len()) else { return };
+                    let run = action.run.clone();
+                    let button = crate::widgets::control(action.key.clone(), crate::card::CARD_INNER + 2.0 * m::TIGHT, height, |g, b, state| {
+                        if state.hovered || state.pressed {
+                            let p = theme::palette();
+                            style::frame_rect(g, b, if state.pressed { style::c(p.keyboard_navigation) } else { style::secondary_text(&p) });
+                        }
+                    })
+                    .agent_value("Button", row.name.clone(), row.value.clone())
+                    .pointing()
+                    .on_click(move |_, cx| {
+                        cx.request_close();
+                        run();
+                    });
+                    buttons.push(div().absolute().left(px(crate::card::CARD_PAD - m::TIGHT)).top(px(top)).child(button));
+                });
+                return surface.relative().children(buttons).into_element();
             }
         };
         let p = theme::palette();
@@ -282,6 +315,32 @@ pub fn on_row(element: Element, key: impl Into<SharedString>, text: impl Into<Sh
     on_side(element, key.into(), crate::words::of(text), TipPlace::Below, Reach::default(), true)
 }
 
+/// Like [`on_row`], with a card beside the row and one action per card row.
+/// The builder runs on hover and while the card is waiting or visible.
+/// Return `None` when the item has gone away.
+pub fn on_row_card(cx: &mut WindowCx, element: Element, key: impl Into<SharedString>, build: impl Fn() -> Option<(Card, Vec<CardAction>)> + 'static) -> Element {
+    use olo_interface::InteractiveElement as _;
+    let key = key.into();
+    let parent = cx.window_id();
+    let current = tips(cx);
+    let make = move || match build() {
+        Some((card, actions)) => Body::Card(Rc::new(card), Some(actions.into())),
+        None => Body::text(SharedString::default()),
+    };
+    if current.shown.as_ref().is_some_and(|s| s.window == parent && s.key == key) || current.waiting.as_ref().is_some_and(|w| w.window == parent && w.key == key) {
+        rebody(cx, key.clone(), make());
+    }
+    let hovered_key = key.clone();
+    element
+        .hover_key(key.clone())
+        .on_hover(move |hovered, cx| {
+            let at = cx.listener_bounds();
+            let body = if *hovered { make() } else { Body::text(SharedString::default()) };
+            hover_body(cx, hovered_key.clone(), body, at, Place { at, side: TipPlace::Right, rests: true }, *hovered);
+        })
+        .on_any_mouse_down(move |_, cx| pressed(cx, key.clone()))
+}
+
 /// [`on`], the tip above the element: for what is at a window's foot
 /// (a status bar's marks), where a tip under it would lie on the
 /// window's frame. Below it where there is no room above.
@@ -331,7 +390,13 @@ fn on_side(element: Element, key: SharedString, text: SharedString, side: TipPla
 /// window, whose tip says `text` and which is at `anchor` (in the
 /// window).
 pub fn hover(cx: &mut WindowCx, key: impl Into<SharedString>, text: impl Into<SharedString>, anchor: Bounds<Pixels>, hovered: bool) {
-    hover_body(cx, key.into(), Body::text(crate::words::of(text)), anchor, Place { at: anchor, side: TipPlace::Below, rests: false }, hovered);
+    hover_beside(cx, key, text, anchor, anchor, TipPlace::Below, hovered);
+}
+
+/// A text tip for `anchor` that opens at another edge, such as the
+/// side of Deskbar. It takes no pointer input.
+pub fn hover_beside(cx: &mut WindowCx, key: impl Into<SharedString>, text: impl Into<SharedString>, anchor: Bounds<Pixels>, beside: Bounds<Pixels>, side: TipPlace, hovered: bool) {
+    hover_body(cx, key.into(), Body::text(crate::words::of(text)), anchor, Place { at: beside, side, rests: false }, hovered);
 }
 
 /// [`hover`], the tip a card: `card` (shared, so it isn't copied as the
@@ -339,7 +404,7 @@ pub fn hover(cx: &mut WindowCx, key: impl Into<SharedString>, text: impl Into<Sh
 /// it: it stays while the pointer is on it, and goes once the pointer
 /// has left it (and isn't back on the widget).
 pub fn hover_card(cx: &mut WindowCx, key: impl Into<SharedString>, card: Rc<Card>, anchor: Bounds<Pixels>, hovered: bool) {
-    hover_body(cx, key.into(), Body::Card(card), anchor, Place { at: anchor, side: TipPlace::Below, rests: false }, hovered);
+    hover_body(cx, key.into(), Body::Card(card, None), anchor, Place { at: anchor, side: TipPlace::Below, rests: false }, hovered);
 }
 
 /// [`hover_card`], the card opening beside `beside` (in the window) at
@@ -349,7 +414,7 @@ pub fn hover_card(cx: &mut WindowCx, key: impl Into<SharedString>, card: Rc<Card
 /// ([`SWITCH`]) while the card lingers, so it isn't swapped for theirs.
 #[allow(clippy::too_many_arguments)]
 pub fn hover_card_beside(cx: &mut WindowCx, key: impl Into<SharedString>, card: Rc<Card>, anchor: Bounds<Pixels>, beside: Bounds<Pixels>, side: TipPlace, hovered: bool) {
-    hover_body(cx, key.into(), Body::Card(card), anchor, Place { at: beside, side, rests: false }, hovered);
+    hover_body(cx, key.into(), Body::Card(card, None), anchor, Place { at: beside, side, rests: false }, hovered);
 }
 
 /// The key of the window's tip showing, if one is (a card the pointer
@@ -426,7 +491,7 @@ fn hover_body(cx: &mut WindowCx, key: SharedString, text: Body, anchor: Bounds<P
     if matches!(text, Body::Text(_)) {
         let still_on = |k: &SharedString| tips_now.over.iter().any(|o| o.window == parent && o.key == *k);
         let around_shown = tips_now.shown.as_ref().is_some_and(|s| s.card && s.window == parent && tips_now.lingering.is_none() && within(s.anchor, anchor) && still_on(&s.key));
-        let around_waiting = tips_now.waiting.as_ref().is_some_and(|w| matches!(w.body, Body::Card(_)) && w.window == parent && within(w.anchor, anchor) && still_on(&w.key));
+        let around_waiting = tips_now.waiting.as_ref().is_some_and(|w| matches!(w.body, Body::Card(..)) && w.window == parent && within(w.anchor, anchor) && still_on(&w.key));
         if around_shown || around_waiting {
             return;
         }
@@ -608,7 +673,7 @@ pub fn retext(cx: &mut WindowCx, key: impl Into<SharedString>, text: impl Into<S
 /// [`retext`] for a card's tip: it shows `card` from now (resized for
 /// it, if it grew or shrank).
 pub fn recard(cx: &mut WindowCx, key: impl Into<SharedString>, card: Rc<Card>) {
-    rebody(cx, key.into(), Body::Card(card));
+    rebody(cx, key.into(), Body::Card(card, None));
 }
 
 fn rebody(cx: &mut WindowCx, key: SharedString, text: Body) {
@@ -671,6 +736,36 @@ pub fn hide(cx: &mut WindowCx) {
     }
 }
 
+/// A key can move focus or replace the view under a stationary pointer.
+/// Retire this window's text tips, leaving interactive cards alone.
+pub(crate) fn key_down(cx: &mut WindowCx) {
+    let window = cx.window_id();
+    let Some(tips) = cx.looper().state_mut::<Tips>() else { return };
+    tips.over.retain(|o| o.window != window || !matches!(o.body, Body::Text(_)));
+    let waiting = tips.waiting.take_if(|w| w.window == window && matches!(w.body, Body::Text(_)));
+    if let Some(shown) = tips.shown.take_if(|s| s.window == window && !s.card) {
+        tips.hidden_at = Some(Instant::now());
+        shown.tip.close(cx);
+    }
+    if let Some(w) = waiting {
+        cx.looper().cancel(w.timer);
+    }
+}
+
+/// A drag starts or a menu opens. Hide the tip and cancel any pending
+/// one until the pointer returns to the widget. [`hide`] keeps a pending
+/// tip for the next widget.
+pub fn cancel(cx: &mut WindowCx) {
+    let window = cx.window_id();
+    let tips = tips(cx);
+    tips.over.retain(|o| o.window != window);
+    let waiting = tips.waiting.take().map(|w| w.timer);
+    if let Some(timer) = waiting {
+        cx.looper().cancel(timer);
+    }
+    hide(cx);
+}
+
 fn show(cx: &mut WindowCx, key: SharedString, text: Body, anchor: Bounds<Pixels>, place: Place) {
     let parent = cx.window_id();
     if tips(cx).pressed.as_ref().is_some_and(|(w, k)| *w == parent && *k == key) {
@@ -680,7 +775,7 @@ fn show(cx: &mut WindowCx, key: SharedString, text: Body, anchor: Bounds<Pixels>
     // (Named for agents: a card by its title. A card takes the pointer:
     // it may be moved onto and rested on.)
     let (title, card) = match &text {
-        Body::Card(card) => (card.title.to_string(), true),
+        Body::Card(card, _) => (card.title.to_string(), true),
         Body::Text(_) => (String::new(), false),
     };
     let spec = WindowSpec { kind: WindowKind::Tip { parent, anchor: place.at, place: place.side, takes_pointer: card }, focus: false, ..WindowSpec::new(&title, w, h) };
@@ -689,35 +784,28 @@ fn show(cx: &mut WindowCx, key: SharedString, text: Body, anchor: Bounds<Pixels>
     }
 }
 
-/// `t` as a tip says it: its first [`MAX_LINES`] lines and
-/// [`MAX_CHARS`] characters, "…" where it's cut.
+/// Where the displayed text ends if the tip cannot show it all.
+/// Stop at the first omitted character even for a very long line.
+fn cut_at(text: &str) -> Option<usize> {
+    let mut lines = 1;
+    for (n, (at, ch)) in text.char_indices().enumerate() {
+        if n == MAX_CHARS || (ch == '\n' && lines == MAX_LINES) {
+            return Some(at);
+        }
+        lines += usize::from(ch == '\n');
+    }
+    None
+}
+
+/// Whether a text tip would omit part of this message. Offer another
+/// way to read the full text when every detail matters.
+pub fn would_clip(text: &str) -> bool {
+    cut_at(text).is_some()
+}
+
 fn clipped(t: SharedString) -> SharedString {
-    let mut out = String::new();
-    let (mut chars, mut cut) = (0, false);
-    for (i, line) in t.split('\n').enumerate() {
-        if i == MAX_LINES {
-            cut = true;
-            break;
-        }
-        if i > 0 {
-            out.push('\n');
-            chars += 1;
-        }
-        let n = line.chars().count();
-        if chars + n > MAX_CHARS {
-            out.extend(line.chars().take(MAX_CHARS - chars));
-            cut = true;
-            break;
-        }
-        out.push_str(line);
-        chars += n;
-    }
-    if !cut {
-        return t;
-    }
-    out.truncate(out.trim_end().len());
-    out.push('…');
-    out.into()
+    let Some(at) = cut_at(&t) else { return t };
+    format!("{}…", t[..at].trim_end()).into()
 }
 
 /// The height of `text` wrapped to `width` in the plain font, for sizing
@@ -734,6 +822,32 @@ pub fn paragraph_height(text: &str, width: f32) -> f32 {
 /// note's tip runs over a list's end: Token Manager's).
 pub fn text_size(text: &str) -> (f32, f32) {
     tip_size(&clipped(SharedString::from(text.to_owned())))
+}
+
+/// Wrap a tip to fit beside its neighbors. Keep the original text when it fits.
+pub(crate) fn text_in_width(text: String, limit: f32) -> (String, f32) {
+    let width = text_size(&text).0;
+    if width <= limit {
+        return (text, width);
+    }
+    let text = clipped(text.into());
+    let inner = px((limit - 2.0 * PAD_X - 2.0).max(1.0));
+    let mut wrapper = olo_interface::text_system().line_wrapper(style::ui_font(FontWeight::NORMAL), px(style::PLAIN_SIZE));
+    let mut wrapped = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i != 0 {
+            wrapped.push('\n');
+        }
+        let mut start = 0;
+        for end in wrapper.wrap_line(&[olo_interface::LineFragment::text(line)], inner) {
+            wrapped.push_str(line[start..end.ix].trim_end_matches(' '));
+            wrapped.push('\n');
+            start = end.ix;
+        }
+        wrapped.push_str(&line[start..]);
+    }
+    let width = text_size(&wrapped).0;
+    (wrapped, width)
 }
 
 /// Whether `text` is one line in a tip: no wider than a tip grows.
@@ -814,13 +928,85 @@ fn tip_size(text: &str) -> (f32, f32) {
 mod tests {
     #[cfg(feature = "lint")]
     #[test]
+    fn clicking_a_card_row_targets_that_row_after_a_progress_bar() {
+        use super::*;
+        use crate::{
+            card::{Part, Row},
+            lint::drawn,
+        };
+        let _lint = crate::lint::Lint::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        let host = olo_interface::open_window(WindowSpec::new("Reports", crate::card::CARD_WIDTH, 160.), move |_| {
+            let rows = vec![Row::new("Build", "Working").level(0.5, None).note("Checking files"), Row::new("Sync", "Idle")];
+            let card = Card::new("Reports").part(Part::Rows { heading: None, rows });
+            let actions = ["build", "sync"].map(|name| {
+                let send = send.clone();
+                CardAction::new(name, move || send.send(name).unwrap())
+            });
+            TipView { body: Body::Card(Rc::new(card), Some(Vec::from(actions).into())) }
+        });
+        let peer = drawn(&host, |cx| {
+            let buttons: Vec<_> = cx.agent_nodes().into_iter().filter(|node| node.role == "Button" && node.clickable).collect();
+            assert_eq!(buttons.len(), 2);
+            assert_eq!(buttons[1].name.as_deref().map(|name| &name[..]), Some("Sync"));
+            assert!(buttons[0].bounds.bottom() <= buttons[1].bounds.top());
+            buttons[1].bounds.center()
+        });
+        for down in [true, false] {
+            drawn(&host, move |cx| cx.headless_button(peer, olo_interface::MouseButton::Left, down)).recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        assert_eq!(receive.recv_timeout(Duration::from_secs(10)).unwrap(), "sync");
+    }
+
+    #[cfg(feature = "lint")]
+    #[test]
+    fn navigating_with_tab_puts_away_the_previous_controls_tip() {
+        use crate::{
+            lint::{self, drawn},
+            widgets::Button,
+        };
+        struct Actions;
+        impl View for Actions {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                div().size_full().flex().child(Button::new("Details")).child(Button::new("Close")).into_element()
+            }
+        }
+        let _lint = lint::Lint::new();
+        let host = crate::open_window(crate::WindowOptions::new("Files", 320., 100.), |_| Actions);
+        let tab = || drawn(&host, |cx| cx.headless_key("tab")).recv_timeout(lint::DRAWN_GUARD).unwrap();
+        tab();
+        let tip = drawn(&host, |cx| {
+            let first = cx.agent_nodes().into_iter().find(|n| n.role == "Button" && n.focused).expect("the first button has focus");
+            show_now(cx, "details", "Show the selected document’s details", first.bounds);
+            let local = tips(cx).shown.as_ref().unwrap().tip;
+            local.handle(cx)
+        });
+        for scale in [2., 1.75, 1.5, 1.25, 1.] {
+            lint::on(&tip, move |cx| cx.set_headless_scale(scale));
+            lint::until_drawn(&tip, "the text tip at its new scale", move |_, cx| cx.scale_factor() == scale);
+            assert!(drawn(&tip, |cx| cx.cut_texts().is_empty()), "the tip is clipped at {scale}×");
+        }
+        tab();
+        let (focused, active) = drawn(&host, |cx| {
+            let name = cx.agent_nodes().into_iter().find(|n| n.role == "Button" && n.focused).and_then(|n| n.name);
+            (name, shown(cx))
+        });
+        host.close();
+        assert_eq!(focused.as_ref().map(|s| s.as_str()), Some(crate::words::tr("Close")));
+        assert!(active.is_none(), "the old tip stayed over the next control");
+    }
+
+    #[cfg(feature = "lint")]
+    #[test]
     fn leaving_or_pressing_cancels_a_tip_and_only_its_replacement_can_show() {
         use super::*;
         use std::sync::mpsc;
         const HANG_GUARD: Duration = Duration::from_secs(75);
         let _lint = crate::lint::Lint::new();
         const LONGER: &str = "The reading has changed";
-        for action in ["show", "leave", "press", "replace", "other owner", "retext", "suspend", "immediate"] {
+        for action in ["show", "leave", "press", "replace", "other owner", "retext", "suspend", "immediate", "menu while waiting", "menu over tip"] {
             let host = olo_interface::open_window(WindowSpec::new("Shelf", 200., 100.), |_| TipView { body: Body::text("Shelf".into()) });
             let (tx, rx) = mpsc::channel();
             host.with(move |cx| {
@@ -854,6 +1040,14 @@ mod tests {
                                 show_now(cx, "now", "Now", at);
                                 assert_eq!(shown(cx).unwrap().as_str(), "now");
                             }
+                            "menu while waiting" | "menu over tip" => {
+                                if action == "menu over tip" {
+                                    show_now(cx, "location", "Project Folder", at);
+                                    assert_eq!(shown(cx).unwrap().as_str(), "location");
+                                }
+                                let projects = crate::menu::Menu::new("Projects").item("Billing", "billing");
+                                crate::menu::popup(cx, projects, at, olo_interface::Corner::BottomLeft, |_, _| ()).expect("the menu opens without a pointer press");
+                            }
                             _ => {}
                         }
                         tx.send(early).unwrap();
@@ -870,6 +1064,9 @@ mod tests {
             }
             let (tx, rx) = mpsc::channel();
             host.with(move |cx| {
+                if matches!(action, "menu while waiting" | "menu over tip") {
+                    assert_eq!(crate::menu::open_menus(cx).len(), 1);
+                }
                 let here = shown(cx).is_some();
                 let visible = tips(cx).shown.as_ref().map(|s| s.tip).and_then(|tip| {
                     tip.update(cx, |v, cx| {
@@ -891,6 +1088,33 @@ mod tests {
             assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), expected.map(|text| (action != "other owner", text.to_owned(), tip_size(text))), "{action}");
             host.close();
         }
+    }
+
+    /// The pointer is on something inside a widget with a tip of its own.
+    /// Leaving that asks for the widget's again, but not in a drag.
+    #[cfg(feature = "lint")]
+    #[test]
+    fn a_drag_leaves_no_tip_to_come_back() {
+        use super::*;
+        let _lint = crate::lint::Lint::new();
+        let host = olo_interface::open_window(WindowSpec::new("Shelf", 200., 100.), |_| TipView { body: Body::text("Shelf".into()) });
+        for (dragged, left) in [(false, Some("widget")), (true, None)] {
+            let shows = crate::lint::drawn(&host, move |cx| {
+                let at = Bounds::default();
+                hover(cx, "widget", "Widget", at, true);
+                show_now(cx, "button", "Button", at);
+                if dragged {
+                    cancel(cx);
+                    assert_eq!(shown(cx), None);
+                }
+                hover(cx, "button", "Button", at, false);
+                let shows = shown(cx);
+                hover(cx, "widget", "Widget", at, false);
+                shows
+            });
+            assert_eq!(shows.as_ref().map(|key| key.as_str()), left);
+        }
+        host.close();
     }
 
     /// A bar's control follows another's tip at once; a row of a list
@@ -976,6 +1200,13 @@ mod tests {
     fn a_tip_says_only_so_much() {
         // Short: as it is.
         assert_eq!(clipped("Open (⌘O)".into()).as_ref(), "Open (⌘O)");
+        // A full first line leaves no room for even the next newline.
+        let line = "é".repeat(MAX_CHARS);
+        assert!(!would_clip(&line));
+        assert!(would_clip(&format!("{line}\nmore")));
+        assert!(!would_clip(&["x"; MAX_LINES].join("\n")));
+        assert!(would_clip(&["x"; MAX_LINES + 1].join("\n")));
+        assert_eq!(clipped(format!("{line}\nmore").into()).as_ref(), format!("{line}…"));
         // A file's worth: cut short, whatever its shape.
         let long: String = "word ".repeat(20_000);
         let c = clipped(long.into());

@@ -85,7 +85,7 @@ pub fn frame_scroll(id: olo_interface::WindowId) -> Option<(Point<Pixels>, olo_i
 /// The scales every window is checked at.
 pub const SCALES: &[f32] = &[1.0, 1.5, 2.0];
 
-/// How long a window is waited for (to take a scale, to follow a click).
+/// How long a menu is waited for ([`Lint::menu_reviews`]).
 const WAIT: Duration = Duration::from_secs(5);
 
 /// The looks every window is checked in: the default theme, light and
@@ -113,10 +113,19 @@ impl std::fmt::Display for Found {
     }
 }
 
+// The shared lint runs for the life of this test process. Leave the
+// socket available for tests that talk to a private server themselves.
+static RESIDENT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn resident() -> bool {
+    RESIDENT.load(Ordering::Acquire)
+}
+
 /// The program the lint's windows belong to: started once, headless.
 fn program() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        RESIDENT.store(true, Ordering::Release);
         let _ = start(true, |_| {});
     });
 }
@@ -191,13 +200,27 @@ impl Default for Lint {
     }
 }
 
-/// Has `f` run on the window's looper, and waits for what it gives.
+/// Has `f` run on the window's looper, and waits for what it gives. None:
+/// the window has closed. One that doesn't answer by the hang guard fails
+/// the test.
+#[track_caller]
 pub(crate) fn on<V: View, R: Send + 'static>(window: &WindowHandle<V>, f: impl FnOnce(&mut WindowCx) -> R + Send + 'static) -> Option<R> {
+    on_within(window, DRAWN_GUARD, f)
+}
+
+/// [`on`], with a hang guard of `guard`.
+#[track_caller]
+fn on_within<V: View, R: Send + 'static>(window: &WindowHandle<V>, guard: Duration, f: impl FnOnce(&mut WindowCx) -> R + Send + 'static) -> Option<R> {
     let (tx, rx) = mpsc::channel();
     window.with(move |cx| {
         let _ = tx.send(f(cx));
     });
-    rx.recv_timeout(WAIT).ok()
+    match rx.recv_timeout(guard) {
+        Ok(given) => Some(given),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        // (Taken for a closed one, a slow window read as an empty one.)
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("hit the hang guard: the window didn't answer within {guard:?}"),
+    }
 }
 
 /// What `read` finds in the window once it has drawn what changed. `read`
@@ -224,17 +247,32 @@ pub const DRAWN_GUARD: Duration = Duration::from_secs(60);
 /// worker sends the view (a file loaded), by what the window does, not
 /// by a sleep. `what` names it if the hang guard ends the test.
 pub fn until_drawn<V: View>(window: &WindowHandle<V>, what: &str, ready: impl Fn(&mut V, &mut Cx<V>) -> bool + Send + 'static) {
+    let answer = after_draw(window, Instant::now() + DRAWN_GUARD, move |cx| cx.update_main_view(|v, cx| ready(v, cx)).filter(|done| *done));
+    match answer {
+        Ok(_) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("hit the hang guard waiting for {what}"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the window closed while waiting for {what}"),
+    }
+}
+
+/// Read the first frame that satisfies `ready`. A dropped callback
+/// means the window closed, which can be expected during a tab walk.
+fn after_draw<V: View, R: Send + 'static>(
+    window: &WindowHandle<V>,
+    deadline: Instant,
+    ready: impl Fn(&mut WindowCx) -> Option<R> + Send + 'static,
+) -> Result<R, mpsc::RecvTimeoutError> {
     // (Asked where the flush ends, and again only where the next one
     // ends: nothing is queued between, so a window waiting on a worker
     // sleeps till something comes. Once the test stops waiting, it is
     // asked no more.)
-    type Ready<V> = Box<dyn Fn(&mut V, &mut Cx<V>) -> bool>;
-    fn ask<V: View>(ready: Ready<V>, tx: mpsc::Sender<()>, waiting: Arc<AtomicBool>, cx: &mut WindowCx) {
+    type Ready<R> = Box<dyn Fn(&mut WindowCx) -> Option<R>>;
+    fn ask<R: Send + 'static>(ready: Ready<R>, tx: mpsc::Sender<R>, waiting: Arc<AtomicBool>, cx: &mut WindowCx) {
         if !waiting.load(Ordering::Relaxed) {
             return;
         }
-        if cx.update_main_view(|v, cx| ready(v, cx)) == Some(true) {
-            let _ = tx.send(());
+        if let Some(result) = ready(cx) {
+            let _ = tx.send(result);
         } else {
             cx.after_flush(move |cx| ask(ready, tx, waiting, cx));
         }
@@ -242,14 +280,14 @@ pub fn until_drawn<V: View>(window: &WindowHandle<V>, what: &str, ready: impl Fn
     let (tx, rx) = mpsc::channel();
     let waiting = Arc::new(AtomicBool::new(true));
     let asked = waiting.clone();
-    window.with(move |cx| ask(Box::new(ready), tx, asked, cx));
-    if let Err(e) = rx.recv_timeout(DRAWN_GUARD) {
+    // The worker may already have updated the view while the window
+    // still shows the previous frame. Wait for that first draw too.
+    window.with(move |cx| cx.flush_then(move |cx| ask(Box::new(ready), tx, asked, cx)));
+    let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if result.is_err() {
         waiting.store(false, Ordering::Relaxed);
-        match e {
-            mpsc::RecvTimeoutError::Timeout => panic!("hit the hang guard waiting for {what}"),
-            mpsc::RecvTimeoutError::Disconnected => panic!("the window closed while waiting for {what}"),
-        }
     }
+    result
 }
 
 /// Runs the test `test` (its path in the test program, `module::tests::
@@ -404,169 +442,258 @@ pub struct Hung(pub &'static str);
 /// awaited: a program that closes its output and stays, or one that ends
 /// while a process it started holds its output or errors, meets the guard
 /// too.
-pub fn follow(mut child: std::process::Child, guard: Duration, mut line: impl FnMut(&str)) -> Result<Followed, Hung> {
-    /// What is heard from the program: a line it wrote, the end of its
-    /// output, its errors once they close, its end (or why it can't be
-    /// heard).
-    enum Heard {
-        Line(String),
-        Said,
-        Errors(String),
-        Ended(std::io::Result<()>),
+pub fn follow(child: std::process::Child, guard: Duration, mut line: impl FnMut(&str)) -> Result<Followed, Hung> {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+
+    struct Program(std::process::Child);
+    impl Drop for Program {
+        fn drop(&mut self) {
+            // Also release the waiter if a line callback panics.
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
     }
-    let (tx, heard) = mpsc::channel();
-    let out = child.stdout.take().expect("follow: the program's output piped");
-    std::thread::spawn({
-        let tx = tx.clone();
-        move || {
-            let mut out = std::io::BufReader::new(out);
-            let mut line = Vec::new();
-            while std::io::BufRead::read_until(&mut out, b'\n', &mut line).is_ok_and(|n| n > 0) {
-                let text = String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']).to_owned();
-                if tx.send(Heard::Line(text)).is_err() {
-                    return;
+
+    let mut program = Program(child);
+    let mut out = program.0.stdout.take().expect("follow: the program's output piped");
+    let mut err = program.0.stderr.take();
+    let (notice, mut wake) = std::io::pipe().expect("follow: a pipe for the exit notice");
+    let watch = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut fds = [watch(out.as_raw_fd()), watch(err.as_ref().map_or(-1, |e| e.as_raw_fd())), watch(notice.as_raw_fd())];
+    for pipe in &fds[..2] {
+        if pipe.fd >= 0 {
+            // SAFETY: out and err own the read ends throughout the call.
+            let flags = unsafe { libc::fcntl(pipe.fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(pipe.fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(Hung("for a pipe that could not be made nonblocking"));
+            }
+        }
+    }
+
+    // Read both pipes here. A descendant may keep either writer open
+    // after the program exits, so no other thread should wait for EOF.
+    std::thread::scope(|scope| {
+        let mut program = program;
+        let id = program.0.id();
+        let mut waiter = Some(scope.spawn(move || {
+            let ended = loop {
+                // SAFETY: waitid writes to this thread's siginfo. WNOWAIT
+                // leaves the child for the caller to reap.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                if unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0 {
+                    break true;
                 }
-                line.clear();
-            }
-            let _ = tx.send(Heard::Said);
-        }
-    });
-    let mut errors = match child.stderr.take() {
-        Some(mut err) => {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut said = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut err, &mut said);
-                let _ = tx.send(Heard::Errors(String::from_utf8_lossy(&said).into_owned()));
-            });
-            None
-        }
-        None => Some(String::new()),
-    };
-    let id = child.id();
-    std::thread::spawn(move || {
-        let ended = loop {
-            // SAFETY: an all-zero siginfo_t is valid, and waitid only
-            // writes into it.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is writable for the call.
-            if unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) } == 0 {
-                break Ok(());
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                break Err(e);
-            }
-        };
-        let _ = tx.send(Heard::Ended(ended));
-    });
-    // (The program this test started, and nothing else: it is reaped only
-    // here.)
-    let mut give_up = |waited| {
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(Hung(waited))
-    };
-    let (mut closed, mut ended) = (false, false);
-    while !(closed && ended && errors.is_some()) {
-        match heard.recv_timeout(guard) {
-            Ok(Heard::Line(said)) => line(&said),
-            Ok(Heard::Said) => closed = true,
-            Ok(Heard::Errors(said)) => errors = Some(said),
-            Ok(Heard::Ended(Ok(()))) => ended = true,
-            // (Its end can't be heard, so `child.wait` could wait past
-            // any guard.)
-            Ok(Heard::Ended(Err(_))) => return give_up("for its end, which couldn't be waited for"),
-            Err(_) => {
-                return give_up(match (closed, ended) {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break false;
+                }
+            };
+            let _ = wake.write_all(&[1]);
+            ended
+        }));
+
+        let (mut pending, mut errors) = (Vec::new(), Vec::new());
+        let mut buffer = [0; 8192];
+        let mut by = Instant::now() + guard;
+        while fds.iter().any(|p| p.fd >= 0) {
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Hung(match (fds[0].fd < 0, waiter.is_none()) {
                     (false, false) => "for a line",
                     (true, false) => "for it to end, its output closed",
                     (false, true) => "for its output to close, after it ended (a process it started has it?)",
                     (true, true) => "for its errors to close, after it ended (a process it started has them?)",
-                });
+                }));
+            }
+            let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            // SAFETY: fds holds the three live readers or -1 for a closed pipe.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Hung("for the program's output or exit"));
+            }
+            if fds[2].revents != 0 {
+                fds[2].fd = -1;
+                if !waiter.take().unwrap().join().unwrap() {
+                    return Err(Hung("for its end, which couldn't be waited for"));
+                }
+                by = Instant::now() + guard;
+            }
+
+            // One chunk per ready pipe lets the other stream and the
+            // deadline make progress even if a writer never pauses.
+            for (i, pipe) in fds[..2].iter_mut().enumerate() {
+                if pipe.revents == 0 {
+                    continue;
+                }
+                let read = if i == 0 { out.read(&mut buffer) } else { err.as_mut().unwrap().read(&mut buffer) };
+                let n = match read {
+                    Ok(n) => n,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                    Err(_) => return Err(Hung("for a readable pipe")),
+                };
+                if n == 0 {
+                    pipe.fd = -1;
+                    if i == 0 && !pending.is_empty() {
+                        line(String::from_utf8_lossy(&pending).trim_end_matches('\r'));
+                    }
+                    by = Instant::now() + guard;
+                } else if i == 1 {
+                    errors.extend_from_slice(&buffer[..n]);
+                } else {
+                    for part in buffer[..n].split_inclusive(|b| *b == b'\n') {
+                        pending.extend_from_slice(part);
+                        if part.ends_with(b"\n") {
+                            line(String::from_utf8_lossy(&pending).trim_end_matches(['\n', '\r']));
+                            pending.clear();
+                            by = Instant::now() + guard;
+                        }
+                    }
+                }
             }
         }
-    }
-    let status = child.wait().expect("follow: the program's end, heard");
-    Ok(Followed { status, errors: errors.unwrap_or_default() })
+        let status = program.0.wait().expect("follow: the program's end, heard");
+        Ok(Followed { status, errors: String::from_utf8_lossy(&errors).into_owned() })
+    })
 }
 
-/// Waits until `done` says so of the window (asked on its looper, a few
-/// milliseconds apart); whether it did in time.
-fn until<V: View>(window: &WindowHandle<V>, done: impl Fn(&mut WindowCx) -> bool + Send + Sync + Clone + 'static) -> bool {
-    let began = Instant::now();
-    while began.elapsed() < WAIT {
-        let done = done.clone();
-        if on(window, move |cx| done(cx)) == Some(true) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(3));
+/// Whether the window met the condition before the deadline. A window
+/// that closes first returns None.
+fn until<V: View>(window: &WindowHandle<V>, deadline: Instant, done: impl Fn(&mut WindowCx) -> bool + Send + 'static) -> Option<bool> {
+    match after_draw(window, deadline, move |cx| done(cx).then_some(())) {
+        Ok(()) => Some(true),
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
     }
-    false
 }
 
 /// The window drawn at the size it has come to rest at: one that sizes
 /// itself to what it shows asks for that size and is given it, a turn
 /// or two later.
+#[track_caller]
 pub fn settle<V: View>(window: &WindowHandle<V>) {
-    // Laid out at a size that stays, and nothing it asked for still to
-    // come: a window that fits what it shows asks for a size once its
-    // content says how tall it is (on the looper, before the next `on`),
-    // and has it when the display thread answers, which takes as long as
-    // the machine takes; meanwhile its frames are held. By what's so, not
-    // by a quiet spell: two reads alike 4 ms apart were once taken for
-    // settled on a busy machine, and DiskBackup's window was checked at
-    // its old height; so was one whose resize took longer than the hold
-    // (`RESIZE_WAIT`). (`SETTLE_MOST`: only for one that never settles.)
-    let mut last = None;
-    let since = Instant::now();
-    while since.elapsed() < SETTLE_MOST {
-        let now = on(window, |cx| {
-            let drawn = cx.flush_now();
-            (cx.viewport_size(), !drawn || cx.commit_held() || cx.resize_pending())
-        });
-        let Some((size, waiting)) = now else { return };
-        if !waiting && last == Some(size) {
-            return;
-        }
-        last = (!waiting).then_some(size);
-        std::thread::sleep(SETTLE_POLL);
+    if let Err(mpsc::RecvTimeoutError::Timeout) = settle_by(window, Instant::now() + DRAWN_GUARD) {
+        panic!("hit the hang guard waiting for the window to settle");
     }
 }
 
-/// How often [`settle`] looks, and for how long at most.
-const SETTLE_POLL: Duration = Duration::from_millis(4);
-const SETTLE_MOST: Duration = Duration::from_secs(20);
+fn settle_by<V: View>(window: &WindowHandle<V>, deadline: Instant) -> Result<(), mpsc::RecvTimeoutError> {
+    // A fitted window can ask for a new height during layout. Read
+    // its size on two separate turns after the display has answered.
+    let mut last = None;
+    while Instant::now() < deadline {
+        let size = after_draw(window, deadline, |cx| (!cx.commit_held() && !cx.resize_pending()).then(|| cx.viewport_size()))?;
+        if last == Some(size) {
+            return Ok(());
+        }
+        last = Some(size);
+    }
+    Err(mpsc::RecvTimeoutError::Timeout)
+}
 
-/// The window's tabs, as agents find them: each one's name, its middle,
-/// and whether it's the one showing; only those that can be chosen (a tab
-/// view turned off shows the page it shows, and clicking its tabs waited
-/// out the wait for each, its page then counted as theirs: Astra's review,
-/// 2026-11-29).
-fn tabs<V: View>(window: &WindowHandle<V>) -> Vec<(String, Point<Pixels>, bool)> {
-    nodes(window)
-        .into_iter()
-        .filter(|n| n.role == "Tab" && (n.enabled || n.selected == Some(true)))
-        .map(|n| (n.name.unwrap_or_default(), point(px(n.x + n.width / 2.0), px(n.y + n.height / 2.0)), n.selected == Some(true)))
-        .collect()
+// Preferences opens each sidebar section separately. Visit the tabs
+// inside that section without switching to another one along the way.
+fn page_tab(node: &UiNode) -> bool {
+    node.role == "Tab" && node.row.is_none()
+}
+
+/// A notice can move the tabs and change their node numbers. Keep each
+/// label and its position among tabs with the same label.
+#[derive(Clone)]
+struct PageTab {
+    name: String,
+    index: usize,
+    count: usize,
+    selected: bool,
+    enabled: bool,
+}
+
+impl PageTab {
+    fn find<'a>(&self, nodes: &'a [UiNode]) -> Option<&'a UiNode> {
+        let mut same = nodes.iter().filter(|n| page_tab(n) && n.name.as_deref().unwrap_or_default() == self.name.as_str());
+        let tab = same.nth(self.index)?;
+        // If one of two identically named tabs disappeared, don't
+        // mistake the other one for it.
+        (self.index + 1 + same.count() == self.count).then_some(tab)
+    }
+}
+
+fn tabs(nodes: &[UiNode]) -> Vec<PageTab> {
+    let mut counts = std::collections::HashMap::new();
+    let mut tabs = Vec::new();
+    for node in nodes.iter().filter(|n| page_tab(n)) {
+        let name = node.name.as_deref().unwrap_or_default();
+        let index = counts.entry(name).or_insert(0);
+        let selected = node.selected == Some(true);
+        if node.enabled || selected {
+            tabs.push(PageTab { name: name.to_owned(), index: *index, count: 0, selected, enabled: node.enabled });
+        }
+        *index += 1;
+    }
+    for tab in &mut tabs {
+        tab.count = counts[tab.name.as_str()];
+    }
+    tabs
 }
 
 /// What `window` shows, as agents read it (`agent::tree`): for a test that presses what
-/// a window drew where it drew it.
+/// a window drew where it drew it. Nothing, once the window has closed.
+#[track_caller]
 pub fn nodes<V: View>(window: &WindowHandle<V>) -> Vec<UiNode> {
     on(window, |cx| crate::agent::tree(cx).nodes).unwrap_or_default()
 }
 
-/// Clicks the tab named `name` at `at`, and waits for it to show: whether
-/// it did.
-fn click_tab<V: View>(window: &WindowHandle<V>, name: &str, at: Point<Pixels>) -> bool {
-    on(window, move |cx| cx.headless_click(at));
-    let name = name.to_owned();
-    let shown = until(window, move |cx| {
-        cx.flush_now() && crate::agent::tree(cx).nodes.iter().any(|n| n.role == "Tab" && n.selected == Some(true) && n.name.as_deref() == Some(name.as_str()))
-    });
-    settle(window);
-    shown
+enum TabFailure {
+    Closed,
+    Unavailable,
+    TimedOut,
+}
+
+impl TabFailure {
+    fn message(&self, tab: &PageTab) -> String {
+        let name = &tab.name;
+        match self {
+            Self::Closed => format!("The window closed while selecting the {name} tab."),
+            Self::Unavailable => format!("The {name} tab is no longer available."),
+            Self::TimedOut => format!("Timed out waiting for the {name} tab."),
+        }
+    }
+}
+
+impl From<mpsc::RecvTimeoutError> for TabFailure {
+    fn from(error: mpsc::RecvTimeoutError) -> Self {
+        match error {
+            mpsc::RecvTimeoutError::Disconnected => Self::Closed,
+            mpsc::RecvTimeoutError::Timeout => Self::TimedOut,
+        }
+    }
+}
+
+/// Look up and click the target in the same drawn frame. One deadline
+/// covers that frame, the display's answer and the new page's layout.
+fn click_tab<V: View>(window: &WindowHandle<V>, tab: &PageTab) -> Result<(), TabFailure> {
+    let deadline = Instant::now() + DRAWN_GUARD;
+    let target = tab.clone();
+    let click = after_draw(window, deadline, move |cx| {
+        if cx.commit_held() || cx.resize_pending() {
+            return None;
+        }
+        let tree = crate::agent::tree(cx);
+        let node = target.find(&tree.nodes).filter(|n| n.enabled && n.clickable && !n.offscreen && n.width > 0.0 && n.height > 0.0);
+        Some(node.map(|n| cx.headless_click(point(px(n.x + n.width / 2.0), px(n.y + n.height / 2.0)))))
+    })?
+    .ok_or(TabFailure::Unavailable)?;
+    click.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+    let target = tab.clone();
+    after_draw(window, deadline, move |cx| {
+        let tree = crate::agent::tree(cx);
+        target.find(&tree.nodes).filter(|n| !n.offscreen && n.selected == Some(true)).map(|_| ())
+    })?;
+    settle_by(window, deadline)?;
+    Ok(())
 }
 
 /// The window drawn once more, recorded and checked: the review's
@@ -598,7 +725,7 @@ fn check<V: View>(window: &WindowHandle<V>, dark: bool) -> (Vec<(String, String)
             let _ = tx.send((errors, over, slack, lowest));
         });
     });
-    rx.recv_timeout(WAIT).expect("the window answered the layout review")
+    rx.recv_timeout(DRAWN_GUARD).expect("the window answered the layout review")
 }
 
 impl Lint {
@@ -640,18 +767,19 @@ impl Lint {
     /// look at every scale: what's wrong with it, if anything.
     pub fn window<V: View>(&mut self, options: &WindowOptions, build: impl Fn(&mut Cx<V>) -> V + Clone + Send + 'static) -> Vec<Found> {
         let mut found = Vec::new();
-        for (look, palette) in looks() {
+        'looks: for (look, palette) in looks() {
             crate::theme::set_palette(palette.clone());
             let dark = palette.mode != olo_theme::ThemeMode::Light;
             let window = crate::open_window(options.clone(), build.clone());
             for &scale in SCALES {
                 on(&window, move |cx| cx.set_headless_scale(scale));
-                until(&window, move |cx| cx.scale_factor() == scale);
+                let ready = until(&window, Instant::now() + DRAWN_GUARD, move |cx| cx.scale_factor() == scale);
+                assert!(ready.expect("the window closed while setting its scale"), "hit the hang guard waiting for the window to take {scale}×");
                 settle(&window);
                 // (As tall as the window is with what it shows now: one
                 // that sizes itself to what it shows has.)
                 let height = |window: &WindowHandle<V>| on(window, |cx| f32::from(cx.viewport_size().height)).unwrap_or(0.0);
-                let first = tabs(&window);
+                let first = tabs(&nodes(&window));
                 let (errors, over, slack, lowest) = check(&window, dark);
                 for (kind, text) in errors {
                     found.push(Found { look, scale, kind, text });
@@ -661,18 +789,20 @@ impl Lint {
                 // its box or pane (a tab's content under Defaults). Every
                 // tab of its tab views: each clicked (as agents find
                 // them) and checked, then the first again.
-                let mut shown = vec![Shown { tab: first.iter().find(|t| t.2).map(|t| t.0.clone()), height: height(&window), over, slack, lowest }];
-                for (name, at, selected) in &first {
-                    if *selected {
-                        continue;
-                    }
-                    // (A tab that can be chosen and isn't, clicked: said,
-                    // and its page not counted as the one still showing.)
+                let mut shown = vec![Shown { tab: first.iter().find(|t| t.selected).map(|t| t.name.clone()), height: height(&window), over, slack, lowest }];
+                let others = first.iter().filter(|t| !t.selected);
+                let restore = first.iter().filter(|t| t.selected && t.enabled && first.iter().any(|other| !other.selected));
+                for tab in others.chain(restore) {
                     self.clicked += 1;
-                    if !click_tab(&window, name, *at) {
-                        found.push(Found { look, scale, kind: "tab".into(), text: format!("{name} tab: clicked, and not chosen") });
+                    if let Err(error) = click_tab(&window, tab) {
+                        found.push(Found { look, scale, kind: "tab".into(), text: error.message(tab) });
+                        window.close();
+                        break 'looks;
+                    }
+                    if tab.selected {
                         continue;
                     }
+                    let name = &tab.name;
                     let (errors, over, slack, lowest) = check(&window, dark);
                     for (kind, text) in errors {
                         found.push(Found { look, scale, kind, text: format!("{name} tab: {text}") });
@@ -684,10 +814,6 @@ impl Lint {
                 }
                 if let Some(text) = grown(&shown, options.size.1).filter(|_| self.held) {
                     found.push(Found { look, scale, kind: "fit".into(), text });
-                }
-                if let Some((name, at, _)) = first.iter().find(|t| t.2) {
-                    self.clicked += 1;
-                    let _ = click_tab(&window, name, *at);
                 }
             }
             window.close();
@@ -708,15 +834,17 @@ impl Lint {
         on(&window, |cx| cx.set_headless_scale(1.0));
         settle(&window);
         let first = nodes(&window);
-        let all = tabs(&window);
-        let mut out = vec![(all.iter().find(|t| t.2).map(|t| t.0.clone()), first)];
-        for (name, at, selected) in &all {
-            if *selected {
-                continue;
-            }
+        let all = tabs(&first);
+        let mut out = vec![(all.iter().find(|t| t.selected).map(|t| t.name.clone()), first)];
+        for tab in all.iter().filter(|t| !t.selected) {
             self.clicked += 1;
-            if click_tab(&window, name, *at) {
-                out.push((Some(name.clone()), nodes(&window)));
+            match click_tab(&window, tab) {
+                Ok(()) => out.push((Some(tab.name.clone()), nodes(&window))),
+                Err(TabFailure::Closed) => break,
+                Err(error) => {
+                    window.close();
+                    panic!("{}", error.message(tab));
+                }
             }
         }
         window.close();
@@ -732,7 +860,12 @@ impl Lint {
         let window = crate::open_window(options.clone(), build);
         on(&window, |cx| cx.set_headless_scale(1.0));
         settle(&window);
-        window.update(change);
+        // A panic on the window looper can leave the test with an
+        // empty tree. Require the change to finish on that looper.
+        if on(&window, move |cx| cx.update_main_view(change)).flatten().is_none() {
+            window.close();
+            panic!("the window did not finish the test change");
+        }
         settle(&window);
         let after = nodes(&window);
         window.close();
@@ -756,26 +889,34 @@ impl Lint {
         let window = crate::open_window(options.clone(), build);
         on(&window, |cx| cx.set_headless_scale(1.0));
         settle(&window);
-        let menu = on(&window, open).flatten().expect("the menu opens");
-        // (Whether a size the menu asked for is still to come; None until it shows.)
-        let pending = move || olo_interface::ask_windows(WAIT, move |cx| (cx.window_id() == menu).then(|| cx.resize_pending())).first().copied();
-        let began = Instant::now();
-        let mut narrowed = narrow.is_none();
-        while began.elapsed() < WAIT {
-            match pending() {
-                Some(false) if !narrowed => {
-                    let width = px(narrow.unwrap_or_default());
-                    olo_interface::ask_windows(WAIT, move |cx| (cx.window_id() == menu).then(|| cx.resize_window(olo_interface::size(width, cx.viewport_size().height))));
-                    narrowed = true;
+        // The popup belongs to the window's looper. Keep its handle so
+        // the wait ends when that menu closes, even if another opens.
+        let menu = on(&window, move |cx| {
+            let id = open(cx)?;
+            olo_interface::with_window_on(cx.looper(), id, |cx| olo_interface::LocalWindow::<crate::menu::MenuPopup>::of(cx).handle(cx))
+        })
+        .flatten();
+        let answers = menu.as_ref().and_then(|menu| {
+            let narrow = std::cell::Cell::new(narrow);
+            let (title, surface) = after_draw(menu, Instant::now() + WAIT, move |cx| {
+                if cx.commit_held() || cx.resize_pending() {
+                    return None;
                 }
-                Some(false) => break,
-                _ => std::thread::sleep(Duration::from_millis(3)),
-            }
+                if let Some(width) = narrow.take() {
+                    cx.resize_window(olo_interface::size(px(width), cx.viewport_size().height));
+                }
+                (!cx.resize_pending()).then(|| (cx.window_title().to_string(), cx.surface_id()))
+            })
+            .ok()?;
+            let reviews = (crate::agent::reviews(false), crate::agent::reviews(true));
+            let shown = reviews.1.iter().any(|r| r.menu && !r.resizing && r.title == title && r.surface == surface);
+            shown.then_some(reviews)
+        });
+        if let Some(menu) = menu {
+            menu.close();
         }
-        let answers = (crate::agent::reviews(false), crate::agent::reviews(true));
-        olo_interface::ask_windows(WAIT, move |cx| (cx.window_id() == menu).then(|| cx.close_window()));
         window.close();
-        answers
+        answers.expect("the menu did not finish drawing before the review")
     }
 }
 
@@ -850,6 +991,68 @@ pub fn assert_clean(what: &str, found: &[Found]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn until_drawn_reads_the_frame_for_the_latest_change() {
+        struct Notice {
+            failed: bool,
+            drawn: bool,
+        }
+        impl View for Notice {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> olo_interface::Element {
+                self.drawn = self.failed;
+                olo_interface::div()
+            }
+        }
+
+        let _lint = Lint::new();
+        let w = crate::open_window(WindowOptions::new("Fare", 320., 240.), |_| Notice { failed: false, drawn: false });
+        drawn(&w, |_| ());
+        let (send, receive) = mpsc::channel();
+        w.update(|view, cx| {
+            view.failed = true;
+            cx.invalidate();
+        });
+        until_drawn(&w, "the error", move |view, _| {
+            if !view.failed {
+                return false;
+            }
+            let _ = send.send(view.drawn);
+            true
+        });
+        w.close();
+        assert!(receive.try_recv().unwrap(), "The view reported the error before its frame changed");
+    }
+
+    struct Empty;
+    impl View for Empty {
+        type Message = ();
+
+        fn body(&mut self, _: &mut Cx<Self>) -> olo_interface::Element {
+            olo_interface::div()
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the window did not finish the test change")]
+    fn tree_after_fails_the_test_when_the_window_change_panics() {
+        let mut lint = Lint::new();
+        lint.tree_after(&WindowOptions::new("Files", 320., 240.), |_| Empty, |_, _| panic!("the Back button is disabled"));
+    }
+
+    #[test]
+    #[should_panic(expected = "the menu did not finish drawing")]
+    fn a_menu_closed_before_review_fails_the_lint() {
+        let open = |cx: &mut WindowCx| {
+            let more = crate::menu::Menu::new("More").item("Archive", "archive");
+            let menu = crate::menu::context_menu(cx, more, point(px(20.), px(20.)), |_, _| {})?;
+            menu.with(cx, |cx| cx.close_window())?;
+            Some(menu.id())
+        };
+        Lint::new().menu_reviews(&WindowOptions::new("Files", 320., 240.), |_| Empty, open, Some(120.));
+    }
 
     /// Whether the test `test` set this program up: it started it marked
     /// in `flag`, or [`own_program_with`] there started it in turn. Any
@@ -1004,6 +1207,38 @@ mod tests {
         std::fs::write(app.join("kept"), "kept").unwrap();
     }
 
+    /// A window too busy to answer fails the test that reads it, and says
+    /// so. Before, it read as a window with nothing in it, and the test
+    /// failed for a word it didn't find, or passed. One that has closed
+    /// still reads as empty.
+    #[test]
+    fn a_window_that_doesnt_answer_isnt_taken_for_an_empty_one() {
+        struct Words;
+        impl View for Words {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> olo_interface::Element {
+                olo_interface::IntoElement::into_element(crate::widgets::StringView::new("Ready"))
+            }
+        }
+        let _lint = Lint::new();
+        let window = crate::open_window(WindowOptions::new("Busy", 200.0, 100.0), |_| Words);
+        settle(&window);
+        let reads = |guard| on_within(&window, guard, |cx| crate::agent::tree(cx).nodes);
+        // (Held till the test lets it go, so no wait is long enough.)
+        let (release, held) = mpsc::channel::<()>();
+        window.with(move |_| _ = held.recv());
+        let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reads(Duration::from_millis(1)))).map(|nodes| nodes.map(|n| n.len()));
+        release.send(()).unwrap();
+        let said = said.expect_err("a busy window was read");
+        let said = said.downcast_ref::<String>().expect("why it failed");
+        assert!(said.contains("the window didn't answer"), "{said}");
+        assert!(nodes(&window).iter().any(|n| n.name.as_deref() == Some("Ready")), "the window, no longer busy");
+        window.close();
+        settle(&window);
+        assert!(nodes(&window).is_empty(), "the window has closed");
+    }
+
     fn shown(tab: &str, height: f32, lowest: f32, slack: f32) -> Shown {
         Shown { tab: Some(tab.into()), height, over: 0.0, slack, lowest }
     }
@@ -1054,25 +1289,30 @@ mod tests {
     /// awaited.
     #[test]
     fn a_program_is_followed_to_its_end_and_reaped() {
+        use std::io::Write as _;
         use std::process::{Command, Stdio};
-        let child = Command::new("/bin/sh").args(["-c", "echo one; exec >&-; sleep 0.2; echo two >&2; exit 3"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let child = Command::new("/bin/sh").args(["-c", r"printf 'one\r\nlast\377'; exec >&-; sleep 0.2; echo two >&2; exit 3"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut lines = Vec::new();
         let followed = follow(child, HANG_GUARD, |line| lines.push(line.to_owned())).unwrap();
-        assert_eq!((lines, followed.status.code(), followed.errors.as_str()), (vec!["one".to_owned()], Some(3), "two\n"));
+        assert_eq!((lines, followed.status.code(), followed.errors.as_str()), (vec!["one".to_owned(), "last\u{fffd}".to_owned()], Some(3), "two\n"));
 
         // (The test holds the output's other end, as a process the program
         // started would.)
-        let (out, held) = std::io::pipe().unwrap();
-        let mut child = Command::new("/bin/true").stdout(held.try_clone().unwrap()).spawn().unwrap();
+        let (out, mut held) = std::io::pipe().unwrap();
+        let (err, mut held_errors) = std::io::pipe().unwrap();
+        let mut child = Command::new("/bin/true").stdout(held.try_clone().unwrap()).stderr(held_errors.try_clone().unwrap()).spawn().unwrap();
         child.stdout = Some(std::process::ChildStdout::from(std::os::fd::OwnedFd::from(out)));
+        child.stderr = Some(std::process::ChildStderr::from(std::os::fd::OwnedFd::from(err)));
         let id = child.id();
         // (Its output can't close while the test holds it, so its end is
         // the first thing heard; then nothing is, and the guard ends it.
         // Short, as what it ends is the point.)
         const OUTPUT_HANG_GUARD: Duration = Duration::from_secs(2);
         let hung = follow(child, OUTPUT_HANG_GUARD, |_| {});
-        drop(held);
         assert!(matches!(hung, Err(Hung(waited)) if waited.starts_with("for its output to close, after it ended")), "{hung:?}");
+        for pipe in [&mut held, &mut held_errors] {
+            assert_eq!(pipe.write(b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe, "follow left a reader behind");
+        }
         // SAFETY: an all-zero siginfo_t is valid, and waitid only writes
         // into it.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };

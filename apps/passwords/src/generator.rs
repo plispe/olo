@@ -90,12 +90,13 @@ pub fn meter_color(p: &olo_theme::Palette, bits: f64) -> Hsla {
 pub struct Generator {
     pub recipe: Recipe,
     pub password: String,
-    /// The editor field it was opened for (item id, field id).
-    pub target: Option<(String, String)>,
+    /// The editor's field it was opened for (the editor's number, the
+    /// field's id).
+    pub target: Option<(u64, String)>,
 }
 
 impl Generator {
-    pub fn new(recipe: Recipe, target: Option<(String, String)>) -> Generator {
+    pub fn new(recipe: Recipe, target: Option<(u64, String)>) -> Generator {
         let password = recipe.generate();
         Generator { recipe, password, target }
     }
@@ -104,7 +105,7 @@ impl Generator {
 /// What the generator's window is told by the app.
 pub enum GeneratorMsg {
     /// Opened again, for this field of the editor (or none).
-    Target(Option<(String, String)>),
+    Target(Option<(u64, String)>),
     Close,
 }
 
@@ -133,7 +134,7 @@ impl GeneratorView {
     }
 
     fn copy(&self) {
-        app().copy_secret("the password", &self.generator.password);
+        app().copy_secret(olo_kit::words::tr("password"), &self.generator.password);
     }
 }
 
@@ -162,7 +163,8 @@ impl View for GeneratorView {
         let (word, fraction) = verdict(bits);
         let strength = StatusBar::new(fraction).label(format!("{word} ({bits:.0} bits)")).color(meter_color(&p, bits)).bar_height(6.0);
 
-        // The password, large, in a well; a long one over lines.
+        // The password, large, in a well; a long one over lines. (A secret:
+        // agents read bullets, and nothing drawn of it is kept or noted.)
         let password: SharedString = self.generator.password.clone().into();
         let well = canvas(move |g, b| {
             let p = theme::palette();
@@ -178,9 +180,9 @@ impl View for GeneratorView {
             let line_h = size * 1.3;
             let top = b.center().y - px(line_h * lines.len() as f32 / 2.0);
             for (i, line) in lines.into_iter().enumerate() {
-                style::label(g, b.center().x, top + px(line_h * (i as f32 + 0.5)), style::Align::Center, line, size, font.clone(), style::c(p.document_text));
+                style::label_secret_fit(g, b.center().x, top + px(line_h * (i as f32 + 0.5)), style::Align::Center, line, size, font.clone(), style::c(p.document_text), b.size.width);
             }
-            agent::record(g, agent::Node { role: "Label", name: Some("Password".into()), value: Some(password.clone()), bounds: b, enabled: true, ..Default::default() });
+            agent::record(g, agent::Node { role: "Label", name: Some("Password".into()), value: Some(agent::MASKED.into()), bounds: b, enabled: true, ..Default::default() });
         })
         .w_full()
         .h(px(64.0))
@@ -218,7 +220,7 @@ impl View for GeneratorView {
                 .child(slider("gen-words", "Words:", r.words, range, |r, v| r.words = v))
                 .child(menu("gen-sep", "Separator:", &SEPARATORS, r.separator, |r, i| r.separator = i))
                 .child(menu("gen-list", "Made of:", &WORD_LISTS, r.word_list, |r, i| r.word_list = i))
-                .child(check("gen-capitalize", "Capitalise", r.capitalize, |r, on| r.capitalize = on)),
+                .child(check("gen-capitalize", "Capitalize", r.capitalize, |r, on| r.capitalize = on)),
             2 => form.child(slider("gen-pin", "Digits:", r.pin, 4.0..=12.0, |r, v| r.pin = v)),
             _ => form.child(slider("gen-length", "Characters:", r.length, 8.0..=64.0, |r, v| r.length = v)).child(
                 div()
@@ -236,9 +238,12 @@ impl View for GeneratorView {
         if self.generator.target.is_some() {
             row = row.child(Button::new("Copy").on_click(cx.listener(|g: &mut GeneratorView, _: &ClickEvent, _| g.copy()))).child(Button::new("Use").default(true).on_click(cx.listener(
                 |g: &mut GeneratorView, _: &ClickEvent, cx| {
-                    let (pw, target) = (g.generator.password.clone(), g.generator.target.clone());
-                    app().use_generated(pw, target);
-                    cx.close_window();
+                    let Some(target) = g.generator.target.take() else { return };
+                    // (Not used, it is there still, to copy.)
+                    if app().use_generated(&g.generator.password, &target) {
+                        cx.close_window();
+                    }
+                    cx.invalidate();
                 },
             )));
         } else {

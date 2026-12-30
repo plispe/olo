@@ -13,16 +13,27 @@
 //! accounts' connections wait on their servers, and its own thread on
 //! the next snooze's end, a snooze changed, or the accounts set up
 //! changed (none due: no timer at all). Not in the demo (`main`).
+//!
+//! Upgraded (olo-session's SIGURG), it becomes the new version in place
+//! (`olo_kit::restore::Upgrade`). Every sync and every snooze being woken
+//! ends first, and what came of them is told of. Nothing else begins: the
+//! new version does it as it starts. An account turned off meanwhile is let
+//! go of at once. The new version is handed `service.lock` still locked, so
+//! Mail's window never finds it free and starts keeping in step itself.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::Write as _,
+    os::fd::OwnedFd,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
-use olo_kit::notify::{Note, NoteEvent, NoteKind, Notifier};
+use olo_kit::{
+    notify::{Note, NoteEvent, NoteKind, Notifier},
+    restore::Upgrade,
+};
 use olo_mail::{
     Account,
     book::Book,
@@ -33,6 +44,18 @@ use olo_mail::{
 /// How long a snooze whose waking went wrong waits to be tried again.
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
+/// What `service.lock`, open and locked, is handed to the new version as.
+const LOCK_ENV: &str = "OLO_MAIL_SERVICE_LOCK";
+
+fn service_file(path: &std::path::Path, writing: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = File::options().read(!writing).write(writing).create(writing).truncate(false).mode(0o600).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
 /// Whether a service holds the store (another process's lock on
 /// `service.lock`). Asked with the file opened to read only, and a shared
 /// lock: opened to write, its closing was a write the store's watch heard,
@@ -40,7 +63,14 @@ const RETRY: Duration = Duration::from_secs(5 * 60);
 /// window was open (Astra's and Neon's reviews).
 pub fn running(store: &Store) -> bool {
     let path = store.root().join("service.lock");
-    let Ok(f) = std::fs::File::open(&path) else { return false };
+    let f = match service_file(&path, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            tracing::warn!("mail: could not check {} ({e})", path.display());
+            return false;
+        }
+    };
     match f.try_lock_shared() {
         Ok(()) => {
             let _ = f.unlock();
@@ -53,6 +83,13 @@ pub fn running(store: &Store) -> bool {
             false
         }
     }
+}
+
+/// Whether `file` is the one at `path`.
+fn is_at(file: &File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let (Ok(ours), Ok(there)) = (file.metadata(), std::fs::symlink_metadata(path)) else { return false };
+    ours.is_file() && (ours.dev(), ours.ino()) == (there.dev(), there.ino())
 }
 
 enum Ev {
@@ -69,6 +106,11 @@ enum Ev {
     Show(String),
     /// Mail was quit (`resident::mail_off`): the service ends.
     Quit,
+    /// An upgrade is asked for, or is no longer (`Upgrade::asked`).
+    Upgrade,
+    /// An account's last sync before an upgrade has ended (`Live::finish`):
+    /// which upgrade asked for since the start, and the account's id.
+    Finished(u64, String),
     /// The store folder was named by the watch (changed, replaced or a
     /// watch re-registration): recheck that the quit marker is still
     /// covered by a kernel watch, and re-arm or stop.
@@ -125,19 +167,36 @@ fn not_wanted() -> std::process::ExitCode {
 
 /// The service, until the session ends it, or Mail is quit.
 pub fn run() -> std::process::ExitCode {
-    run_at_with(Store::open(), || {}, |store, tx| watch_changes(store, olo_mail::watched(), tx))
+    // SAFETY: `main` comes straight here: there is no other thread, and
+    // nothing is open yet. Only the `Upgrade` below sets the variable.
+    let handed = unsafe { olo_kit::restore::handed(LOCK_ENV) };
+    let listen = |tx: mpsc::Sender<Ev>, lock: OwnedFd| {
+        Some(Upgrade::listen(vec![(LOCK_ENV, lock)], move || {
+            let _ = tx.send(Ev::Upgrade);
+        }))
+    };
+    run_at_with(Store::open(), handed.map(File::from), || {}, |store, tx| watch_changes(store, olo_mail::watched(), tx), listen)
 }
 
 #[cfg(test)]
 fn run_at(store: Store) -> std::process::ExitCode {
-    run_at_with(store, || {}, |store, tx| watch_changes(store, Vec::new(), tx))
+    run_at_with(store, None, || {}, |store, tx| watch_changes(store, Vec::new(), tx), |_, _| None)
 }
 
 /// The service's start, with the place between its first check of the
 /// quit marker and its watch that a test can hold (writing the marker
-/// there must still be seen).
-fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_watch: impl FnMut(&Store, mpsc::Sender<Ev>) -> Option<olo_kit::watch::Watch>) -> std::process::ExitCode {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+/// there must still be seen). `handed` is `service.lock` as the version
+/// before this one left it, open and locked: None on an ordinary start.
+/// `listen` hears of upgrades and hands the lock on: for the program alone,
+/// as a signal is the whole process's.
+fn run_at_with(
+    store: Store,
+    handed: Option<File>,
+    between_check_and_watch: impl FnOnce(),
+    mut arm_watch: impl FnMut(&Store, mpsc::Sender<Ev>) -> Option<olo_kit::watch::Watch>,
+    listen: impl FnOnce(mpsc::Sender<Ev>, OwnedFd) -> Option<Upgrade>,
+) -> std::process::ExitCode {
+    use std::os::unix::fs::DirBuilderExt as _;
     // (This person's only: the folder 0700, the lock 0600.)
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(store.root());
     // Mail was quit: no mail until it is opened again. Said so, the
@@ -154,24 +213,41 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
         }
     }
     between_check_and_watch();
-    let Ok(mut lock) = File::options().create(true).truncate(false).write(true).mode(0o600).open(store.root().join("service.lock")) else { return std::process::ExitCode::FAILURE };
+    let path = store.root().join("service.lock");
+    // (Another file where the store was replaced since.)
+    let handed = handed.filter(|lock| is_at(lock, &path));
+    let upgraded = handed.is_some();
+    let mut lock = match handed.map_or_else(|| service_file(&path, true), Ok) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!("mail: could not open {} ({e})", path.display());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     // (A window asking whether a service runs holds it for a moment: asked
     // again a few times before another service is taken to be running.)
-    let mut held = lock.try_lock().is_ok();
-    for _ in 0..10 {
-        if held {
-            break;
+    for attempt in 0..=10 {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 10 => std::thread::sleep(Duration::from_millis(50)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tracing::info!("mail: another service keeps the mail in step");
+                return std::process::ExitCode::SUCCESS;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                tracing::warn!("mail: could not lock {} ({e})", path.display());
+                return std::process::ExitCode::FAILURE;
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
-        held = lock.try_lock().is_ok();
     }
-    if !held {
-        tracing::info!("mail: another service keeps the mail in step");
-        return std::process::ExitCode::SUCCESS;
+    // (Written: a window watching the store hears the service came. Handed
+    // over, it never went, and holds this same process id.)
+    if !upgraded {
+        let _ = lock.set_len(0).and_then(|()| writeln!(lock, "{}", std::process::id()));
     }
-    // (Written: a window watching the store hears the service came.)
-    let _ = lock.set_len(0).and_then(|()| writeln!(lock, "{}", std::process::id()));
     let (tx, rx) = mpsc::channel::<Ev>();
+    let Ok(same_lock) = lock.try_clone() else { return std::process::ExitCode::FAILURE };
+    let upgrade = listen(tx.clone(), same_lock.into());
     let shown = tx.clone();
     let notes = Notifier::with_events("Mail", "olo-mail", move |e| {
         if let NoteEvent::Action { key, .. } = e
@@ -217,7 +293,18 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
     let mut waking: Vec<Snooze> = Vec::new();
     let mut later: Vec<(Snooze, Instant)> = Vec::new();
     let mut fresh = true;
+    // An upgrade asked for: the accounts whose last sync hasn't ended.
+    let mut finishing: Option<HashSet<String>> = None;
+    let mut upgrades = 0u64;
     loop {
+        // The new version couldn't be started: everything begins again here.
+        if finishing.is_some() && !upgrade.as_ref().is_some_and(Upgrade::asked) {
+            finishing = None;
+            lives.clear();
+            workers.clear();
+            reaches.clear();
+            fresh = true;
+        }
         if fresh {
             fresh = false;
             accounts = olo_mail::accounts();
@@ -226,7 +313,11 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
             lives.retain(|a, _| same(a));
             workers.retain(|a, _| same(a));
             reaches = now;
-            for a in &accounts {
+            if let Some(left) = &mut finishing {
+                left.retain(|a| lives.contains_key(a));
+            }
+            // (None is started before an upgrade: the new version does it.)
+            for a in accounts.iter().filter(|_| finishing.is_none()) {
                 let id = a.id();
                 if !lives.contains_key(&id) {
                     let (send, told, reach) = (tx.clone(), id.clone(), reaches.get(&id).cloned().flatten());
@@ -243,6 +334,25 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
                 }
             }
         }
+        if let Some(upgrade) = upgrade.as_ref().filter(|u| u.asked())
+            && finishing.as_ref().is_some_and(HashSet::is_empty)
+            && waking.is_empty()
+        {
+            upgrade.deliver(&notes);
+            // (A Show pressed until now is done here: the new version
+            // wouldn't know of it. The rest it reads for itself.)
+            let left: Vec<Ev> = rx.try_iter().collect();
+            for ev in &left {
+                if let Ev::Show(key) = ev {
+                    show(key);
+                }
+            }
+            upgrade.become_new_version();
+            for ev in left.into_iter().filter(|ev| !matches!(ev, Ev::Show(_))) {
+                let _ = tx.send(ev);
+            }
+            continue;
+        }
         // What's due woken now (overdue at the start too: one that ended
         // while the computer slept isn't waited on for hours). Due and the
         // next one's time from one reading at one time: two, and one that
@@ -251,7 +361,8 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
         later.retain(|(_, at)| *at > Instant::now());
         let now = crate::now();
         let snoozed = store.snoozed();
-        let due: Vec<Snooze> = snoozed.iter().filter(|s| s.until <= now && !waking.contains(s) && !later.iter().any(|(l, _)| l == *s)).cloned().collect();
+        // (None before an upgrade: the new version wakes them.)
+        let due: Vec<Snooze> = snoozed.iter().filter(|s| finishing.is_none() && s.until <= now && !waking.contains(s) && !later.iter().any(|(l, _)| l == *s)).cloned().collect();
         if !due.is_empty() {
             waking.extend(wake(&store, &accounts, &workers, due, &tx));
         }
@@ -282,6 +393,24 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
             Some(Ev::Told(id, _, Told::Failed(e))) => tracing::info!("mail: {id}: {e}"),
             Some(Ev::Told(..)) | Some(Ev::Snoozes) | None => {}
             Some(Ev::Accounts) => fresh = true,
+            Some(Ev::Upgrade) if finishing.is_none() && upgrade.as_ref().is_some_and(Upgrade::asked) => {
+                finishing = Some(lives.keys().cloned().collect());
+                upgrades += 1;
+                for (id, live) in &lives {
+                    let (done, which, id) = (tx.clone(), upgrades, id.clone());
+                    live.finish(move || {
+                        let _ = done.send(Ev::Finished(which, id));
+                    });
+                }
+            }
+            Some(Ev::Upgrade) => {}
+            // (One of an upgrade before this one, which failed, says nothing
+            // of this one's.)
+            Some(Ev::Finished(which, id)) => {
+                if let Some(left) = finishing.as_mut().filter(|_| which == upgrades) {
+                    left.remove(&id);
+                }
+            }
             Some(Ev::Quit) => match crate::resident::was_quit(store.root()) {
                 Ok(true) => {
                     tracing::info!("mail: Mail was quit; the service ends until Mail is opened again");
@@ -324,17 +453,11 @@ fn run_at_with(store: Store, between_check_and_watch: impl FnOnce(), mut arm_wat
             Some(Ev::Woke(s, result)) => {
                 waking.retain(|w| *w != s);
                 match result {
-                    Ok(_) if !olo_mail::servers::still_reaches(&s.account, s.reach.as_deref()) => {}
-                    Ok(key) if !key.is_empty() => {
-                        let note = reminder(&s, key);
-                        notes.show(None, note);
+                    Ok(key) => {
+                        if let Some(note) = wake_note(&reaches, &s, key) {
+                            notes.show(None, note);
+                        }
                     }
-                    // (Its conversation not kept here (older than what's
-                    // kept): told of by the subject it was snoozed with.)
-                    Ok(_) if !s.subject.is_empty() => {
-                        notes.show(None, Note::new(olo_kit::words::tr("Back from snooze")).body(s.subject.clone()).icon("mail").kind(NoteKind::Important));
-                    }
-                    Ok(_) => {}
                     Err(e) => {
                         tracing::info!("mail: a snooze couldn't be woken ({e}): tried again later");
                         later.push((s, Instant::now() + RETRY));
@@ -369,12 +492,27 @@ pub(super) fn arrivals(id: &str, reach: Option<&str>, new: &[(String, olo_mail::
     if new.is_empty() || !olo_mail::servers::still_reaches(id, reach) {
         return Vec::new();
     }
+    olo_kit::words::choose();
     new.iter().take(5).map(|(key, m)| arrival(id, reach, key, m)).collect()
 }
 
 pub(super) fn arrival(id: &str, reach: Option<&str>, key: &str, m: &olo_mail::Summary) -> Note {
     let note = Note::new(m.from.shown()).body(if m.snippet.is_empty() { m.subject.clone() } else { format!("{}\n{}", m.subject, m.snippet) }).icon("mail").kind(NoteKind::Important);
     with_show(note, id, reach, key)
+}
+
+fn wake_note(reaches: &HashMap<String, Option<String>>, s: &Snooze, key: String) -> Option<Note> {
+    // Gmail and Fastmail have no server revision. A missing account must
+    // still suppress a wake that finished after the account was removed.
+    if reaches.get(&s.account) != Some(&s.reach) || !olo_mail::servers::still_reaches(&s.account, s.reach.as_deref()) {
+        return None;
+    }
+    olo_kit::words::choose();
+    if !key.is_empty() {
+        return Some(reminder(s, key));
+    }
+    // When the conversation has left the local store, only its subject remains.
+    (!s.subject.is_empty()).then(|| Note::new(olo_kit::words::tr("Back from snooze")).body(s.subject.clone()).icon("mail").kind(NoteKind::Important))
 }
 
 pub(super) fn reminder(s: &Snooze, key: String) -> Note {
@@ -384,8 +522,7 @@ pub(super) fn reminder(s: &Snooze, key: String) -> Note {
 
 /// Mail opened on a message (a notification's Show).
 fn show(key: &str) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = std::path::PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"));
+    let Ok(exe) = olo_kit::restore::program() else { return };
     let _ = std::process::Command::new(exe).args(["--show", key]).stdin(std::process::Stdio::null()).spawn().map(olo_xdg::reap_child);
 }
 
@@ -464,11 +601,60 @@ fn wake(store: &Store, accounts: &[Account], workers: &HashMap<String, Worker>, 
 }
 
 #[cfg(test)]
+#[expect(dead_code, reason = "The service tests use in_locale to set a private desktop socket.")]
+#[path = "../../../tools/dev/test_language.rs"]
+mod test_language;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Ends a test whose event never came; never a measure of time.
     const HANG_GUARD: Duration = Duration::from_secs(75);
+
+    #[test]
+    fn the_mail_service_uses_the_current_language_for_arrivals_and_snoozes() {
+        test_language::in_locale("de", "UTC", &[("OLO_SOCKET", "/dev/null")], || {
+            let id = "gmail:kim@example.invalid";
+            let reaches = HashMap::from([(id.to_owned(), None)]);
+            let snooze = Snooze { account: id.into(), subject: "Open".into(), ..Snooze::default() };
+            let letter = olo_mail::Summary { subject: "Saved".into(), ..Default::default() };
+            olo_kit::words::set("en");
+            assert_eq!(reminder(&snooze, "message".into()).summary, "Back from snooze");
+            let new = arrivals(id, None, &[("message".into(), letter)]);
+            assert_eq!(new[0].body, "Saved");
+            assert_eq!(new[0].actions, [("show:message".to_owned(), "Zeigen".to_owned())]);
+            for key in ["message", ""] {
+                olo_kit::words::set("en");
+                let note = wake_note(&reaches, &snooze, key.into()).unwrap();
+                assert_eq!(note.summary, "Erinnerung an die zurückgestellte Unterhaltung");
+                assert_eq!(note.body, "Open");
+                if key.is_empty() {
+                    assert!(note.shows.is_empty());
+                } else {
+                    assert_eq!(note.shows, ["--show", "message"]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_late_wake_cannot_announce_mail_from_a_removed_account() {
+        test_language::in_locale("en", "UTC", &[("OLO_SOCKET", "/dev/null")], || {
+            let accounts = ["gmail:kim@example.invalid", "fastmail:kim@example.invalid"];
+            let mut reaches = HashMap::from(accounts.map(|id| (id.to_owned(), None)));
+            for id in accounts {
+                let snooze = Snooze { account: id.to_owned(), subject: "Dinner".into(), ..Snooze::default() };
+                for key in ["message", ""] {
+                    assert!(wake_note(&reaches, &snooze, key.into()).is_some());
+                    // Accounts changed while the worker was marking the message unread.
+                    reaches.remove(id);
+                    assert!(wake_note(&reaches, &snooze, key.into()).is_none(), "late wake for {id} with key {key:?}");
+                    reaches.insert(id.to_owned(), None);
+                }
+            }
+        });
+    }
 
     /// A snooze due as the service starts, its account's mail not read
     /// here yet: kept, told of as not woken (tried again later), counted as
@@ -572,11 +758,13 @@ mod tests {
         let started = std::thread::spawn(move || {
             let code = run_at_with(
                 worker,
+                None,
                 move || {
                     reached_tx.send(()).unwrap();
                     go.recv_timeout(HANG_GUARD).expect("the test never let the service go on");
                 },
                 |store, tx| watch_changes(store, Vec::new(), tx),
+                |_, _| None,
             );
             let _ = ended_tx.send(code);
         });
@@ -588,13 +776,26 @@ mod tests {
         started.join().unwrap();
     }
 
+    #[test]
+    fn a_lock_error_does_not_report_another_running_service() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = crate::test_dir::new("mail-bad-lock-");
+        let store = Store::at(dir.path());
+        let path = store.root().join("service.lock");
+        File::create(&path).unwrap();
+        // The descriptor still points to the right file but cannot lock it.
+        let handed = File::options().read(true).custom_flags(libc::O_PATH).open(&path).unwrap();
+        let code = run_at_with(store, Some(handed), || {}, |_, _| None, |_, _| None);
+        assert_eq!(code, std::process::ExitCode::FAILURE);
+    }
+
     /// A watch that cannot be armed stops the service explicitly instead
     /// of running on unable to see Mail quit.
     #[test]
     fn a_service_without_a_watch_refuses_to_run() {
         let dir = crate::test_dir::new("mail-watch-failed-");
         let store = Store::at(dir.path());
-        let code = run_at_with(store, || {}, |_, _| None);
+        let code = run_at_with(store, None, || {}, |_, _| None, |_, _| None);
         assert_eq!(code, std::process::ExitCode::FAILURE, "the service ran without a watch");
     }
 
@@ -614,7 +815,7 @@ mod tests {
         let root = store.root().to_path_buf();
         let (result_tx, result_rx) = mpsc::channel();
         let ended = std::thread::spawn(move || {
-            let code = run_at_with(store, || {}, |store, tx| watch_changes(store, Vec::new(), tx));
+            let code = run_at(store);
             let _ = result_tx.send(code);
         });
         let code = result_rx.recv_timeout(HANG_GUARD).expect("the service didn't stop when its watch couldn't cover the quit marker");
@@ -641,7 +842,7 @@ mod tests {
         INVALIDATED_FOR_TESTS.store(0, std::sync::atomic::Ordering::Release);
         let (result_tx, result_rx) = mpsc::channel();
         let ended = std::thread::spawn(move || {
-            let code = run_at_with(store, || {}, |store, tx| watch_changes(store, Vec::new(), tx));
+            let code = run_at(store);
             let _ = result_tx.send(code);
         });
         started_rx.recv_timeout(HANG_GUARD).expect("the service didn't pass its initial watch coverage check");

@@ -181,6 +181,42 @@ fn wins() -> MutexGuard<'static, Wins> {
 
 static TERMINAL: OnceLock<Mutex<Terminal>> = OnceLock::new();
 
+/// A key held after releasing Command can still arrive with Control set.
+/// Keep the menu's presses out of the terminal until the keys come up.
+#[derive(Default)]
+struct MenuPresses(HashMap<MenuKey, String>);
+
+// A program's release belongs to the tab that received the press.
+// Keep the key even when no release was requested, so a repeat can
+// never start typing in a tab that has just taken focus.
+#[derive(Default)]
+pub(super) struct HeldKeys(Vec<(MenuKey, Option<Vec<u8>>)>);
+
+impl HeldKeys {
+    fn release(&mut self, key: &MenuKey, session: &crate::session::Session) -> bool {
+        let Some(index) = self.0.iter().position(|(k, _)| k == key) else { return false };
+        view::release(session, self.0.swap_remove(index).1)
+    }
+
+    pub(super) fn leave(&mut self, session: &crate::session::Session) {
+        for (_, release) in self.0.drain(..) {
+            view::release(session, release);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum MenuKey {
+    Code(u32),
+    Name(String),
+}
+
+impl MenuKey {
+    fn of(cx: &WindowCx, key: &olo_kit::Keystroke) -> Self {
+        cx.physical_keycode().map(Self::Code).unwrap_or_else(|| Self::Name(view::Key::of(key).name.to_owned()))
+    }
+}
+
 /// Terminal, locked: every window's state and what's done with it. (Not
 /// while it's held already, and held for nothing that waits. A window
 /// opened as Terminal starts waits here until it's made.)
@@ -236,7 +272,7 @@ pub struct Later {
 pub struct Timer(Arc<AtomicBool>);
 
 impl Timer {
-    /// One that has nothing to do.
+    #[cfg(test)]
     pub fn none() -> Timer {
         Timer(Arc::new(AtomicBool::new(true)))
     }
@@ -964,6 +1000,14 @@ impl Terminal {
             Some(Win::Daemon(_)) => return self.render_daemon(sh, cx),
             Some(Win::Sudo(_)) => return self.render_sudo(sh, cx),
             Some(Win::Worktree(_)) => return self.render_worktree(sh, cx),
+            Some(Win::EndSession(ending)) => {
+                let action = match ending.why() {
+                    olo_kit::SessionEnd::LogOut => "Log Out",
+                    olo_kit::SessionEnd::Restart => "Restart",
+                    olo_kit::SessionEnd::ShutDown => "Shut Down",
+                };
+                return self.render_alert_with(sh, "warning", crate::ending::warning(), &["Cancel", action], 0, 0);
+            }
             Some(Win::ConfirmClose { message, .. }) => ("terminal", message.clone(), &["Cancel", "Close"][..], None),
             Some(Win::ConfirmStartOver { .. }) => ("terminal", crate::START_OVER.to_owned(), &["Cancel", "Start Over"][..], None),
             Some(Win::ConfirmAutoApprove { message, .. }) => ("warning", message.clone(), &["Turn On", "Cancel"][..], Some((1, 1))),
@@ -1441,7 +1485,7 @@ impl Terminal {
             }
             // Auto Approve waiting on a question: its countdown, in the
             // pane's corner, with Stop.
-            if let Some(p) = tab.auto_approve.as_ref().and_then(|a| a.pending.as_ref()).filter(|p| !p.stopped) {
+            if let Some(p) = tab.auto_approve.as_ref().and_then(|a| a.pending.as_ref()) {
                 let left = p.due.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil() as u32;
                 root = root.child(auto_approve_box(screen, shell, left));
             }
@@ -1450,7 +1494,7 @@ impl Terminal {
     }
 
     /// A key pressed in a terminal window.
-    fn key_down(&mut self, id: WindowId, e: &KeyDownEvent, w: &mut WindowCx) {
+    pub(super) fn key_down(&mut self, id: WindowId, e: &KeyDownEvent, w: &mut WindowCx) {
         let k = &e.keystroke;
         // The command key (⌘, with a Mac's keys: the right Ctrl, as
         // app_server sends it; with others, Ctrl itself).
@@ -1464,13 +1508,45 @@ impl Terminal {
         // shell as Ctrl+C, interrupting what ran there and copying
         // nothing (half a second after a double-click, with every core
         // busy building).
-        if command {
+        let pressed = MenuKey::of(w, k);
+        if !e.is_held {
+            w.window_state::<MenuPresses>().0.remove(&pressed);
+            if let Some(Win::Term(t)) = self.windows.get_mut(&id) {
+                let tab = t.tab_mut();
+                tab.keys.release(&pressed, &tab.session);
+            }
+        } else if !w.window_state::<MenuPresses>().0.contains_key(&pressed) && !matches!(self.windows.get(&id), Some(Win::Term(t)) if t.tab().keys.0.iter().any(|(key, _)| key == &pressed)) {
+            w.stop_propagation();
+            return;
+        }
+        let shortcut = if command {
             if let Some(menus) = self.menus(id) {
                 menu::menus_beginning(w, menus);
             }
-            if menu::shortcut_command(w, k).is_some() {
-                return;
+            match menu::terminal_shortcut(w, k) {
+                Some(menu::TerminalShortcut::Command(command)) => Some(command),
+                Some(menu::TerminalShortcut::DisabledPair) => {
+                    w.capture_press(e);
+                    return;
+                }
+                None => None,
             }
+        } else {
+            None
+        };
+        if e.is_held
+            && let Some(action) = w.window_state::<MenuPresses>().0.get(&pressed)
+        {
+            // Bigger Text can repeat until it reaches its limit. A repeat
+            // cannot turn into a different command or a shell keystroke.
+            if shortcut.as_ref() != Some(action) {
+                w.stop_propagation();
+            }
+            return;
+        }
+        if let Some(action) = shortcut {
+            w.window_state::<MenuPresses>().0.insert(pressed, action);
+            return;
         }
         let Some(Win::Term(t)) = self.windows.get_mut(&id) else { return };
         // Ctrl+Tab and Ctrl+Page Up/Down go through the tabs, as in other
@@ -1490,18 +1566,13 @@ impl Terminal {
             key.shift = false;
         }
         let tab = t.tab_mut();
-        // (Typing is something happening: Keep It Going's quiet starts again.)
-        if let Some(k) = tab.keep_going.as_mut() {
-            k.since = std::time::Instant::now();
+        let before = tab.session.input_serial();
+        let press = view::key(&tab.session, key, e.is_held);
+        if !e.is_held {
+            tab.keys.0.push((pressed, press.release));
         }
-        // (And a question Auto Approve waits on is the person's now.)
-        let waiting = tab.auto_approve.as_ref().and_then(|a| a.pending.as_ref()).is_some_and(|p| !p.stopped).then_some(tab.session.id);
-        if let Some(shell) = waiting {
-            self.auto_approve_stop(&mut Cx, shell);
-        }
-        let Some(Win::Term(t)) = self.windows.get_mut(&id) else { return };
-        let tab = t.tab_mut();
-        if view::key(&tab.session, key, true, e.is_held) {
+        if press.handled {
+            tab.typed_here(&mut Cx, id, before);
             tab.mouse.cancel_link_press();
             let hovered = tab.mouse.clear_hover();
             w.stop_propagation();
@@ -1514,10 +1585,15 @@ impl Terminal {
         }
     }
 
-    fn key_up(&mut self, id: WindowId, e: &KeyUpEvent, w: &mut WindowCx) {
-        let Some(Win::Term(t)) = self.windows.get(&id) else { return };
-        let key = view::Key::of(&e.keystroke);
-        if view::key(&t.tab().session, key, false, false) {
+    pub(super) fn key_up(&mut self, id: WindowId, e: &KeyUpEvent, w: &mut WindowCx) {
+        let pressed = MenuKey::of(w, &e.keystroke);
+        if w.window_state::<MenuPresses>().0.remove(&pressed).is_some() {
+            w.stop_propagation();
+            return;
+        }
+        let Some(Win::Term(t)) = self.windows.get_mut(&id) else { return };
+        let tab = t.tab_mut();
+        if tab.keys.release(&pressed, &tab.session) {
             w.stop_propagation();
         }
     }
@@ -1526,16 +1602,9 @@ impl Terminal {
     pub(crate) fn typed_text(&mut self, cx: &mut Cx, id: WindowId, text: &str) {
         let Some(Win::Term(t)) = self.windows.get_mut(&id) else { return };
         let tab = t.tab_mut();
-        if let Some(k) = tab.keep_going.as_mut() {
-            k.since = std::time::Instant::now();
-        }
-        let waiting = tab.auto_approve.as_ref().and_then(|a| a.pending.as_ref()).is_some_and(|p| !p.stopped).then_some(tab.session.id);
-        if let Some(shell) = waiting {
-            self.auto_approve_stop(cx, shell);
-        }
-        let Some(Win::Term(t)) = self.windows.get_mut(&id) else { return };
-        let tab = t.tab_mut();
+        let before = tab.session.input_serial();
         view::text(&tab.session, text);
+        tab.typed_here(cx, id, before);
         tab.mouse.cancel_link_press();
         if tab.mouse.clear_hover() {
             cx.redraw_screens(id);
@@ -1667,9 +1736,13 @@ impl Terminal {
     pub(crate) fn paste(&mut self, _: &mut Cx, id: WindowId) {
         olo_kit::clipboard::paste_item(move |item| {
             let Some(text) = item.and_then(|c| c.text()) else { return };
-            let t = terminal();
-            if let Some(Win::Term(w)) = t.windows.get(&id) {
-                view::paste(&w.tab().session, &text);
+            let mut t = terminal();
+            if let Some(Win::Term(w)) = t.windows.get_mut(&id) {
+                let tab = w.tab_mut();
+                let before = tab.session.input_serial();
+                view::paste(&tab.session, &text);
+                tab.typed_here(&mut Cx, id, before);
+                t.remember_soon(&mut Cx);
                 Cx.redraw_screens(id);
             }
         });
@@ -1900,29 +1973,30 @@ impl Terminal {
         }))
     }
 
+    fn find_options(id: WindowId, s: &crate::find::Search) -> [CheckBox; 4] {
+        let check = |label: &'static str, on_now: bool, f: fn(&mut crate::find::Search, bool)| {
+            CheckBox::new(label, on_now).on_toggle(on(move |t, v: &bool, _| {
+                f(&mut t.search, *v);
+                Cx.redraw(id);
+            }))
+        };
+        let (case, words, wrap, back) = (s.case, s.words, s.wrap, s.backwards);
+        [
+            check("Case-sensitive", case, |s, v| s.case = v),
+            check("Whole words only", words, |s, v| s.words = v),
+            check("Wrap-around search", wrap, |s, v| s.wrap = v),
+            check("Search backward", back, |s, v| s.backwards = v),
+        ]
+    }
+
     /// The Find window for a terminal window.
     fn render_find(&mut self, sh: &mut Shell, cx: &mut ShellCx) -> Element {
         let id = sh.id;
         let Some(field) = &sh.field else { return div() };
         let s = &self.search;
         let ready = !field.read(cx).text().is_empty();
-        let check = |label: &str, on_now: bool, f: fn(&mut crate::find::Search, bool)| {
-            CheckBox::new(label.to_owned(), on_now).on_toggle(on(move |t, v: &bool, _| {
-                f(&mut t.search, *v);
-                Cx.redraw(id);
-            }))
-        };
-        let (case, words, wrap, back) = (s.case, s.words, s.wrap, s.backwards);
-        let col = div()
-            .flex()
-            .flex_col()
-            .gap(px(m::TIGHT))
-            .child(TextControl::new(cx, field).label("Find:").divider(40.0))
-            .child(div().h(px(m::SPACING - m::TIGHT)))
-            .child(check("Case-sensitive", case, |s, v| s.case = v))
-            .child(check("Whole words only", words, |s, v| s.words = v))
-            .child(check("Wrap-around search", wrap, |s, v| s.wrap = v))
-            .child(check("Search backwards", back, |s, v| s.backwards = v));
+        let col =
+            div().flex().flex_col().gap(px(m::TIGHT)).child(TextControl::new(cx, field).label("Find:").divider(40.0)).child(div().h(px(m::SPACING - m::TIGHT))).children(Self::find_options(id, s));
         let row = widgets::button_row()
             .child(Button::new("Cancel").on_click(on(move |t, _: &olo_kit::ClickEvent, _| t.find_done(&mut Cx, id, false))))
             .child(Button::new("Find").default(true).enabled(ready).on_click(on(move |t, _: &olo_kit::ClickEvent, _| t.find_done(&mut Cx, id, true))));
@@ -1941,7 +2015,7 @@ impl Terminal {
         cx.close_window(id);
         if go {
             self.search.text = text;
-            self.find_in(cx, target);
+            self.find_in(target);
             cx.activate(target);
         }
     }
@@ -1955,10 +2029,11 @@ impl Terminal {
         let ready = !name.read(cx).text().trim().is_empty();
         let look = self.look.clone();
         // The colours, as swatches; the chosen one on the selection.
-        let swatch = |b: Bounds<Pixels>, i: usize| Bounds { origin: point(b.left() + px(50.0 + i as f32 * (SWATCH + m::SPACING)), b.top()), size: size(px(SWATCH), px(SWATCH)) };
+        let divider = crate::group_divider();
+        let swatch = move |b: Bounds<Pixels>, i: usize| Bounds { origin: point(b.left() + px(divider + i as f32 * (SWATCH + m::SPACING)), b.top()), size: size(px(SWATCH), px(SWATCH)) };
         let swatches = canvas(move |g, b| {
             let p = theme::palette();
-            style::label(g, b.left(), b.center().y, style::Align::Left, "Color:", style::PLAIN_SIZE, style::ui_font(FontWeight::NORMAL), style::c(p.panel_text));
+            style::label(g, b.left(), b.center().y, style::Align::Left, olo_kit::words::tr("Color:"), style::PLAIN_SIZE, style::ui_font(FontWeight::NORMAL), style::c(p.panel_text));
             for i in 0..groups::COLORS {
                 let r = swatch(b, i);
                 if color == i {
@@ -1970,7 +2045,7 @@ impl Terminal {
                 g.paint_quad(fill(dot, groups::color(i, &look)).corner_radii(px(SWATCH / 2.0 - 3.0)));
                 g.agent(olo_kit::agent::Node {
                     role: "RadioButton",
-                    name: Some(groups::name(i, &look).into()),
+                    name: Some(olo_kit::words::tr(groups::name(i, &look)).into()),
                     bounds: r,
                     enabled: true,
                     clickable: true,
@@ -1979,7 +2054,7 @@ impl Terminal {
                 });
             }
         })
-        .paint_key(style::key(color))
+        .paint_key(style::key((color, olo_kit::words::current().code)))
         .h(px(SWATCH))
         .w_full()
         .on_mouse_down(
@@ -2000,7 +2075,7 @@ impl Terminal {
             .p(px(m::WINDOW_INSET))
             .flex()
             .flex_col()
-            .child(TextControl::new(cx, name).label("Name:").divider(50.0))
+            .child(TextControl::new(cx, name).label("Name:").divider(divider))
             .child(div().h(px(2.0 * m::SPACING)))
             .child(swatches)
             .child(div().flex_1())
@@ -2062,6 +2137,28 @@ impl Terminal {
 
 /// A group colour's swatch.
 pub const SWATCH: f32 = 22.0;
+
+#[cfg(test)]
+#[test]
+fn the_find_dialog_shows_the_selected_search_options_in_german() {
+    struct Options;
+    impl View for Options {
+        type Message = ();
+        fn body(&mut self, _: &mut olo_kit::Cx<Self>) -> Element {
+            div().flex().flex_col().children(Terminal::find_options(WindowId(1), &crate::find::Search::default()))
+        }
+    }
+    crate::test_language::in_language("de", || {
+        let _lint = olo_kit::lint::Lint::new();
+        let window = olo_kit::open_window(Terminal::find_dialog("Open".into()).kit_options(), |_| Options);
+        olo_kit::lint::settle(&window);
+        let nodes = olo_kit::lint::nodes(&window);
+        window.close();
+        assert!(nodes.iter().any(|n| n.role == "Window" && n.name.as_deref() == Some("Suchen")), "{nodes:?}");
+        let choices = nodes.iter().filter(|n| n.role == "CheckBox").map(|n| (n.name.as_deref().unwrap(), n.checked.unwrap())).collect::<Vec<_>>();
+        assert_eq!(choices, [("Groß- und Kleinschreibung beachten", false), ("Nur ganze Wörter", false), ("Suche am anderen Ende fortsetzen", true), ("Rückwärts suchen", true)]);
+    });
+}
 
 #[cfg(test)]
 mod tile_tests {

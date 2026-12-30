@@ -2,7 +2,7 @@
 
 The compositor library app_server is built on. It began as Smithay 0.7.0
 at upstream's commit 24647fc8d00131eb7f388efed26e35ea316b0018 (Smithay's
-authors, under the MIT licence, [smithay/LICENSE.txt](smithay/LICENSE.txt);
+authors, under the MIT license, [smithay/LICENSE.txt](smithay/LICENSE.txt);
 https://github.com/Smithay/smithay), and is Olo's own now: changed as
 Olo needs, never synced with upstream.
 
@@ -16,6 +16,27 @@ docs aren't here: app_server (`crates/app_server`) is Olo's anvil.
 What Olo changed, so far (see "Every frame on time" in
 [docs/HACKING.md](../docs/HACKING.md)):
 
+- `xdg-output` includes the last partial point in the display size it
+  reports, as `Space` does for layout and input. A display 1372 pixels
+  wide at 3× has 458 addressable points across.
+- Smithay clips opaque regions at the surface edges before combining
+  them. Adjacent rectangles can cover a page together. When a window
+  fades, the page hides the background once, and Pixman keeps the
+  edge pixels’ own alpha when scaling an ARGB page.
+- `OutputDamageTracker` remembers the commit of each visible copy of
+  a surface. A copy one frame behind now repaints when it catches up.
+- `WaylandSurfaceRenderElement::surface_kind` keeps the role assigned
+  in the window’s surface tree. A document that needs color conversion
+  stays below a bundle’s tab tip and off the direct scanout plane.
+- The GLES renderer converts a single-pixel buffer from the color
+  space the client set on its surface, as it does for a texture.
+- A synchronized subsurface's position belongs to its parent. On the
+  parent commit, `MultiCache` commits only that position. The other
+  pending surface state waits for the child to commit it.
+- A surface that needs color conversion or group clipping offers no
+  buffer for direct scanout. The primary DRM plane can accept even
+  `Kind::Unspecified`, which would bypass the renderer.
+
 - No default features: Olo is Wayland only, and a workspace build
   unifies a package's features across members, so upstream's default
   (X11, Xwayland, winit with X11) reached app_server. It names what it
@@ -27,6 +48,16 @@ What Olo changed, so far (see "Every frame on time" in
   behind features nothing turns on: not built, kept so the tree stays
   upstream's to merge with (their optional `x11rb` is why that name is
   still in Cargo.lock, in no build).
+- A session lock can cover each `wl_output` global once, even if the
+  client binds it twice. Destroying the lock role or its `wl_surface`
+  frees the output for another lock window. When app_server publishes
+  a panel again after the lid opens, the locker can cover the new
+  global while its previous window closes.
+- A zero or negative size in `wl_shm_pool.resize` ends only the
+  requesting client's connection. Smithay used to report the error
+  and then try to resize the pool anyway. A size of zero aborted
+  app_server. The `out_of_sight` tests check that a second client
+  stays connected and that a pool can grow to fit a new buffer.
 - When a client destroys a window icon's buffer before the icon,
   upstream sends the fatal `no_buffer` error. Olo drops that buffer,
   keeps the icon's name and other sizes, and warns once per icon.
@@ -103,6 +134,9 @@ What Olo changed, so far (see "Every frame on time" in
   what would repeat is kept where every key reaches a client
   (`KeyboardTarget for WlSurface`). app_server's `key_repeat.rs` is the
   timer (HACKING, "Key repeat").
+- If a seat has lost its pointer, `wp_cursor_shape_manager_v1.get_pointer`
+  returns an inert device. The client can still destroy it. A replacement
+  pointer on that seat gets its own shape device.
 - A popup's pointer grab, replaced, ends the keyboard's grab only once
   the popups have gone (`PopupPointerGrab::unset`). Upstream ends it
   whenever the keyboard's grab has the replaced grab's serial, which a
@@ -133,6 +167,13 @@ What Olo changed, so far (see "Every frame on time" in
   afresh for the one that serves it now. A text-input made after its
   client has the keyboard is entered at once if served
   (`add_instance`).
+- When a client destroys its active text input, the seat releases it
+  even if the keyboard never sent `leave`. A second input in the same
+  window can take over. Closing a spare input leaves the active one
+  alone. Without this, opening Notebook after Hours could turn one
+  `insert_text` into separate keystrokes. One Undo then removed only
+  the last word. The `accents` test covers two inputs in one window.
+  `tools/dev/otalk-layouts hours notebook` checks successive clients.
 - A toplevel says whether its client has an xdg-decoration object for
   it now (`ToplevelSurface::has_decoration`). A null buffer resets the
   decoration mode settled with that object, but the object stays.
@@ -149,3 +190,53 @@ What Olo changed, so far (see "Every frame on time" in
   so a second object, made after the first was destroyed, never heard
   it while the mode stayed the same. `get_toplevel_decoration` clears
   the toplevel's flag (`initial_decoration_configure_sent`).
+- A drag-and-drop refused because its press is over is cancelled
+  (`wl_data_source.cancelled`). Upstream says nothing. An Olo app busy
+  drawing during a quick drag asks for it after the button is up, and
+  took its drag as still going on: nothing could be dragged out of that
+  app until it was started again.
+- `ImageCopyCaptureState::cleanup` forgets a capture session once its
+  client has destroyed it and none of its frames is still to come
+  (`SessionRef::has_ended`). Upstream forgets every session that has
+  stopped or been destroyed. A frame asked for just before the session's
+  destroy then failed, though the protocol says that the destroy doesn't
+  affect it. And a client whose shared window had closed was
+  disconnected at its third frame (`DuplicateFrame`) when the compositor
+  lost track of its stopped session.
+- Each capture frame has a weak link to its session. Destroying the frame
+  frees the slot even if app_server rejected the share before listing it.
+  A viewer can request another frame before it hears `stopped`.
+- The capture session made from a cursor session outlives it, so it
+  still hears of a new buffer size, the cursor session stays listed for
+  it, and the handler hears when it is destroyed
+  (`cursor_session_destroyed`). The cursor session refers to it weakly.
+  Upstream's strong reference was a cycle that kept both for good.
+  Asking for it twice is a `duplicate_session` error. Upstream returned
+  without setting up the new object, which made wayland-server panic.
+- A capture frame made before its session stopped and captured after it
+  hears that the session stopped, also if the client had destroyed the
+  session by then. Upstream never answered it. A frame made after hears
+  the same, where upstream blamed its buffer.
+- `XdgForeignState::export` gives the compositor a handle for a toplevel
+  whose client exported nothing, and `revoke` ends it. app_server hands
+  one to the program that asks about keyboard capture, so the question
+  opens over the window it is about (HACKING, "Keyboard capture").
+- `ExportMem::copy_framebuffer_to_shm` reads part of a framebuffer
+  straight into a client's shared-memory buffer, where upstream only
+  reads into a buffer of the driver's. The software GLES renderer does it
+  for an offscreen texture, if the pool is ordinary shared memory sealed
+  against shrinking (`Pool::sealed_len`). Everything else answers false,
+  and the caller copies the rows (HACKING, "Capture").
+- `OutputDamageTracker::shows_picture` says whether what one tracker last
+  drew is the picture another describes: the same visible elements, with
+  the same commits, placement and opacity, at the same size and scale,
+  over the same background. An element that reads what is behind it never
+  matches. app_server asks before it reads a headless screen share from
+  the display's texture (HACKING, "Capture"). If `damage_output` finds
+  damage, `shows_picture` answers false until that tracker has drawn
+  again, and it then draws the whole picture.
+- A commit that changes a surface's colors (`SurfaceColor`) damages its
+  whole buffer, also when it attaches none. Before, the display and its
+  shares kept the old colors until the program next drew. The surface's
+  render element takes its colors from `RendererSurfaceState`, which
+  also keeps the damage.

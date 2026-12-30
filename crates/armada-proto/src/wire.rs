@@ -90,6 +90,10 @@ pub struct TargetSelector {
     pub tree_id: String,
     #[serde(default)]
     pub handles: Vec<String>,
+    /// A single recipient of [`Request::Send`], as the sender saw it.
+    /// Older clients select by handle alone. Older hosts ignore this ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub tag: Option<String>,
     #[serde(default)]
@@ -141,7 +145,8 @@ pub struct DirListing {
     pub home: String,
     /// Its folders (and files, when asked for), by name; hidden ones only when asked for.
     pub entries: Vec<DirEntryInfo>,
-    /// True when it holds more than [`DirListing::MAX`] and the rest was left out.
+    /// True when the host left entries out because there were more than
+    /// [`DirListing::MAX`] or a name wasn’t UTF-8.
     #[serde(default)]
     pub truncated: bool,
 }
@@ -310,7 +315,8 @@ pub struct DaemonStatus {
     /// Version of the read-only summary stream on the operator socket.
     #[serde(default)]
     pub helm: u8,
-    /// Read-only terminal cells on a separate operator stream.
+    /// Terminal previews on a separate operator stream. Version 4 also
+    /// accepts a scoped live attach on a fresh stream.
     #[serde(default)]
     pub helm_preview: u8,
     /// A person can list outstanding signatures after subscribing to updates.
@@ -391,6 +397,28 @@ pub struct DaemonStatus {
     /// Activity item. (False from an older daemon, which the app never asks for it.)
     #[serde(default)]
     pub activity_detail: bool,
+    /// It answers [`Request::ActivitySearch`]: Activity's whole history searched. (False
+    /// from an older daemon: the app's search is off, and `oa` says the host is older.)
+    #[serde(default)]
+    pub activity_search: bool,
+    /// It answers [`Request::ActivityShow`]: an item whole by its `seq`, what a reference
+    /// copied from Activity names. (False from an older daemon: the app copies none.)
+    #[serde(default)]
+    pub activity_show: bool,
+    /// It keeps an Activity item unread for a person till they read it
+    /// ([`Request::ActivityMark`]'s `unread`), and counts a list's items by kind and who
+    /// ([`Request::ActivityList`]'s `counts`). (False from an older daemon: the app's Mark
+    /// as Unread is off.)
+    #[serde(default)]
+    pub activity_unread: bool,
+    /// Agents reply to messages here ([`crate::replies`]): [`Request::Reply`],
+    /// [`Request::Thread`], [`Request::AgentMessages`], `reply_to` on [`Request::Send`], and
+    /// Activity's Messages. And files are put in an agent's folder, and removed from it, by
+    /// the agent's id ([`crate::files::FileAsk::Put`], [`Request::PastedRemove`]). (False from
+    /// an older daemon: the app shows neither the line over the message bar nor the filter,
+    /// and sends no reply; an id it is given it doesn't read.)
+    #[serde(default)]
+    pub replies: bool,
     /// It shows a person the home of its account ([`crate::folders`]: the folders stream,
     /// and [`crate::files::FileAsk::HomeGet`]). (None from a daemon older: the app's file
     /// manager says the host is to be updated.)
@@ -401,6 +429,19 @@ pub struct DaemonStatus {
     /// Supports the File Manager's operator-only batch upload over FILES.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_upload: bool,
+    /// Its folders stream changes a person's home: new folders, renames, copies, moves,
+    /// the host's Trash and Put Back ([`crate::folders::FolderAsk::MakeFolder`] and the
+    /// rest), and downloads to the desktop ([`crate::files::FileAsk::HomeTake`]). (False
+    /// from a daemon older: its file manager browses and uploads only.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_changes: bool,
+    /// Its folders stream finds items by name or contents
+    /// ([`crate::folders::FolderAsk::Find`]), names from an index the host keeps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_find: bool,
+    /// It makes a folder for the host folder picker ([`Request::FsMakeFolder`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fs_make_folder: bool,
     /// Its `Send` takes a person's files with the words (`files`, put in the agent's own
     /// folder first). An older daemon reads no such field and would give the words alone:
     /// the app attaches nothing to a message for one.
@@ -617,6 +658,10 @@ pub struct ScreenInventory {
     pub screens: Vec<RemoteScreenInfo>,
     pub complete: bool,
     pub account_complete: bool,
+    /// The daemon numbers reads in the same order for replies and pushes.
+    /// Compare these numbers only within one connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// Run folder names whose list did not answer. Older daemons omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_runs: Option<Vec<String>>,
@@ -1181,6 +1226,14 @@ pub struct GrantedKey {
     pub fingerprint: String,
 }
 
+/// The visit and run that own a queued terminal change.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PtyView {
+    pub present: u64,
+    pub view_seq: u64,
+    pub pty_id: String,
+}
+
 /// RPC request frame (`olo-armada` / `oa` → `olo-armadad`).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1260,6 +1313,11 @@ pub enum Request {
     TempClean {
         days: u32,
     },
+    /// Host Setup supplies a default only when no choice exists.
+    /// An older daemon must reject it instead of replacing a choice.
+    TempCleanIfUnset {
+        days: u32,
+    },
     /// Resolve which logical agent owns a live harness session ID (replaces stale env vars).
     WhoAmI {
         harness_session_id: Option<String>,
@@ -1276,6 +1334,16 @@ pub enum Request {
         show_hidden: bool,
         #[serde(default)]
         with_files: bool,
+    },
+    /// A new folder in folder `dir` on the host (a full path, or `~/…`), for the host
+    /// folder picker: `name`, or the next free "name 2", "name 3", …; with `exact`, `name`
+    /// itself or a refusal (`taken`) when it is. Only in the account's home, and the
+    /// operator's alone: [`ResponseData::FolderMade`].
+    FsMakeFolder {
+        dir: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
     },
 
     // --- Projects (trees, as a person calls them) ---
@@ -1550,6 +1618,10 @@ pub enum Request {
         /// under the words; an agent's `Send` with any is refused.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
+        /// The message a person answers with it, by its whole id: one between people and the
+        /// one agent it is sent to. (Sent only where [`DaemonStatus::replies`] says so.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
     },
     Tell {
         target_tree: String,
@@ -1561,6 +1633,34 @@ pub enum Request {
         /// As [`Request::Send`]'s.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<String>,
+        /// News: its reader isn't asked to answer (`oa tell … --no-reply`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_reply: bool,
+    },
+    /// An answer to message `message` (its id, or the beginning of one where only one
+    /// matches), to whoever sent it. An agent answers only what was given to it, a person any
+    /// message between people and an agent. Any other: "no such message for you".
+    Reply {
+        message: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+    },
+    /// Message `message` (as [`Request::Reply`] names one) with everything linked to it, as
+    /// the asker may see it by Activity's rule.
+    Thread {
+        message: String,
+    },
+    /// What people wrote to an agent and what it replied, the newest `limit` conversations (0:
+    /// [`crate::replies::CONVERSATIONS_PAGE`]), or those older than the one `before` names.
+    /// Messages between agents aren't among them. A person's to ask.
+    AgentMessages {
+        tree_id: String,
+        handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default)]
+        limit: u32,
     },
     InboxList {
         tree_id: String,
@@ -2077,6 +2177,12 @@ pub enum Request {
         tree_id: String,
         name: String,
         ask: crate::pin_source::SourceAsk,
+        /// The menu or confirmation showed this pin and command. Earlier
+        /// clients and commands entered by name omit both checks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_created_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_set_at: Option<i64>,
     },
     /// Files taken off pin `name` (by their keys, [`crate::PinFile::key`]): every one there,
     /// or none goes. By its owner, the project's lead or a person.
@@ -2108,6 +2214,11 @@ pub enum Request {
     PastedRemove {
         tree_id: String,
         handle: String,
+        /// Refused where the agent of that name is another by now, whose files of the same
+        /// names are its own. (None: whichever has the name. A daemon that doesn't say
+        /// [`DaemonStatus::replies`] ignores it.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
         #[serde(default)]
         names: Vec<String>,
         #[serde(default)]
@@ -2138,14 +2249,25 @@ pub enum Request {
         sort: Option<crate::activity::ActivitySort>,
         #[serde(default, skip_serializing_if = "none_skipped")]
         skip: u32,
+        /// Its page says how many items the tree keeps of each kind and each who, past the
+        /// list's reach too ([`crate::activity::ActivityPage::counts`]): what a search's
+        /// filters show, and what it found is of. (An
+        /// older daemon reads past it, and says none.)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        counts: bool,
     },
     /// The asking person's marks on items (by their events' `seqs`): seen or not, archived
     /// or not, where given. A person's alone. `counted_to`: how far the person had been shown
     /// each pin's changes ([`crate::activity::PinCounted`]), so that one they weren't stays new,
     /// though `seqs` has its event, and one written since is marked with those before it. Of a
     /// pin not in it, the events given are marked and none of what is counted since. Left out
-    /// (`oa`, an older app), all counted by now are taken as seen; an older daemon reads none
-    /// of it and takes all.
+    /// (`oa`, an older app), all counted as the mark came are taken as seen, but for what no
+    /// list can have had yet; an older daemon reads none of it and takes all. Marked seen with `unread` not given (what an app marks as the
+    /// person looks), an item they keep unread stays so; `unread` true keeps them unread till
+    /// they say they have read it (`unread` false), open it or archive it. Archived, an item is
+    /// seen and kept unread no longer, whatever `seen` and `unread` ask with it. What people
+    /// did takes no such mark. (An older daemon reads past `unread`: the app offers it only
+    /// where [`DaemonStatus::activity_unread`] says so.)
     ActivityMark {
         tree_id: String,
         seqs: Vec<u64>,
@@ -2155,12 +2277,63 @@ pub enum Request {
         archived: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counted_to: Option<Vec<crate::activity::PinCounted>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unread: Option<bool>,
     },
     /// Full preview detail for one Activity item (its newest event's `seq`): whole words of
     /// an approval, question, decision, person's action or agent event, and what was answered.
     ActivityDetail {
         tree_id: String,
         seq: u64,
+    },
+    /// A search of the tree's Activity, its whole history as far as the tree keeps it, not
+    /// the newest [`crate::activity::ACTIVITY_REACH`] a list reaches: the items `find`
+    /// matches, at most [`crate::activity::FIND_MOST`], then as [`Request::ActivityList`]
+    /// (`sort` and its pages; `news_after` and the counts of what isn't seen are the whole
+    /// list's, as the tab's count and notes are). The kinds are named by `kinds` or by the
+    /// search's own `kind:`, not both (`bad_find`); the archived are asked for by either.
+    /// Its page says what it
+    /// found ([`crate::activity::ActivityPage::found`]). A request of its own, not a field
+    /// of the list's: an older daemon would read the list without it and answer that. The
+    /// app asks for it only where [`DaemonStatus::activity_search`] says so; `oa` says an
+    /// older host's refusal in words.
+    ActivitySearch {
+        tree_id: String,
+        find: crate::activity::ActivityFind,
+        #[serde(default)]
+        kinds: Vec<crate::activity::ActivityKind>,
+        #[serde(default)]
+        archived: bool,
+        #[serde(default)]
+        before_seq: Option<u64>,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        news_after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<crate::activity::ActivitySort>,
+        #[serde(default, skip_serializing_if = "none_skipped")]
+        skip: u32,
+        /// As [`Request::ActivityList`]'s: of everything the tree keeps, not of the search.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        counts: bool,
+        /// The items the app still draws new, for a search by `is:`. The app marks what it
+        /// lists seen as the person looks and draws it new until they leave the tab, so the
+        /// search takes these for new too, unless they are archived
+        /// ([`crate::activity::is_new`]). Each is named by its `seq`, at most
+        /// [`crate::activity::FIND_MOST`] of them. `oa` names none and goes by the person's
+        /// marks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fresh: Vec<u64>,
+    },
+    /// Items of the tree's Activity whole, by their `seq` (at most
+    /// [`crate::activity::SHOW_MOST`]): each its row and its detail, however far back, as
+    /// the asker may see it (`oa activity TREE show SEQ`, what a reference copied from
+    /// Activity ends with). The app copies a reference only where
+    /// [`DaemonStatus::activity_show`] says so; `oa` says an older host's refusal in words.
+    ActivityShow {
+        tree_id: String,
+        seqs: Vec<u64>,
     },
     /// Something pressed on a pin by a person: said to the agent that owns it, with what
     /// the pin's fields held (`values`, by each field's id), and the files attached to its
@@ -2169,6 +2342,11 @@ pub enum Request {
     PinAction {
         tree_id: String,
         name: String,
+        /// The owner and pin the sender saw. An older host ignores both.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_created_at: Option<i64>,
         action: String,
         #[serde(default)]
         values: serde_json::Value,
@@ -2214,6 +2392,11 @@ pub enum Request {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
+        /// Got It answers the question that was on screen at the click.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_created_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_ask_id: Option<String>,
     },
 
     // --- Tree Status Board ---
@@ -2283,11 +2466,10 @@ pub enum Request {
         /// it is attached to, till [`Request::PtyDetach`] or the channel's end.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         present: Option<u64>,
-        /// Monotonic view counter on `present`, incremented by the app on each agent
-        /// `PtyAttach` and `PtyDetach`. The daemon ignores any agent attach/detach older
-        /// than the highest `view_seq` already applied on `present`, so out-of-order RPCs
-        /// across separate connections never drop the currently shown terminal. `None` from
-        /// older apps or job terminals.
+        /// The app numbers visits before sending an attach or detach.
+        /// On each presence channel the daemon keeps one counter for
+        /// the selected agent and a separate counter for each job.
+        /// Older apps can omit the number.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view_seq: Option<u64>,
     },
@@ -2297,8 +2479,7 @@ pub enum Request {
         tree_id: String,
         handle: String,
         present: u64,
-        /// Monotonic view counter matching [`Request::PtyAttach::view_seq`]. Ignored when
-        /// older than the highest `view_seq` already applied on `present`.
+        /// The next visit number, in the same order as `PtyAttach`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view_seq: Option<u64>,
     },
@@ -2343,6 +2524,8 @@ pub enum Request {
     PtyResize {
         tree_id: String,
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<PtyView>,
         cols: u16,
         rows: u16,
         cell_w: u16,
@@ -2353,6 +2536,8 @@ pub enum Request {
     PtyColors {
         tree_id: String,
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<PtyView>,
         foreground: [u8; 3],
         background: [u8; 3],
         #[serde(default)]
@@ -2643,6 +2828,29 @@ fn agent_list_screen_opt_in_can_be_read_by_a_daemon_without_it() {
 
 #[cfg(test)]
 #[test]
+fn a_terminal_view_is_optional_in_both_directions() {
+    #[derive(Deserialize)]
+    #[serde(tag = "method", content = "params", rename_all = "snake_case")]
+    enum Previous {
+        PtyResize { cols: u16 },
+        PtyColors { foreground: [u8; 3] },
+    }
+    for mut old in [
+        serde_json::json!({"method":"pty_resize","params":{"tree_id":"t","handle":"a","cols":80,"rows":24,"cell_w":8,"cell_h":16}}),
+        serde_json::json!({"method":"pty_colors","params":{"tree_id":"t","handle":"a","foreground":[1,2,3],"background":[4,5,6]}}),
+    ] {
+        let request = serde_json::from_value::<Request>(old.clone()).unwrap();
+        assert!(matches!(request, Request::PtyResize { view: None, .. } | Request::PtyColors { view: None, .. }));
+        assert!(serde_json::to_value(request).unwrap()["params"].get("view").is_none());
+        old["params"]["view"] = serde_json::json!({"present":7,"view_seq":3,"pty_id":"run"});
+        let request = serde_json::from_value::<Request>(old).unwrap();
+        let previous = serde_json::from_value::<Previous>(serde_json::to_value(request).unwrap()).unwrap();
+        assert!(matches!(previous, Previous::PtyResize { cols: 80 } | Previous::PtyColors { foreground: [1,2,3] }));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn an_older_build_names_no_file_for_agys_unified_repair() {
     // An older daemon reads the pool's tag for the unified file as no file
     // it knows, and shows a plain conflict.
@@ -2719,7 +2927,12 @@ pub struct RpcEnvelope {
 /// Level 5 accepts base64-encoded bytes on `PtyInput::bytes` and `home_upload::Entry::path`
 /// in addition to legacy JSON integer arrays.
 /// Level 6 shows Antigravity and Pi for a managed MCP server ([`MCP_PROGRAMS_WIRE`]).
-pub const WIRE_LEVEL: u32 = 6;
+/// Level 7 reads Activity's messages ([`crate::replies::REPLIES_WIRE`]).
+/// Level 8 reads numbered screen inventories ([`ORDERED_SCREENS_WIRE`]).
+pub const WIRE_LEVEL: u32 = 8;
+
+/// Earlier readers expect a bare list when every screen source answered.
+pub const ORDERED_SCREENS_WIRE: u32 = 8;
 
 /// The least level of the wire whose MCP server edits name every program. A sender below
 /// it shows only Claude Code and Codex, so its edit keeps a server's Antigravity and Pi.
@@ -2935,6 +3148,17 @@ pub enum ResponseData {
     Inbox(Vec<InboxItem>),
     /// One entry, as [`Request::InboxGet`] asked.
     InboxEntry(InboxItem),
+    /// What [`Request::Reply`] sent: who it went to, its own id, and to an agent its receipt.
+    Replied {
+        to: crate::replies::Party,
+        msg_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<SendReceipt>,
+    },
+    /// A conversation, in order ([`Request::Thread`]).
+    Thread(Vec<crate::replies::ThreadMessage>),
+    /// [`Request::AgentMessages`]'s answer.
+    AgentMessages(crate::replies::AgentMessages),
     /// Past messages sent by the calling person from a message bar ([`Request::MessageHistory`]).
     MessageHistory(Vec<crate::SentMessage>),
     /// A reminder as kept now, and the receipt of its giving where it was given.
@@ -3046,6 +3270,8 @@ pub enum ResponseData {
     Activity(crate::activity::ActivityPage),
     /// Full preview detail for one Activity item ([`Request::ActivityDetail`]).
     ActivityDetail(crate::activity::ActivityDetail),
+    /// Activity items whole ([`Request::ActivityShow`]).
+    ActivityShown(crate::activity::ActivityShowing),
     Deliveries(Vec<crate::files::Delivery>),
     /// What people pasted into an agent's own folder, newest first, and how many days the
     /// tree keeps them (0: till removed).
@@ -3060,6 +3286,10 @@ pub enum ResponseData {
     /// [`Request::VaultReadFile`]'s answer.
     VaultFile(crate::VaultFileContent),
     DirListing(DirListing),
+    /// The folder [`Request::FsMakeFolder`] made: its full path.
+    FolderMade {
+        path: String,
+    },
     /// What a wait answers ([`Request::Wait`]).
     Waited(crate::wait::Waited),
     /// An agent's latest turn's end ([`Request::Last`]).
@@ -3086,6 +3316,11 @@ impl RpcReply {
     /// events of kinds it doesn't know left out ([`EventKind::read_by_every_build`]),
     /// its cursor past them all the same.
     pub fn for_wire(mut self, level: u32) -> Self {
+        if level < ORDERED_SCREENS_WIRE
+            && let Some(ResponseData::ScreenInventory(view)) = &mut self.data
+        {
+            view.revision = None;
+        }
         if level == 0
             && let Some(ResponseData::Events { events, .. }) = &mut self.data
         {
@@ -3249,8 +3484,9 @@ pub enum ServerPush {
         items: Vec<crate::files::Delivery>,
     },
     /// Pin `name`'s changes, counted and not yet written as one event, are news to
-    /// someone its Activity row was seen by: an app showing that row seen asks its list
-    /// again. Sent once as they become news, not for each change. (An app older than it
+    /// someone its Activity row was seen by, or the row says another title or another's
+    /// name by them: an app showing that row seen, or a search by what rows say, asks its
+    /// list again. Sent once as they become so, not for each change. (An app older than it
     /// skips it, and hears of them as they are written, a minute at most after.)
     PinNews {
         tree_id: String,
@@ -3265,8 +3501,10 @@ pub enum ServerPush {
     },
     /// How far the host has come reading its older history for Activity, once after an
     /// update ([`crate::activity::ActivityReading`]): sent at most once a second while it
-    /// reads, and once as it ends (`read == of`), when an app asks its list again. (An app
-    /// older than it skips it.)
+    /// reads, and once as it ends (`read == of`), when an app asks its list again. Sent so
+    /// once more as the words a search reads are all stored, and not while they are; and as
+    /// the items older than a list reaches have been counted ([`crate::activity::ActivityPage::counts`]).
+    /// (An app older than it skips it.)
     ActivityRead {
         read: u64,
         of: u64,
@@ -3285,6 +3523,13 @@ pub enum ServerPush {
     /// An agent's reminders changed (added, edited, removed, given): who shows them asks
     /// again (`InboxList { pinned_only: true }`), as its access lets it.
     RemindersChanged {
+        tree_id: String,
+        handle: String,
+    },
+    /// What people wrote to an agent, or what it replied, changed (one sent, given, answered,
+    /// its turn's last words standing in): who shows its messages asks again
+    /// ([`Request::AgentMessages`]).
+    MessagesChanged {
         tree_id: String,
         handle: String,
     },
@@ -3310,6 +3555,14 @@ pub enum ServerPush {
 impl ServerPush {
     /// A presence connection names its reader. Raw subscriptions predate wire levels.
     pub fn for_wire(mut self, level: u32) -> Self {
+        if level < ORDERED_SCREENS_WIRE
+            && let Self::ScreenInventoryUpdated(view) = &mut self
+        {
+            if view.complete {
+                return Self::ScreensUpdated(std::mem::take(&mut view.screens));
+            }
+            view.revision = None;
+        }
         if level < ASTRA_EFFORTS_WIRE
             && let Self::AgentUpdated(agent) = &mut self
         {
@@ -3512,8 +3765,8 @@ mod pty_output_wire_tests {
             Request::Wait { tree_id: "t".into(), handles: vec!["a".into()], waits_for: Vec::new(), timeout_secs: 0, peek: false },
             Request::Wait { tree_id: "t".into(), handles: vec!["a".into()], waits_for: Vec::new(), timeout_secs: 300, peek: false },
             Request::Wait { tree_id: "t".into(), handles: vec!["a".into()], waits_for: Vec::new(), timeout_secs: 300, peek: true },
-            Request::PinSource { tree_id: "t".into(), name: "p".into(), ask: crate::pin_source::SourceAsk::Run },
-            Request::PinSource { tree_id: "t".into(), name: "p".into(), ask: crate::pin_source::SourceAsk::Pause },
+            Request::PinSource { expected_created_at: None, expected_set_at: None, tree_id: "t".into(), name: "p".into(), ask: crate::pin_source::SourceAsk::Run },
+            Request::PinSource { expected_created_at: None, expected_set_at: None, tree_id: "t".into(), name: "p".into(), ask: crate::pin_source::SourceAsk::Pause },
             Request::AgentHarnessChange {
                 tree_id: "t".into(),
                 handle: "a".into(),

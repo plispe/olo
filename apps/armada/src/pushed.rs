@@ -26,21 +26,30 @@ pub(crate) struct Pushed {
     screens: u64,
     host_pieces: u64,
     host_receipt_read: u64,
+    elevation: u64,
     trees: u64,
     /// The host's scrollback ([`ServerPush::ScrollbackChanged`]).
     scrollback: u64,
     slots: u64,
     locks: u64,
-    /// Of the project shown, since it was chosen: its board, pins and vault, its jobs loaded
-    /// from `JobsLoaded`, and each of its agents, by id.
+    /// When the project shown was chosen: what was asked before that is of an earlier visit,
+    /// to it or to another.
+    chosen: u64,
+    /// Updates to the active project since the window chose it.
     board: u64,
+    // A push carries both lists. A read can refresh either one on its own.
     pins: u64,
+    pin_bands: u64,
     vault: u64,
     jobs: u64,
     agents: HashMap<String, u64>,
 }
 
 impl Pushed {
+    pub(crate) fn elevation_changed(&mut self) {
+        self.elevation = self.count;
+    }
+
     /// The count a listing asked now is asked at.
     pub(crate) fn count(&self) -> u64 {
         self.count
@@ -60,7 +69,7 @@ impl Pushed {
             ServerPush::TreesUpdated(_) => self.trees = n,
             ServerPush::ScrollbackChanged { .. } => self.scrollback = n,
             ServerPush::BoardUpdated { tree_id, .. } if ours(tree_id) => self.board = n,
-            ServerPush::PinsUpdated { tree_id, .. } if ours(tree_id) => self.pins = n,
+            ServerPush::PinsUpdated { tree_id, .. } if ours(tree_id) => (self.pins, self.pin_bands) = (n, n),
             ServerPush::VaultUpdated(vault) if ours(&vault.tree_id) => self.vault = n,
             ServerPush::AgentUpdated(view) if ours(&view.tree_id) => {
                 self.agents.insert(view.agent_id.clone(), n);
@@ -99,9 +108,14 @@ impl Pushed {
         self.scrollback > asked
     }
 
-    /// Whether the active project's pins were pushed since a request asked at `asked`.
+    /// Whether the active project's pins were pushed since a request asked at `asked`, or
+    /// listed by one asked after it.
     pub(crate) fn pins_since(&self, asked: u64) -> bool {
         self.pins > asked
+    }
+
+    pub(crate) fn pin_bands_since(&self, asked: u64) -> bool {
+        self.pin_bands > asked
     }
 
     /// Whether the active project's vault was pushed since a request asked at `asked`.
@@ -130,6 +144,15 @@ impl Pushed {
         self.locks > asked
     }
 
+    /// The active project's pins are as the host answered a request asked at `asked`.
+    pub(crate) fn pins_loaded(&mut self, asked: u64) {
+        self.pins = self.pins.max(asked);
+    }
+
+    pub(crate) fn pin_bands_loaded(&mut self, asked: u64) {
+        self.pin_bands = self.pin_bands.max(asked);
+    }
+
     /// Record that a `JobList` issued at `asked` succeeded and applied to the active project.
     pub(crate) fn jobs_loaded(&mut self, asked: u64) {
         self.jobs = self.jobs.max(asked);
@@ -145,9 +168,11 @@ impl Pushed {
         self.locks = self.locks.max(asked);
     }
 
-    /// Another project chosen: what the window has is of none pushed of this one before.
+    /// Another project chosen: what the window has is of none pushed of this one before, and
+    /// what was asked before is of an earlier visit, to this one too.
     pub(crate) fn project_left(&mut self) {
-        (self.board, self.pins, self.vault, self.jobs) = (0, 0, 0, 0);
+        self.chosen = self.ask();
+        (self.board, self.pins, self.pin_bands, self.vault, self.jobs) = (0, 0, 0, 0, 0);
         self.agents.clear();
     }
 }
@@ -223,7 +248,10 @@ pub(crate) fn accept_screen_reply(current: &mut HostPiecesStatus, incoming: &Hos
 }
 
 impl ArmadaApp {
-    pub(crate) fn keep_newer_host_pieces(&self, status: &mut olo_armada_proto::DaemonStatus, asked: u64) {
+    pub(crate) fn keep_newer_host_status(&self, status: &mut olo_armada_proto::DaemonStatus, asked: u64) {
+        if self.pushed.elevation > asked {
+            status.elevation_holder = self.status.as_ref().and_then(|s| s.elevation_holder.clone());
+        }
         let current = self.status.as_ref().and_then(|status| status.host_pieces.as_ref());
         let older = self.pushed.host_pieces_since(asked);
         if let Some(incoming) = status.host_pieces.take() {
@@ -240,44 +268,53 @@ impl ArmadaApp {
     /// or gone (a terminal ended, an agent pruned); where the daemon's views are ordered, one listed newer
     /// than the window's is kept (`newest_views`, as the listing is applied). False where
     /// the listing's project was taken away since: told, the window chose another and asked
-    /// a listing of that.
-    pub(crate) fn as_pushed_since(&self, listed: &mut FullSnapshot, asked: u64) -> bool {
+    /// a listing of that. False too where another project was shown after it was asked, even
+    /// if its own is shown again: the pushes of that earlier visit are no longer counted, and
+    /// coming back asks for a listing of its own. (Applied, such a listing took away a pin
+    /// pushed after it was asked, and what was written in that pin.)
+    pub(crate) fn as_pushed_since(&mut self, listed: &mut FullSnapshot, asked: u64) -> bool {
         let pushed = &self.pushed;
+        if asked < pushed.chosen {
+            return false;
+        }
         let since = |n: u64| n > asked;
-        if since(pushed.trees) {
-            if listed.active_tree.as_ref().is_some_and(|tree| !self.trees.iter().any(|t| t.tree_id == *tree)) {
-                return false;
+        if since(pushed.trees) && listed.active_tree.as_ref().is_some_and(|tree| !self.trees.iter().any(|t| t.tree_id == *tree)) {
+            return false;
+        }
+        // A project read never installs the host's tables.
+        if !listed.project_only {
+            if since(pushed.trees) {
+                listed.trees.clone_from(&self.trees);
             }
-            listed.trees.clone_from(&self.trees);
-        }
-        if since(pushed.presence) {
-            listed.presence.clone_from(&self.presence);
-        }
-        if since(pushed.pool) {
-            listed.pool = self.pool.clone();
-        }
-        if since(pushed.providers) {
-            listed.providers.clone_from(&self.providers);
-        }
-        if since(pushed.screens) {
-            listed.screens.clone_from(&self.screens);
-            listed.screen_completeness = self.screen_completeness.clone();
-            listed.screens_inventory_revision = Some(self.screens_inventory_revision);
-            listed.screens_helper_revision = Some(self.screens_helper_revision);
-        }
-        if let Some(status) = listed.status.as_mut() {
-            self.keep_newer_host_pieces(status, asked);
-        }
-        if let Some(status) = &mut listed.status {
-            self.scrollback_as_pushed(status, asked);
-        }
-        if since(pushed.slots) {
-            listed.slots.clone_from(&self.slots);
-            listed.slots_failed = false;
-        }
-        if since(pushed.locks) {
-            listed.locks.clone_from(&self.locks);
-            listed.locks_failed = false;
+            if since(pushed.presence) {
+                listed.presence.clone_from(&self.presence);
+            }
+            if since(pushed.pool) {
+                listed.pool = self.pool.clone();
+            }
+            if since(pushed.providers) {
+                listed.providers.clone_from(&self.providers);
+            }
+            if since(pushed.screens) {
+                listed.screens.clone_from(&self.screens);
+                listed.screen_completeness = self.screen_completeness.clone();
+                listed.screens_inventory_revision = Some(self.screens_inventory_revision);
+                listed.screens_helper_revision = Some(self.screens_helper_revision);
+            }
+            if let Some(status) = listed.status.as_mut() {
+                self.keep_newer_host_status(status, asked);
+            }
+            if let Some(status) = &mut listed.status {
+                self.scrollback_as_pushed(status, asked);
+            }
+            if since(pushed.slots) {
+                listed.slots.clone_from(&self.slots);
+                listed.slots_failed = false;
+            }
+            if since(pushed.locks) {
+                listed.locks.clone_from(&self.locks);
+                listed.locks_failed = false;
+            }
         }
         if listed.active_tree.is_none() || listed.active_tree != self.active_tree {
             return true;
@@ -285,8 +322,13 @@ impl ArmadaApp {
         if since(pushed.board) {
             listed.board.clone_from(&self.board);
         }
-        if since(pushed.pins) {
+        if pushed.pins_since(asked) {
             listed.pins.clone_from(&self.pins);
+            listed.pins_failed = self.pins_pane.unsure;
+        }
+        if pushed.pin_bands_since(asked) {
+            listed.pin_bands.clone_from(&self.pin_bands);
+            listed.busy.pin_bands = false;
         }
         if since(pushed.vault) {
             listed.vault = self.vault.clone();

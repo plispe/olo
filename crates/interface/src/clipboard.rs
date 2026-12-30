@@ -7,12 +7,15 @@
 //! there's text to paste ([`has_text`]) is as the display thread last
 //! heard, kept where any thread reads it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
-use olo_sync::RwLock;
+use olo_sync::{Mutex, RwLock};
 
 use crate::{
-    ClipboardEntry, ClipboardItem, ClipboardReceipt, ClipboardString, ImageFormat, LinuxClient,
+    ClipboardEntry, ClipboardItem, ClipboardReceipt, ClipboardString, ImageFormat, LinuxClient, OnClipboard,
     display::{OnDisplay, display},
 };
 
@@ -24,7 +27,7 @@ pub const TEXT_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "t
 struct Offer {
     types: Vec<String>,
     /// This program's own copy, if it's what's there.
-    own: Option<ClipboardItem>,
+    own: Option<Written>,
 }
 
 static OFFER: RwLock<Offer> = RwLock::new(Offer { types: Vec::new(), own: None });
@@ -33,11 +36,11 @@ static OFFER: RwLock<Offer> = RwLock::new(Offer { types: Vec::new(), own: None }
 /// it changed, or this program put something there).
 pub(crate) fn refresh(on: &OnDisplay) {
     let (types, own) = match on.client.wayland() {
-        Some(client) => (client.clipboard_types(), client.own_clipboard()),
+        Some(client) => (client.clipboard().types(), client.clipboard().own()),
         // (No display: this program's own copy is all there is.)
         None => {
             let own = OFFER.read().unwrap_or_else(|e| e.into_inner()).own.clone();
-            (own.as_ref().map(|item| item.mime_types(&TEXT_TYPES)).unwrap_or_default(), own)
+            (own.as_ref().map(|copy| copy.item.mime_types(&TEXT_TYPES)).unwrap_or_default(), own)
         }
     };
     *OFFER.write().unwrap_or_else(|e| e.into_inner()) = Offer { types, own };
@@ -54,24 +57,214 @@ pub fn copies() -> u64 {
     COPIES.load(Ordering::Acquire)
 }
 
+/// Identifies one clipboard write without keeping its contents alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WriteId(u64);
+
+impl WriteId {
+    /// Withdraws this write only if it is still on the clipboard.
+    pub fn withdraw(self) {
+        withdraw_if(Withdrawal::Write(self));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Written {
+    pub(crate) id: WriteId,
+    pub(crate) item: ClipboardItem,
+}
+
+impl Written {
+    pub(crate) fn new(item: ClipboardItem) -> Self {
+        Self { id: WriteId(COPIES.fetch_add(1, Ordering::AcqRel)), item }
+    }
+}
+
+pub(crate) enum Withdrawal {
+    Write(WriteId),
+    Item(ClipboardItem),
+}
+
+impl Withdrawal {
+    pub(crate) fn matches(&self, copy: &Written) -> bool {
+        match self {
+            Self::Write(id) => *id == copy.id,
+            Self::Item(item) => *item == copy.item,
+        }
+    }
+}
+
 /// Puts `item` on the clipboard.
 pub fn write(item: ClipboardItem) {
-    COPIES.fetch_add(1, Ordering::AcqRel);
-    display().post(move |on| {
-        match on.client.wayland() {
-            Some(client) => client.write_to_clipboard(item),
-            None => OFFER.write().unwrap_or_else(|e| e.into_inner()).own = Some(item),
+    write_then(item, |_| {});
+}
+
+/// Like [`write`], returning an ID for a delayed withdrawal.
+pub fn write_tracked(item: ClipboardItem) -> WriteId {
+    write_then(item, |_| {})
+}
+
+/// [`write`], then tells `then` whether the display took it. It takes a copy
+/// only from the program with the keyboard, or whose menu had it and is
+/// closing; otherwise what was on the clipboard stays. Copies are answered in
+/// the order they were made. `then` is never called inline: it runs on the
+/// display thread, or on some other where that has ended (it wasn't taken),
+/// which may be before this returns. Have it send a message, and wait for
+/// nothing.
+pub fn write_then(item: ClipboardItem, then: impl FnOnce(bool) + Send + 'static) -> WriteId {
+    let owed = Owed::new(then);
+    let copy = Written::new(item);
+    let id = copy.id;
+    display().post(move |on| put(on, copy, Box::new(move |taken| owed.give(taken))));
+    id
+}
+
+/// The answers owed to whoever copied or pasted, by the order they asked in:
+/// with what to run, where the display can't give one any more.
+struct Owing {
+    asked: BTreeMap<u64, Option<Box<dyn FnOnce() + Send>>>,
+    count: u64,
+    /// A worker is giving those.
+    giving: bool,
+}
+
+static OWING: Mutex<Owing> = Mutex::new(Owing { asked: BTreeMap::new(), count: 0, giving: false });
+
+fn owing() -> olo_sync::MutexGuard<'static, Owing> {
+    OWING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An answer owed. Dropped without one, as the display's thread ends or once
+/// it has, it is given as nothing: by a worker, after each asked for before.
+struct Owed<T: Default + Send + 'static> {
+    number: u64,
+    then: Option<Box<dyn FnOnce(T) + Send>>,
+}
+
+impl<T: Default + Send + 'static> Owed<T> {
+    fn new(then: impl FnOnce(T) + Send + 'static) -> Self {
+        let mut owing = owing();
+        owing.count += 1;
+        let number = owing.count;
+        owing.asked.insert(number, None);
+        Owed { number, then: Some(Box::new(then)) }
+    }
+
+    fn give(mut self, answer: T) {
+        if let Some(then) = self.then.take() {
+            then(answer);
         }
-        refresh(on);
+    }
+}
+
+impl<T: Default + Send + 'static> Drop for Owed<T> {
+    fn drop(&mut self) {
+        let mut owing = owing();
+        match self.then.take() {
+            Some(then) => owing.asked.insert(self.number, Some(Box::new(move || then(T::default())))),
+            None => owing.asked.remove(&self.number),
+        };
+        let due = owing.asked.first_key_value().is_some_and(|(_, late)| late.is_some());
+        if due && !std::mem::replace(&mut owing.giving, true) {
+            drop(owing);
+            // One wake covers this batch, including nested requests.
+            #[cfg(target_os = "linux")]
+            olo_app::pool::reply(give_late, crate::LinuxDispatcher::send_late);
+            #[cfg(not(target_os = "linux"))]
+            olo_app::pool::run(give_late).detach();
+        }
+    }
+}
+
+/// Gives the answers the display can't, up to the first it still may.
+fn give_late() {
+    loop {
+        let mut owing = owing();
+        let Some(late) = owing.asked.first_entry().filter(|first| first.get().is_some()).and_then(|first| first.remove()) else {
+            owing.giving = false;
+            return;
+        };
+        drop(owing);
+        // This answer is out of the queue. A panic in its recipient
+        // must leave the thread available to deliver the next one.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(late));
+    }
+}
+
+/// Has the display thread run `f` on what is on the clipboard (None: there is
+/// no display) once each copy this program asked for before is taken or
+/// refused, and before it hears of anything later: a copy made since is not
+/// what is read.
+fn read(f: impl FnOnce(Option<OnClipboard<'_>>) + Send + 'static) {
+    display().post(move |on| match on.client.wayland() {
+        Some(client) if client.copies_asked() => client.after_copies(Box::new(move |there| f(Some(there)))),
+        client => f(client.map(|client| client.clipboard())),
     });
 }
 
-/// Takes `item` off the clipboard if it's still there and this
-/// program's (nothing else copied since).
+/// Has the display thread run `f` once no copy of this program's waits for
+/// its answer, for what takes the place of the last.
+fn settled(f: impl FnOnce(&OnDisplay) + Send + 'static) {
+    display().post(move |on| match on.client.wayland() {
+        Some(client) if client.copies_asked() => client.after_copies(Box::new(move |_| settled(f))),
+        _ => f(on),
+    });
+}
+
+/// Puts `copy` on the clipboard, and tells `then` whether the display took it.
+fn put(on: &OnDisplay, copy: Written, then: Box<dyn FnOnce(bool)>) {
+    let taken = match on.client.wayland() {
+        // (What is there then is looked at again as the compositor offers it.)
+        Some(client) => return client.write_to_clipboard(copy, then),
+        None if HEADLESS_REFUSES.load(Ordering::Acquire) => false,
+        None => {
+            OFFER.write().unwrap_or_else(|e| e.into_inner()).own = Some(copy);
+            true
+        }
+    };
+    refresh(on);
+    then(taken);
+}
+
+static HEADLESS_REFUSES: AtomicBool = AtomicBool::new(false);
+
+/// Headless: no copy is taken while `refuse`, as on a display when the
+/// keyboard is in another program's window.
+pub fn headless_refuse(refuse: bool) {
+    HEADLESS_REFUSES.store(refuse, Ordering::Release);
+}
+
+/// Puts what `with` makes of this program's own copy in its place, if
+/// that is what's on the clipboard: decided on the display thread, so
+/// nothing copied since, here or in another program, is lost to it.
+pub fn replace_own(with: impl FnOnce(&ClipboardItem) -> Option<ClipboardItem> + Send + 'static) {
+    settled(move |on| {
+        let own = match on.client.wayland() {
+            Some(client) => client.clipboard().own(),
+            None => OFFER.read().unwrap_or_else(|e| e.into_inner()).own.clone(),
+        };
+        if let Some(item) = own.and_then(|copy| with(&copy.item)) {
+            put(on, Written::new(item), Box::new(|_| {}));
+        }
+    });
+}
+
+/// Takes this program's copy off the clipboard if its contents equal `item`.
+/// For a timer that must leave a later identical copy alone, use [`write_tracked`].
 pub fn withdraw(item: ClipboardItem) {
-    display().post(move |on| {
-        if let Some(client) = on.client.wayland() {
-            client.withdraw_clipboard(&item);
+    withdraw_if(Withdrawal::Item(item));
+}
+
+fn withdraw_if(which: Withdrawal) {
+    settled(move |on| {
+        match on.client.wayland() {
+            Some(client) => client.withdraw_clipboard(&which),
+            None => {
+                let mut offer = OFFER.write().unwrap_or_else(|e| e.into_inner());
+                if offer.own.as_ref().is_some_and(|copy| which.matches(copy)) {
+                    offer.own = None;
+                }
+            }
         }
         refresh(on);
     });
@@ -88,7 +281,7 @@ pub fn has_text() -> bool {
     let offer = OFFER.read().unwrap_or_else(|e| e.into_inner());
     match &offer.own {
         // (By reference: a large copy isn't copied again each time this is asked.)
-        Some(own) => own.entries().iter().any(|entry| matches!(entry, ClipboardEntry::String(_))),
+        Some(own) => own.item.entries().iter().any(|entry| matches!(entry, ClipboardEntry::String(_))),
         None => offer.types.iter().any(|t| TEXT_TYPES.contains(&t.as_str())),
     }
 }
@@ -96,8 +289,10 @@ pub fn has_text() -> bool {
 /// What's on the clipboard (its text, else a picture; this program's own
 /// copy whole, as it was copied), handed to `then` when it has come:
 /// another program's is read on a worker, so one slow to give it, or
-/// that never does, holds nothing up. `then` runs on some other thread:
-/// have it send a message.
+/// that never does, holds nothing up. A copy this program asked for before
+/// is taken or refused first, so what comes is what is there, whatever it
+/// copies next. `then` runs on some other thread, once (with nothing, where
+/// the display has gone): have it send a message.
 pub fn paste_item(then: impl FnOnce(Option<ClipboardItem>) + Send + 'static) {
     read_item(false, then);
 }
@@ -109,12 +304,13 @@ pub fn paste_item(then: impl FnOnce(Option<ClipboardItem>) + Send + 'static) {
 ///    picture file here, as Tracker's Copy puts it there, and Screenshot's
 ///    shortcut, Save and its notification's Copy): the picture, as it's
 ///    offered beside the list, else read from the file.
-/// 2. Otherwise its text, when text is offered (a spreadsheet's cells,
+/// 2. Otherwise its nonempty text (a spreadsheet's cells,
 ///    offered with a picture of them, paste as text).
 /// 3. Otherwise a picture offered (a picture copied as one).
 ///
-/// The text comes with the picture, for a document that can't read the
-/// picture after all. A picture is one of [`PICTURE_TYPES`] (a file: by
+/// The text comes with the picture. If a document can't decode the offered
+/// picture, it can try [`CopiedPicture`] before using that text. A picture
+/// is one of [`PICTURE_TYPES`] (a file: by
 /// its name, [`PICTURE_NAMES`]), never empty, and none past
 /// [`OFFERED_MOST`] (a file: [`PICTURE_MOST`]). This program's own copy
 /// comes whole, as [`paste_item`] gives it.
@@ -156,32 +352,29 @@ const FILE_LIST_MOST: usize = 64 << 10;
 
 /// [`paste_item`], and with `picture` [`paste_with_picture`].
 fn read_item(picture: bool, then: impl FnOnce(Option<ClipboardItem>) + Send + 'static) {
-    display().post(move |on| {
-        let Some(client) = on.client.wayland() else {
-            then(OFFER.read().unwrap_or_else(|e| e.into_inner()).own.clone());
-            return;
+    let owed = Owed::new(then);
+    read(move |there| {
+        let Some(there) = there else {
+            return owed.give(OFFER.read().unwrap_or_else(|e| e.into_inner()).own.as_ref().map(|copy| copy.item.clone()));
         };
-        if let Some(own) = client.own_clipboard() {
-            then(Some(own));
-            return;
+        if let Some(own) = there.own() {
+            return owed.give(Some(own.item));
         }
-        let types = client.clipboard_types();
+        let types = there.types();
         let offered = |mime: &str| types.iter().any(|t| t == mime);
         let text = TEXT_TYPES.into_iter().find(|t| offered(t));
         let files = (picture && offered(FILE_LIST)).then_some(FILE_LIST);
         let image = if picture { PICTURE_TYPES.into_iter().find(|t| offered(t)) } else { <ImageFormat as strum::IntoEnumIterator>::iter().map(ImageFormat::mime_type).find(|t| offered(t)) };
-        // (The picture only where it could be the one pasted: with a file
-        // list, or with no text. All asked for now, from this one offer,
-        // in the order they're read, so a program that writes each in
-        // turn is never left waiting on one that isn't read yet.)
-        let image = image.filter(|_| files.is_some() || text.is_none());
-        let files = files.and_then(|t| client.receive_clipboard(t, FILE_LIST_MOST));
-        let text = text.and_then(|t| client.receive_clipboard(t, usize::MAX));
+        // A text offer may deliver zero bytes. Ask for the picture from
+        // this same offer in case we need it. Ask in reading order so a
+        // client writing one pipe at a time can finish the first.
+        let image = image.filter(|_| picture || text.is_none());
+        let files = files.and_then(|t| there.receive(t, FILE_LIST_MOST));
+        let text = text.and_then(|t| there.receive(t, usize::MAX));
         let most = if picture { OFFERED_MOST } else { usize::MAX };
-        let image = image.and_then(|t| Some((t, client.receive_clipboard(t, most)?)));
+        let image = image.and_then(|t| Some((t, there.receive(t, most)?)));
         if image.is_none() && files.is_none() && text.is_none() {
-            then(None);
-            return;
+            return owed.give(None);
         }
         let read = move || {
             let take = |r: ClipboardReceipt| match r {
@@ -190,13 +383,22 @@ fn read_item(picture: bool, then: impl FnOnce(Option<ClipboardItem>) + Send + 's
             };
             // (A list that isn't UTF-8 is passed over, since reading it
             // loosely could name a different file.)
-            let file = files.and_then(take).and_then(|list| picture_file(std::str::from_utf8(&list).ok()?));
-            let text = text.and_then(take).and_then(|b| String::from_utf8(b).ok());
+            let file = files.and_then(take).and_then(|list| picture_file(&list).map(|file| (file, list)));
+            let text = text.and_then(take).and_then(|b| String::from_utf8(b).ok()).filter(|text| !picture || !text.is_empty());
             let mut entries = Vec::new();
             if file.is_some() || text.is_none() {
                 // (An empty picture is none, where one is wanted.)
                 let offered = image.and_then(|(t, r)| Some(picture_entry(t, take(r).filter(|b| !picture || !b.is_empty())?)));
-                entries.extend(offered.or_else(|| file.and_then(|(path, t)| read_picture_file(&path, t))));
+                if let Some(image) = offered {
+                    entries.push(image);
+                    // Keep the file as a fallback. Its bytes can wait
+                    // until a document has tried decoding the offer.
+                    if let Some((_, list)) = file {
+                        entries.push(ClipboardEntry::Data(crate::ClipboardData { mime: FILE_LIST.into(), bytes: list.into() }));
+                    }
+                } else if let Some((file, _)) = file {
+                    entries.extend(file.read());
+                }
             }
             // (Windows' line ends made Unix's.)
             if let Some(t) = text {
@@ -204,12 +406,49 @@ fn read_item(picture: bool, then: impl FnOnce(Option<ClipboardItem>) + Send + 's
             }
             (!entries.is_empty()).then(|| ClipboardItem::from_entries(entries))
         };
-        olo_app::pool::run(move || then(read())).detach();
+        olo_app::pool::run(move || owed.give(read())).detach();
     });
 }
 
 /// The files a file manager copies, one URI a line.
 const FILE_LIST: &str = "text/uri-list";
+
+/// The local file offered alongside a picture. A document can try this
+/// file if it can't decode the picture it received.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CopiedPicture {
+    path: std::path::PathBuf,
+    mime: &'static str,
+}
+
+impl CopiedPicture {
+    /// Recognizes a single local picture file without opening it.
+    pub fn from_item(item: &ClipboardItem) -> Option<Self> {
+        let mut lists = item.entries().iter().filter_map(|entry| match entry {
+            ClipboardEntry::Data(data) if data.mime == FILE_LIST => Some(&data.bytes),
+            _ => None,
+        });
+        let list = lists.next()?;
+        if lists.next().is_some() {
+            return None;
+        }
+        let picture = item.entries().iter().any(|entry| match entry {
+            ClipboardEntry::Image(image) => PICTURE_TYPES.contains(&image.format.mime_type()) && image.bytes.len() <= OFFERED_MOST,
+            ClipboardEntry::Data(data) => PICTURE_TYPES.contains(&data.mime.as_str()) && data.bytes.len() <= OFFERED_MOST,
+            _ => false,
+        });
+        if !picture {
+            return None;
+        }
+        picture_file(list)
+    }
+
+    /// Reads the file on the caller's worker. Returns nothing for an
+    /// empty or unreadable file or one larger than 64 MiB.
+    pub fn read(self) -> Option<ClipboardEntry> {
+        read_picture_file(&self.path, self.mime)
+    }
+}
 
 /// `bytes` of a picture offered as `mime`, as an entry.
 fn picture_entry(mime: &str, bytes: Vec<u8>) -> ClipboardEntry {
@@ -223,13 +462,16 @@ fn picture_entry(mime: &str, bytes: Vec<u8>) -> ClipboardEntry {
 /// it names one picture file here and nothing else, and its type, by its
 /// name ([`PICTURE_NAMES`]: never the MIME database, which a computer
 /// may lack). Nothing is opened.
-fn picture_file(list: &str) -> Option<(std::path::PathBuf, &'static str)> {
-    let mut uris = list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+fn picture_file(list: &[u8]) -> Option<CopiedPicture> {
+    if list.len() > FILE_LIST_MOST {
+        return None;
+    }
+    let mut uris = crate::platform::uri_list_entries(std::str::from_utf8(list).ok()?);
     let (Some(uri), None) = (uris.next(), uris.next()) else { return None };
     let path = crate::file_uri_path(uri)?;
     let ending = path.extension()?.to_str()?.to_ascii_lowercase();
     let (_, mime) = PICTURE_NAMES.into_iter().find(|(e, _)| *e == ending)?;
-    Some((path, mime))
+    Some(CopiedPicture { path, mime })
 }
 
 /// The picture file at `path`, of type `mime`, read whole: none if it
@@ -258,21 +500,16 @@ fn read_picture_file(path: &std::path::Path, mime: &str) -> Option<ClipboardEntr
 /// and data, handed to `then` when it has come (as [`paste_item`]). None
 /// if it has none of them.
 pub fn paste_as(wanted: Vec<String>, then: impl FnOnce(Option<(String, Vec<u8>)>) + Send + 'static) {
-    display().post(move |on| {
-        let Some(client) = on.client.wayland() else {
-            then(None);
-            return;
-        };
-        let types = client.clipboard_types();
+    let owed = Owed::new(then);
+    read(move |there| {
+        let Some(there) = there else { return owed.give(None) };
+        let types = there.types();
         let found = wanted.iter().find_map(|w| types.iter().find(|t| if w.ends_with('/') { t.starts_with(w.as_str()) } else { *t == w }));
-        let Some(mime) = found.cloned() else {
-            then(None);
-            return;
-        };
-        match client.receive_clipboard(&mime, usize::MAX) {
-            None => then(None),
-            Some(ClipboardReceipt::Ready(bytes)) => then(bytes.ok().map(|bytes| (mime, bytes))),
-            Some(ClipboardReceipt::Read(read)) => olo_app::pool::run(move || then(read().ok().map(|bytes| (mime, bytes)))).detach(),
+        let Some(mime) = found.cloned() else { return owed.give(None) };
+        match there.receive(&mime, usize::MAX) {
+            None => owed.give(None),
+            Some(ClipboardReceipt::Ready(bytes)) => owed.give(bytes.ok().map(|bytes| (mime, bytes))),
+            Some(ClipboardReceipt::Read(read)) => olo_app::pool::run(move || owed.give(read().ok().map(|bytes| (mime, bytes)))).detach(),
         }
     });
 }
@@ -310,12 +547,13 @@ pub fn paste_bounded_first<M, T>(
 type Receipts<M> = Vec<(M, Option<ClipboardReceipt>)>;
 
 fn paste_receipts<M: AsRef<str> + Send + 'static>(choose: impl FnOnce(&[String]) -> Vec<(M, usize)> + Send + 'static, then: impl FnOnce(Receipts<M>) + Send + 'static) {
-    display().post(move |on| {
-        let receipts = match on.client.wayland() {
-            Some(client) => choose(&client.clipboard_types())
+    let owed = Owed::new(then);
+    read(move |there| {
+        let receipts = match there {
+            Some(there) => choose(&there.types())
                 .into_iter()
                 .map(|(mime, limit)| {
-                    let receipt = client.receive_clipboard(mime.as_ref(), limit);
+                    let receipt = there.receive(mime.as_ref(), limit);
                     (mime, receipt)
                 })
                 .collect(),
@@ -324,13 +562,13 @@ fn paste_receipts<M: AsRef<str> + Send + 'static>(choose: impl FnOnce(&[String])
                 choose(&offer.types)
                     .into_iter()
                     .map(|(mime, limit)| {
-                        let receipt = offer.own.as_ref().map(|item| ClipboardReceipt::Ready(item.bytes_for_at_most(mime.as_ref(), limit)));
+                        let receipt = offer.own.as_ref().map(|copy| ClipboardReceipt::Ready(copy.item.bytes_for_at_most(mime.as_ref(), limit)));
                         (mime, receipt)
                     })
                     .collect()
             }
         };
-        olo_app::pool::run(move || then(receipts)).detach();
+        olo_app::pool::run(move || owed.give(receipts)).detach();
     });
 }
 
@@ -354,6 +592,10 @@ fn read_transfers<M>(receipts: Receipts<M>) -> impl Iterator<Item = (M, Transfer
 mod test_dir;
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod test_invocation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -369,12 +611,11 @@ mod tests {
         assert_eq!(result, Some(("text/plain", b"caption".to_vec())));
     }
 
-    /// What a copied file list pastes as in a document that takes
-    /// pictures, read as [`paste_with_picture`] reads it when no picture
-    /// is offered beside the list: the type and bytes of the picture.
+    /// What a document can read from the copied file when it can't
+    /// decode the offered picture.
     fn pasted(list: &str) -> Option<(String, Vec<u8>)> {
-        let (path, mime) = picture_file(list)?;
-        match read_picture_file(&path, mime)? {
+        let item = ClipboardItem::new_data(FILE_LIST, list.as_bytes()).and_data("image/png", &b"broken"[..]);
+        match CopiedPicture::from_item(&item)?.read()? {
             ClipboardEntry::Image(i) => Some((i.format.mime_type().to_owned(), i.bytes)),
             ClipboardEntry::Data(d) => Some((d.mime, d.bytes.to_vec())),
             ClipboardEntry::String(_) => None,
@@ -406,21 +647,21 @@ mod tests {
     /// with no MIME database: it's run again in a child with none.
     #[test]
     fn a_copied_picture_file_is_read_as_the_picture_and_nothing_else_is() {
-        const CHILD: &str = "OLO_TEST_NO_MIME_DATABASE";
-        if std::env::var_os(CHILD).is_none() {
+        let test = "clipboard::tests::a_copied_picture_file_is_read_as_the_picture_and_nothing_else_is";
+        let invocation = test_invocation::Invocation { marker: "OLO_TEST_NO_MIME_DATABASE", test, args: &["--exact", test, "--test-threads=1"] };
+        if !invocation.is_child() {
             let home = test_dir::new("clipboard-no-mime-");
             let none = home.path().join("none");
             std::fs::create_dir(&none).unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "clipboard::tests::a_copied_picture_file_is_read_as_the_picture_and_nothing_else_is", "--test-threads=1"])
-                .env_clear()
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut child = invocation
+                .prepare(command.env_clear())
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", home.path())
                 .env("TMPDIR", home.path())
                 .env("XDG_DATA_HOME", &none)
                 .env("XDG_DATA_DIRS", &none)
                 .env("XDG_CONFIG_HOME", &none)
-                .env(CHILD, "1")
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -452,6 +693,13 @@ mod tests {
         let green = Some(("image/png".to_owned(), png.to_vec()));
 
         assert_eq!(pasted(&uri("green.png")), green);
+        assert_eq!(pasted(&uri("missing.png")), None);
+        assert_eq!(pasted(&format!("#{}\n{}", "x".repeat(FILE_LIST_MOST), uri("green.png"))), None, "an oversized file list");
+        let list = ClipboardItem::new_data(FILE_LIST, uri("green.png").into_bytes());
+        assert!(CopiedPicture::from_item(&list).is_none(), "a file list without a picture offer");
+        let two = list.and_data("image/png", &b"broken"[..]).and_data(FILE_LIST, uri("photo.heic").into_bytes());
+        assert!(CopiedPicture::from_item(&two).is_none(), "two file lists");
+        assert_eq!(pasted(&format!("{} \r\n", uri("green.png"))), None, "a trailing space names a different file");
         assert_eq!(pasted(&format!("# copied\r\n\r\n{}\r\n", uri("green.png"))), green, "the picture under a comment");
         assert_eq!(pasted(&uri("photo.heic")), Some(("image/heic".to_owned(), heic.to_vec())), "a HEIC photo");
         std::fs::write(at("photo.heif"), heic).unwrap();
@@ -498,7 +746,7 @@ mod tests {
     // an empty one too, and none when it holds only data of another kind.
     #[test]
     fn has_text_answers_for_this_programs_own_copy() {
-        let own = |item| *OFFER.write().unwrap_or_else(|e| e.into_inner()) = Offer { types: Vec::new(), own: item };
+        let own = |item: Option<ClipboardItem>| *OFFER.write().unwrap_or_else(|e| e.into_inner()) = Offer { types: Vec::new(), own: item.map(Written::new) };
         own(Some(ClipboardItem::new_string("fictional text".into())));
         assert!(has_text(), "a copy of text");
         own(Some(ClipboardItem::new_string(String::new())));

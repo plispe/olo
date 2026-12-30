@@ -179,6 +179,26 @@ fn a_touchpads_call_off_lands_and_the_lock_takes_a_swipe() {
 }
 
 #[test]
+fn reduce_motion_finishes_only_the_released_workspace_slide() {
+    isolated("input_handler::swipe_input_tests::reduce_motion_finishes_only_the_released_workspace_slide", || {
+        let mut rig = Rig::start();
+        let mut pad = Pad::new();
+        let panel = rig.panels[0].clone();
+        rig.state.settings.appearance.reduce_motion = Some(true);
+        for (amount, target) in [(0.25, 0), (0.75, 1)] {
+            pad.begin(&mut rig, 4);
+            pad.across(&mut rig, -amount * WORKSPACE_TRAVEL);
+            rig.state.slide_tick();
+            assert!(crate::swipe::slides(&panel));
+            pad.end(&mut rig, false);
+            rig.state.slide_tick();
+            assert_eq!(rig.state.showing(&panel), target);
+            assert!(!crate::swipe::slides(&panel));
+        }
+    });
+}
+
+#[test]
 fn opening_app_overview_takes_the_workspace_swipe() {
     isolated("input_handler::swipe_input_tests::opening_app_overview_takes_the_workspace_swipe", || {
         let mut rig = Rig::start();
@@ -508,5 +528,33 @@ fn a_display_set_another_way_ends_its_slide() {
         rig.state.display_identified(&panel, "Test".into(), "Late".into(), "7".into());
         assert!(!crate::swipe::sliding(&panel.name()), "a display its monitor's settings scaled went on sliding");
         pad.end(&mut rig, false);
+    });
+}
+
+#[test]
+fn window_opacity_follows_the_workspace_sliding_into_view() {
+    use smithay::backend::renderer::{Color32F, element::Element, pixman::PixmanRenderer};
+    isolated("input_handler::swipe_input_tests::window_opacity_follows_the_workspace_sliding_into_view", || {
+        let mut rig = Rig::start();
+        let panel = rig.panels[0].clone();
+        let _app = Window::framed(&mut rig, 0);
+        let w = rig.state.space.elements().next().unwrap().clone();
+        let mut settings = rig.state.settings.clone();
+        settings.tiling.set_app_opacity(&w.app_id(), Some((90, 60)));
+        rig.state.set_settings(settings);
+        rig.state.move_to_workspace(&w, 1);
+        assert_eq!(rig.state.showing(&panel), 0);
+        rig.state.pointer.set_location((100.0, 100.0).into());
+        let mut pad = Pad::new();
+        pad.begin(&mut rig, 4);
+        pad.across(&mut rig, -0.75 * WORKSPACE_TRAVEL);
+        let slide = crate::swipe::drawn(&panel.name()).unwrap();
+        assert!(slide.beside.iter().any(|(win, _)| win == &w));
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let (elements, _) = crate::render::output_elements(&panel, &rig.state.space, [], &mut renderer, None, Color32F::BLACK, false);
+        let at = smithay::utils::Point::from((slide.beside_offset.round() as i32 + 150, 120));
+        let top = elements.iter().find(|e| e.geometry(1.0.into()).contains(at)).unwrap();
+        assert_eq!(top.alpha(), 0.6);
+        pad.end(&mut rig, true);
     });
 }

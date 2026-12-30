@@ -20,7 +20,7 @@ use crate::{
 };
 
 pub(crate) fn local() -> bool {
-    app_keys::LOCAL_CHORDS.contains(&keys::app_id())
+    keys::has_command_profile() || app_keys::LOCAL_CHORDS.contains(&keys::app_id())
 }
 
 struct Item {
@@ -98,11 +98,11 @@ fn show(cx: &mut WindowCx) {
         cancel(cx);
         return;
     }
-    let platform = keys::platform();
+    let profile = keys::profile();
     let first = pending.items[0].choice.first;
     let panel = Panel::new(ChordInfo {
         first: Some(first.to_string()),
-        label: first.label(platform),
+        label: first.label_in(&profile),
         name: None,
         waiting: true,
         options: pending
@@ -110,7 +110,7 @@ fn show(cx: &mut WindowCx) {
             .iter()
             .map(|item| ChordOption {
                 keys: item.choice.then.to_string(),
-                label: item.choice.then.label(platform),
+                label: item.choice.then.label_in(&profile),
                 id: item.choice.entry.id.to_owned(),
                 title: item.title.to_string(),
                 current: false,
@@ -234,6 +234,10 @@ mod tests {
 
     #[test]
     fn a_chord_respects_disabled_ancestors_and_finds_enabled_duplicates() {
+        crate::test_language::in_language("de", check_chord_actions);
+    }
+
+    fn check_chord_actions() {
         let choice = |id| Choice {
             entry: app_keys::APP_KEYS.iter().find(|entry| entry.id == id).unwrap(),
             first: "Cmd+D".parse().unwrap(),
@@ -256,7 +260,7 @@ mod tests {
             [resolve(std::slice::from_ref(&hidden), lock), resolve(std::slice::from_ref(&hidden), settings), resolve(&[hidden, available], lock), resolve(&[later_opener], settings)],
             [
                 ("hidden-lock".into(), "Lock Hidden Terminal".into(), false),
-                ("app-settings".into(), "Options".into(), false),
+                ("app-settings".into(), crate::words::tr("Options").into(), false),
                 ("visible-lock".into(), "Lock Visible Terminal".into(), true),
                 ("app-settings".into(), "Visible Options".into(), true),
             ]

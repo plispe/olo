@@ -43,9 +43,12 @@
 //! else, it does nothing.
 
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     io::Write as _,
-    os::unix::{ffi::OsStrExt as _, io::AsRawFd as _, net::UnixStream},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::{ffi::OsStrExt as _, fs::MetadataExt as _, net::UnixStream},
+    },
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -65,10 +68,20 @@ const JOURNAL: &str = "/run/systemd/journal/stdout";
 /// What the handlers need, made at start (nothing is made in them).
 struct Setup {
     program: String,
+    /// Ready before any signal handler runs.
+    stem: String,
+    pending: CString,
     dir: PathBuf,
     /// `dir`, NUL-ended, for the signal handler.
     dir_c: CString,
-    exe: String,
+    /// `dir` and each folder above it, the top one first: what is made of
+    /// it where it's missing.
+    folders: Vec<CString>,
+    /// `dir` is in a folder every account can write to ([`place`]).
+    shared: bool,
+    /// Escaped once so the signal handler can write the full path even
+    /// when it would outgrow the alternate stack.
+    exe_json: String,
     /// The executable's time (seconds): which build it was.
     build: u64,
     /// Where the executable is loaded (its load bias): an address in it
@@ -96,19 +109,47 @@ fn error_mark() -> &'static [u8] {
 }
 
 /// Where reports go: `~/.local/state/olo/crashes` (`$XDG_STATE_HOME`'s
-/// if set); a service with no home's (the Wi-Fi healer, as root) in
-/// /var/lib/olo/crashes.
+/// if set). A program with no home (HOME unset, or `/`) leaves them in
+/// /var/lib/olo/crashes as root (the Wi-Fi healer). As anyone else it
+/// uses `olo/crashes` in the account's runtime folder
+/// (`$XDG_RUNTIME_DIR`, which goes when the account logs out), or
+/// /var/tmp/olo-crashes-UID where that isn't set or isn't private.
 pub fn dir() -> PathBuf {
+    place().0
+}
+
+/// Open an existing report folder without changing its permissions.
+/// Readers keep this descriptor while listing and opening the reports.
+pub fn open_report_dir(path: &Path) -> Option<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    (metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0).then(|| file.into())
+}
+
+/// [`dir`], and whether it is in a folder every account can write to
+/// (/var/tmp).
+fn place() -> (PathBuf, bool) {
     let absolute = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
     if let Some(state) = absolute("XDG_STATE_HOME") {
-        return state.join("olo/crashes");
+        return (state.join("olo/crashes"), false);
     }
-    match absolute("HOME") {
-        Some(home) if home != Path::new("/") => home.join(".local/state/olo/crashes"),
-        // SAFETY: getuid has no preconditions.
-        _ if unsafe { libc::getuid() } == 0 => PathBuf::from("/var/lib/olo/crashes"),
-        _ => PathBuf::from(format!("/var/tmp/olo-crashes-{}", unsafe { libc::getuid() })),
+    if let Some(home) = absolute("HOME").filter(|home| home != Path::new("/")) {
+        return (home.join(".local/state/olo/crashes"), false);
     }
+    // SAFETY: getuid and geteuid have no preconditions.
+    let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+    if uid == 0 {
+        return (PathBuf::from("/var/lib/olo/crashes"), false);
+    }
+    let private = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == euid && m.mode() & 0o077 == 0);
+    if let Some(runtime) = absolute("XDG_RUNTIME_DIR").filter(private) {
+        return (runtime.join("olo/crashes"), false);
+    }
+    // (`OLO_CRASH_SHARED`: another folder than /var/tmp, for the tests.)
+    let shared = absolute("OLO_CRASH_SHARED").unwrap_or_else(|| PathBuf::from("/var/tmp"));
+    (shared.join(format!("olo-crashes-{uid}")), true)
 }
 
 /// The program's name: its executable's (an upgrade's old one has
@@ -118,6 +159,21 @@ fn program_name(exe: &Path) -> String {
     let name = name.trim_end_matches(" (deleted)");
     // Safe in a file name and in JSON as it is.
     name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
+}
+
+/// Reserve room for two hyphens, a decimal PID, a u64 timestamp and
+/// “.json” in the signal handler's 96-byte name. Keep programs with a
+/// long common prefix apart. The report itself keeps the full name.
+fn report_stem(program: &str) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    const MAX: usize = 96 - 2 - 10 - 20 - 5;
+    if program.len() <= MAX {
+        return program.to_owned();
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    program.hash(&mut hash);
+    // program_name returns ASCII.
+    format!("{}-{:016x}", &program[..MAX - 17], hash.finish())
 }
 
 /// Whether a panic's message is `print!`'s or `eprint!`'s on a pipe its
@@ -311,10 +367,25 @@ pub fn install() {
     let program = program_name(&exe);
     let exe = exe.to_string_lossy().trim_end_matches(" (deleted)").to_owned();
     let build = std::fs::metadata(&exe).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let dir = dir();
+    let (dir, shared) = place();
     let Ok(dir_c) = CString::new(dir.as_os_str().as_bytes()) else { return };
+    let mut folders: Vec<CString> = dir.ancestors().filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok()).collect();
+    folders.reverse();
     journal_stderr(&program);
-    if SETUP.set(Setup { program, dir, dir_c, exe, build, base: load_base(), started_ms: now_ms() }).is_err() {
+    let stem = report_stem(&program);
+    let marker = format!(".prune-{stem}");
+    let pending = CString::new(marker.as_bytes()).expect("ASCII report name");
+    // A signal handler cannot allocate the list for pruning. Claim its
+    // request first so another crash can leave a fresh one during the scan.
+    if std::fs::symlink_metadata(dir.join(&marker)).is_ok_and(|m| m.is_file() && m.len() == 0 && m.mode() & 0o077 == 0)
+        && let Some(folder) = open_report_dir(&dir)
+    {
+        // SAFETY: the folder is open and pending is a terminated basename.
+        if unsafe { libc::unlinkat(folder.as_raw_fd(), pending.as_ptr(), 0) } == 0 {
+            prune(&folder, &stem);
+        }
+    }
+    if SETUP.set(Setup { program, stem, pending, dir, dir_c, folders, shared, exe_json: escape(&exe), build, base: load_base(), started_ms: now_ms() }).is_err() {
         return;
     }
     let before = std::panic::take_hook();
@@ -448,6 +519,74 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// The reports' folder, made where it's missing and held open, so what is
+/// checked here is what the report is then written in. None if it's a
+/// link or another account's folder, or if it's in /var/tmp and others
+/// can write to it. One that others can read, as earlier releases made
+/// it, is made private first, or it's None too. With system calls alone,
+/// for the signal handler.
+fn open_dir(setup: &Setup) -> Option<OwnedFd> {
+    // SAFETY: each a system call on `setup`'s C strings and a stat of
+    // ours; the descriptor is new, and `OwnedFd`'s from here.
+    unsafe {
+        for folder in &setup.folders {
+            libc::mkdir(folder.as_ptr(), 0o700);
+        }
+        let fd = libc::open(setup.dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let dir = OwnedFd::from_raw_fd(fd);
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != libc::geteuid() {
+            return None;
+        }
+        if setup.shared && st.st_mode & 0o022 != 0 {
+            return None;
+        }
+        if st.st_mode & 0o077 != 0 && (libc::fchmod(fd, 0o700) != 0 || libc::fstat(fd, &mut st) != 0 || st.st_mode & 0o077 != 0) {
+            return None;
+        }
+        Some(dir)
+    }
+}
+
+/// Writes `report` in `dir` as `part` (a dot, then the report's name) and
+/// renames it to its name, so a reader never sees half of one. `part` is
+/// always a new file, for the account alone to read: one already there, or
+/// a link, is left as it is. Whether the report is in place. With system
+/// calls alone, for the signal handler.
+fn leave(dir: &OwnedFd, part: &CStr, report: &[&[u8]]) -> bool {
+    let dir = dir.as_raw_fd();
+    // SAFETY: each a system call on buffers of ours. `part` starts with
+    // its dot, so what follows that is a C string too.
+    unsafe {
+        let fd = libc::openat(dir, part.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600);
+        if fd < 0 {
+            return false;
+        }
+        for &piece in report {
+            let mut left = piece;
+            while !left.is_empty() {
+                let n = libc::write(fd, left.as_ptr().cast(), left.len());
+                if n > 0 {
+                    left = &left[n as usize..];
+                } else if n == 0 || *libc::__errno_location() != libc::EINTR {
+                    libc::close(fd);
+                    libc::unlinkat(dir, part.as_ptr(), 0);
+                    return false;
+                }
+            }
+        }
+        libc::close(fd);
+        if libc::renameat(dir, part.as_ptr(), dir, part.as_ptr().add(1)) == 0 {
+            return true;
+        }
+        libc::unlinkat(dir, part.as_ptr(), 0);
+        false
+    }
+}
+
 fn panic_report(info: &std::panic::PanicHookInfo) {
     let Some(setup) = SETUP.get() else { return };
     let thread = std::thread::current();
@@ -459,7 +598,7 @@ fn panic_report(info: &std::panic::PanicHookInfo) {
         "{{\"program\":\"{}\",\"pid\":{},\"exe\":\"{}\",\"build\":{},\"started_ms\":{},\"at_ms\":{},\"kind\":\"panic\",\"thread\":\"{}\",\"message\":\"{}\",\"place\":\"{}\",\"backtrace\":\"{}\"}}\n",
         setup.program,
         std::process::id(),
-        escape(&setup.exe),
+        setup.exe_json,
         setup.build,
         setup.started_ms,
         at,
@@ -468,33 +607,36 @@ fn panic_report(info: &std::panic::PanicHookInfo) {
         escape(&place),
         escape(&backtrace),
     );
-    let name = format!("{}-{}-{at}.json", setup.program, std::process::id());
-    let _ = std::fs::create_dir_all(&setup.dir);
-    let part = setup.dir.join(format!(".{name}"));
-    let to = setup.dir.join(&name);
-    if std::fs::write(&part, json).and_then(|()| std::fs::rename(&part, &to)).is_ok() {
-        eprintln!("{}{}: crashed; the report is {}", String::from_utf8_lossy(error_mark()), setup.program, to.display());
-        prune(&setup.dir, &setup.program);
+    let name = format!("{}-{}-{at}.json", setup.stem, std::process::id());
+    let Ok(part) = CString::new(format!(".{name}")) else { return };
+    let Some(dir) = open_dir(setup) else { return };
+    if leave(&dir, &part, &[json.as_bytes()]) {
+        eprintln!("{}{}: crashed; the report is {}", String::from_utf8_lossy(error_mark()), setup.program, setup.dir.join(name).display());
+        prune(&dir, &setup.stem);
     }
 }
 
 /// The program's reports past the newest [`KEPT`] go.
-fn prune(dir: &Path, program: &str) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    let prefix = format!("{program}-");
-    let mut ours: Vec<(u64, PathBuf)> = read
+fn prune(dir: &OwnedFd, program: &str) {
+    // (By its descriptor: the folder the report was written in.)
+    let Ok(read) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) else { return };
+    let mut ours: Vec<(u64, CString)> = read
         .flatten()
         .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?.strip_suffix(".json")?;
-            // PID-MILLIS: the time is the last part.
-            let at = rest.rsplit('-').next()?.parse().ok()?;
-            Some((at, e.path()))
+            let name = e.file_name().into_string().ok()?;
+            let (who, at) = name.strip_suffix(".json")?.rsplit_once('-')?;
+            let (stem, pid) = who.rsplit_once('-')?;
+            if stem != program || pid.parse::<u32>().is_err() || !e.file_type().ok()?.is_file() {
+                return None;
+            }
+            let at = at.parse().ok()?;
+            Some((at, CString::new(name).ok()?))
         })
         .collect();
     ours.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in ours.into_iter().skip(KEPT) {
-        let _ = std::fs::remove_file(path);
+    for (_, name) in ours.into_iter().skip(KEPT) {
+        // SAFETY: unlinkat on an open folder and a C string of ours.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
     }
 }
 
@@ -643,17 +785,17 @@ unsafe fn signal_report(setup: &Setup, sig: libc::c_int, info: &libc::siginfo_t,
         let address = if sent { 0 } else { info.si_addr() as u64 };
         let sender = if sent { info.si_pid() as u64 } else { 0 };
         let mut name = Buf::<96>::new();
-        name.put(setup.program.as_bytes()).put(b"-").num(pid).put(b"-").num(at).put(b".json");
-        let mut part = Buf::<320>::new();
-        part.put(setup.dir_c.as_bytes()).put(b"/.").put(name.bytes()).put(b"\0");
-        let mut to = Buf::<320>::new();
-        to.put(setup.dir_c.as_bytes()).put(b"/").put(name.bytes()).put(b"\0");
+        name.put(setup.stem.as_bytes()).put(b"-").num(pid).put(b"-").num(at).put(b".json");
+        // (Room for all of `name`, its dot and the NUL.)
+        let mut part = Buf::<98>::new();
+        part.put(b".").put(name.bytes()).put(b"\0");
         // (Kept small: it may run on a thread's alternate signal stack,
         // a few kilobytes.)
         let mut j = Buf::<1280>::new();
         j.put(b"{\"program\":\"").put(setup.program.as_bytes());
         j.put(b"\",\"pid\":").num(pid);
-        j.put(b",\"exe\":\"").esc(setup.exe.as_bytes());
+        j.put(b",\"exe\":\"");
+        let path_at = j.bytes().len();
         j.put(b"\",\"build\":").num(setup.build);
         j.put(b",\"started_ms\":").num(setup.started_ms);
         j.put(b",\"at_ms\":").num(at);
@@ -671,34 +813,17 @@ unsafe fn signal_report(setup: &Setup, sig: libc::c_int, info: &libc::siginfo_t,
         }
         j.put(b",\"base\":\"").hex(setup.base).put(b"\"");
         j.put(b",\"core\":\"coredumpctl info ").num(pid).put(b"\"}\n");
-        // Each folder of the path, as create_dir_all would.
-        let path = setup.dir_c.as_bytes();
-        let mut each = Buf::<320>::new();
-        for (i, &c) in path.iter().enumerate() {
-            if c == b'/' && i > 0 {
-                each.put(b"\0");
-                libc::mkdir(each.bytes().as_ptr().cast(), 0o700);
-                each.n -= 1;
-            }
-            each.put(&[c]);
-        }
-        libc::mkdir(setup.dir_c.as_ptr(), 0o700);
-        let fd = libc::open(part.bytes().as_ptr().cast(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC, 0o600);
-        if fd < 0 {
+        let Ok(part) = CStr::from_bytes_with_nul(part.bytes()) else { return };
+        let Some(dir) = open_dir(setup) else { return };
+        let (before, after) = j.bytes().split_at(path_at);
+        if !leave(&dir, part, &[before, setup.exe_json.as_bytes(), after]) {
             return;
         }
-        let mut done = 0;
-        let bytes = j.bytes();
-        while done < bytes.len() {
-            let n = libc::write(fd, bytes[done..].as_ptr().cast(), bytes.len() - done);
-            if n <= 0 {
-                break;
-            }
-            done += n as usize;
+        let pending = libc::openat(dir.as_raw_fd(), setup.pending.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600);
+        if pending >= 0 {
+            libc::close(pending);
         }
-        libc::close(fd);
-        libc::rename(part.bytes().as_ptr().cast(), to.bytes().as_ptr().cast());
-        for piece in [error_mark(), setup.program.as_bytes(), b": ", signal_name(sig), b"; the report is ", &to.bytes()[..to.n - 1], b"\n"] {
+        for piece in [error_mark(), setup.program.as_bytes(), b": ", signal_name(sig), b"; the report is ", setup.dir_c.as_bytes(), b"/", name.bytes(), b"\n"] {
             libc::write(2, piece.as_ptr().cast(), piece.len());
         }
     }
@@ -734,18 +859,69 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_reports_are_kept() {
-        let scratch = test_dir::new("olo-crash-test-");
+    fn a_long_program_name_leaves_a_discoverable_signal_report() {
+        let scratch = test_dir::new("long-signal-name-");
+        let dir = scratch.path().to_owned();
+        let program = "long-name-".repeat(18);
+        let stem = report_stem(&program);
+        let marker = format!(".prune-{stem}");
+        let exe = format!("/opt/{}{program}", "nested/".repeat(256));
+        let setup = Setup {
+            exe_json: escape(&exe),
+            stem,
+            pending: CString::new(marker.as_bytes()).unwrap(),
+            program,
+            dir_c: CString::new(dir.as_os_str().as_bytes()).unwrap(),
+            dir: dir.clone(),
+            folders: Vec::new(),
+            shared: false,
+            build: 0,
+            base: 0,
+            started_ms: 0,
+        };
+        // SAFETY: a synthetic sent signal with zero sender and no
+        // machine context. Only the test directory receives a report.
+        unsafe { signal_report(&setup, libc::SIGABRT, &std::mem::zeroed(), None) };
+        assert!(dir.join(&marker).is_file());
+        let entry = std::fs::read_dir(dir).unwrap().flatten().find(|e| e.file_name() != marker.as_str()).unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        assert!(name.ends_with(".json") && name.contains(&format!("-{}-", std::process::id())), "{name}");
+        let report = std::fs::read_to_string(entry.path()).unwrap();
+        assert!(report.contains(&exe) && report.contains("\"signal\":\"SIGABRT\"") && report.ends_with("}\n"));
+    }
+
+    #[test]
+    fn report_retention_only_removes_the_exact_programs_older_files() {
+        let scratch = test_dir::new("crash-retention-");
         let dir = scratch.path();
-        for at in 0..(KEPT as u64 + 3) {
-            std::fs::write(dir.join(format!("olo-viewer-77-{}.json", 1000 + at)), "{}").unwrap();
+        for i in 0..=KEPT {
+            std::fs::write(dir.join(format!("olo-tool-9-{}.json", i + 100)), "report").unwrap();
         }
-        std::fs::write(dir.join("olo-tracker-5-1.json"), "{}").unwrap();
-        prune(dir, "olo-viewer");
-        let mut left: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        assert_eq!(left.len(), KEPT + 1, "{left:?}");
-        assert!(left.contains(&"olo-tracker-5-1.json".to_owned()));
-        assert!(!left.contains(&"olo-viewer-77-1000.json".to_owned()), "the oldest went");
+        let other = dir.join("olo-tool-helper-9-1.json");
+        std::fs::write(&other, "unrelated").unwrap();
+        prune(&OwnedFd::from(std::fs::File::open(dir).unwrap()), "olo-tool");
+        assert!(other.is_file());
+        assert!(!dir.join("olo-tool-9-100.json").exists());
+        assert!(dir.join("olo-tool-9-101.json").exists());
+    }
+
+    /// A report never goes into a file that was already there, or through
+    /// a link. (Here and not in tests/crashes.rs: a report's name has the
+    /// millisecond of its crash, which a test can't know before.)
+    #[test]
+    fn a_report_is_always_a_new_file() {
+        let scratch = test_dir::new("olo-crash-new-");
+        let (dir, kept) = (scratch.path().join("crashes"), scratch.path().join("kept"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&kept, "as it was").unwrap();
+        std::os::unix::fs::symlink(&kept, dir.join(".linked.json")).unwrap();
+        std::fs::hard_link(&kept, dir.join(".there.json")).unwrap();
+        let open = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        for part in [c".linked.json", c".there.json"] {
+            assert!(!leave(&open, part, &[b"a report"]), "{part:?} was taken for a new file");
+        }
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "as it was");
+        assert!(leave(&open, c".new.json", &[b"a report"]));
+        assert_eq!(std::fs::read_to_string(dir.join("new.json")).unwrap(), "a report");
     }
 }

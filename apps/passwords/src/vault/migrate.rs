@@ -78,11 +78,30 @@ fn stage(file: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
 }
 
 pub(super) fn save(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    stage(file, bytes)?.persist(file).map_err(|e| e.error)?;
-    sync_parent(file)
+    save_noting_rename(file, bytes, || {})
 }
 
-fn acquire(file: &Path, confirmed: bool) -> Checked<File> {
+pub(super) fn save_noting_rename(file: &Path, bytes: &[u8], renamed: impl FnOnce()) -> io::Result<()> {
+    let directory = File::open(parent(file)?)?;
+    stage(file, bytes)?.persist(file).map_err(|e| e.error)?;
+    renamed();
+    checkpoint!(Published, file);
+    directory.sync_all()
+}
+
+/// A fork inherits the descriptor until exec. Release the lock explicitly
+/// when both the vault and any pending sync receipt have finished with it.
+pub(super) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("passwords: could not release the vault lock: {e}");
+        }
+    }
+}
+
+fn acquire(file: &Path, confirmed: bool) -> Checked<std::sync::Arc<Lock>> {
     fs::create_dir_all(parent(file)?)?;
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file.with_extension("lock"))?;
     match lock.try_lock() {
@@ -90,6 +109,7 @@ fn acquire(file: &Path, confirmed: bool) -> Checked<File> {
         Err(fs::TryLockError::WouldBlock) => return Err(Problem::AlreadyOpen),
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     }
+    let lock = std::sync::Arc::new(Lock(lock));
     guard_old_saves(file, confirmed)?;
     Ok(lock)
 }
@@ -364,6 +384,14 @@ fn parse(plain: &[u8]) -> Checked<Zeroizing<Data>> {
     serde_json::from_slice(plain).map(Zeroizing::new).map_err(|_| Problem::Damaged)
 }
 
+/// What is in the open vault's file.
+pub(super) fn reread(file: &Path, store: &Store, key: &Key) -> io::Result<Zeroizing<Data>> {
+    // A previous save may have reached rename before reporting an error.
+    // Confirm that directory entry before exposing it to readers or sync.
+    sync_parent(file)?;
+    parse(&store.header.decode(key, &read(file)?)?).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
 // The offer describes the two files the person saw. If either has
 // changed by the time they answer, ask again before moving anything.
 pub struct Kept {
@@ -572,7 +600,7 @@ impl Vault {
             }
         }
         data.attribute_vaults();
-        let mut vault = Self { key, file, data: std::mem::take(&mut *data), protected: Some(Store { header, _lock: lock }), sync_lost: false };
+        let mut vault = Self::over(Some(Store { header, lock }), key, file, std::mem::take(&mut *data));
         vault.record_send();
         Ok(vault)
     }

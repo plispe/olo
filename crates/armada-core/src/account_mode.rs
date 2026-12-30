@@ -1,6 +1,6 @@
 //! One program changes hands at a time. Only the pool reads either
 //! sign-in store. Armada keeps the approved work list across a restart.
-use super::{ArmadaEngine, RunWork};
+use super::{ArmadaEngine, RunWork, provider_accounts::Refused};
 use crate::{
     db::{StoredAgent, handoff::{Change, NOTICE, Proof, Run, caller::{self, Cause}, confirmed_notice}},
     pool::{PoolAt, managed::{self, Cancel, State}},
@@ -156,13 +156,16 @@ impl ArmadaEngine {
         Ok(rows)
     }
 
-    pub(crate) fn mode_plan(&self, cli: CliKind, target: Mode, revision: u32) -> Result<Plan> {
+    pub(super) fn mode_plan(&self, cli: CliKind, target: Mode, revision: u32) -> std::result::Result<Plan, Refused> {
         let ordinary = if cli == CliKind::Antigravity { Mode::Direct } else { Mode::TokenPool };
-        if revision != REVISION || !self.takes_account_runs() || !crate::pool::PROGRAMS.contains(&cli)
-            || (target != Mode::AccountPool && target != ordinary) { return Err(State::Conflict) }
+        if revision != REVISION || !self.takes_account_runs() || !crate::pool::PROGRAMS.contains(&cli) || (target != Mode::AccountPool && target != ordinary) {
+            return Err(State::Conflict.into());
+        }
         if let Some(text) = self.db.get_meta(&key(cli)).map_err(|_| State::Uncertain)? {
             let saved: Intent = serde_json::from_str(&text).map_err(|_| State::Conflict)?;
-            if saved.plan.cli != cli || saved.plan.target != target { return Err(State::Conflict) }
+            if saved.plan.cli != cli || saved.plan.target != target {
+                return Err(State::Conflict.into());
+            }
             return Ok(saved.plan);
         }
         let mut plan = Plan {
@@ -170,9 +173,14 @@ impl ArmadaEngine {
             generation: 0, affected: self.affected(cli)?,
             operation: format!("{:016x}", getrandom::u64().map_err(|_| State::Retry)?),
         };
-        let view = plan.ask(&self.pool, "inspect")?;
+        let view = plan.ask(&self.pool, "inspect").map_err(|state| match state {
+            State::Retry => Refused::Program(ModeCause::TokenManager),
+            other => other.into(),
+        })?;
         plan.generation = view.generation;
-        if !plan.initial(&view) || plan.generation == u64::MAX { return Err(State::Conflict) }
+        if !plan.initial(&view) || plan.generation == u64::MAX {
+            return Err(State::Conflict.into());
+        }
         Ok(plan)
     }
 
@@ -430,13 +438,13 @@ impl ArmadaEngine {
         let Ok(Some(text)) = self.db.get_meta(&key(m.cli)) else { return };
         let Ok(intent) = serde_json::from_str::<Intent>(&text) else { return };
         let Some(notice) = intent.notices.get(&agent.agent_id) else { return };
-        if notice.run.spawn == spawn && notice.run.tree == m.tree_id
+        if notice.run.spawn == spawn
+            && notice.run.tree == m.tree_id
             && notice.receipt(self, &m.handle).is_ok_and(|i| i.is_some())
             && confirmed_notice(&self.db, &notice.id).unwrap_or(false)
+            && self.db.set_meta(&notice.id, Some("ack")).is_ok()
         {
-            if self.db.set_meta(&notice.id, Some("ack")).is_ok() {
-                self.ownership.controls.wake(m.cli);
-            }
+            self.ownership.controls.wake(m.cli);
         }
     }
 

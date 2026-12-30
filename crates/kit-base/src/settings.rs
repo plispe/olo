@@ -20,6 +20,12 @@ pub fn current() -> Option<Settings> {
     read_settings(&mut connect_for_snapshot()?)
 }
 
+/// Refresh file associations in a process without the kit's settings
+/// feed. Call this at startup or on a worker before resolving a file.
+pub fn refresh_app_visibility() {
+    olo_xdg::experimental::set_otalk_enabled(current().is_some_and(|s| s.otalk_enabled()));
+}
+
 fn read_settings(client: &mut Client) -> Option<Settings> {
     match client.request(&Request::GetSettings).ok()? {
         Reply::Settings { settings } => Some(settings),
@@ -42,9 +48,15 @@ fn read_power(client: &mut Client) -> Option<PowerStatus> {
 /// Call `f` with the settings on a thread: now, after every change, and
 /// again after app_server restarts.
 pub fn watch(f: impl Fn(Settings) + Send + 'static) {
-    watch_status(move |s| {
-        if let Some(s) = s {
-            f(s);
+    watch_with_snapshot(move |s, _| f(s));
+}
+
+/// Like [`watch`], with a flag for the first snapshot on each new
+/// connection. A restarted server can send the same settings again.
+pub fn watch_with_snapshot(f: impl Fn(Settings, bool) + Send + 'static) {
+    watch_inner(move |settings, snapshot| {
+        if let Some(s) = settings {
+            f(s, snapshot);
         }
     });
 }
@@ -52,6 +64,10 @@ pub fn watch(f: impl Fn(Settings) + Send + 'static) {
 /// Like [`watch`], also calling `f(None)` when subscribing or reading the
 /// initial snapshot fails, before retrying.
 pub fn watch_status(f: impl Fn(Option<Settings>) + Send + 'static) {
+    watch_inner(move |s, _| f(s));
+}
+
+fn watch_inner(f: impl Fn(Option<Settings>, bool) + Send + 'static) {
     if olo_protocol::socket_path().is_none() {
         return;
     }
@@ -60,14 +76,14 @@ pub fn watch_status(f: impl Fn(Option<Settings>) + Send + 'static) {
         .spawn(move || {
             loop {
                 if let Some((client, s)) = subscribed_snapshot(EventKind::Settings, read_settings) {
-                    f(Some(s));
+                    f(Some(s), true);
                     for event in client.into_subscribed_events() {
                         if let Ok(Event::SettingsChanged { settings }) = event {
-                            f(Some(settings));
+                            f(Some(settings), false);
                         }
                     }
                 } else {
-                    f(None);
+                    f(None, false);
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -167,9 +183,10 @@ pub fn update(edit: impl FnOnce(&mut Settings) + Send + 'static) -> bool {
 fn write_edit(edit: Edit) {
     let Some(mut client) = connect_for_snapshot() else { return };
     let Some(mut settings) = read_settings(&mut client) else { return };
+    let before = Box::new(settings.clone());
     // A panicking edit used to end only its own thread. Leave queued edits intact.
     if catch_unwind(AssertUnwindSafe(|| edit(&mut settings))).is_ok() {
-        let _ = client.request(&Request::SetSettings { settings });
+        let _ = client.request(&Request::EditSettings { before, settings: Box::new(settings) });
     }
 }
 
@@ -210,19 +227,18 @@ mod tests {
     }
 
     fn run_in_child(child_env: &str, test_name: &str, body: impl FnOnce(&std::path::Path)) {
-        if std::env::var_os(child_env).is_none() {
-            let dir = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test_name, "--nocapture"])
+        let launch = crate::test_invocation::Invocation { marker: child_env, test: test_name, args: &["--exact", test_name, "--nocapture"] };
+        if !launch.is_child() {
+            let dir = crate::test_dir::new("settings-");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .current_dir(dir.path())
                 .env_clear()
-                .env(child_env, "1")
                 .env("HOME", dir.path())
                 .env("TMPDIR", dir.path())
                 .env("XDG_RUNTIME_DIR", dir.path())
-                .env("OLO_SOCKET", "settings.sock")
-                .output()
-                .unwrap();
+                .env("OLO_SOCKET", "settings.sock");
+            let output = launch.prepare(&mut command).output().unwrap();
             let report = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success() && report.contains("test result: ok. 1 passed;"), "{report}{}", String::from_utf8_lossy(&output.stderr));
             return;
@@ -246,14 +262,55 @@ mod tests {
         send_reply(client, &Reply::Settings { settings }).unwrap();
     }
 
-    // Also accept the old two-connection flow so the controls can reach its write.
-    fn landed_edit(client: UnixStream, listener: &UnixListener) -> (UnixStream, Settings) {
-        if let Some(Request::SetSettings { settings }) = read_request(&client) {
-            return (client, settings);
-        }
-        let client = accept_settings_client(listener);
-        let Some(Request::SetSettings { settings }) = read_request(&client) else { panic!("expected a settings write") };
-        (client, settings)
+    fn landed_edit(client: UnixStream) -> (UnixStream, Settings) {
+        let Some(Request::EditSettings { settings, .. }) = read_request(&client) else { panic!("expected a settings edit") };
+        (client, *settings)
+    }
+
+    #[test]
+    fn file_helpers_see_otalk_only_while_the_desktop_allows_it() {
+        run_in_child("OLO_TEST_FILE_HELPER_SETTINGS", std::thread::current().name().unwrap(), |sock| {
+            let listener = UnixListener::bind(sock).unwrap();
+            let server = std::thread::spawn(move || {
+                for otalk_enabled in [None, Some(true), Some(false), Some(true)] {
+                    let mut stream = accept_settings_client(&listener);
+                    snapshot_for_edit(&mut stream, Settings { otalk_enabled, ..Settings::default() });
+                }
+            });
+            for expected in [false, true, false, true] {
+                refresh_app_visibility();
+                assert_eq!(olo_xdg::experimental::otalk_enabled(), expected);
+            }
+            server.join().unwrap();
+            refresh_app_visibility();
+            assert!(!olo_xdg::experimental::otalk_enabled());
+        });
+    }
+
+    #[test]
+    fn an_edit_for_an_older_desktop_keeps_an_intervening_change() {
+        run_in_child("OLO_TEST_SETTINGS_LEGACY_EDIT", std::thread::current().name().unwrap(), |sock| {
+            let listener = UnixListener::bind(sock).unwrap();
+            let mut initial = Settings::default();
+            initial.clock.twenty_four_hour = false;
+            assert!(update(|s| s.tip_delay_ms = 321));
+            let mut client = accept_settings_client(&listener);
+            snapshot_for_edit(&mut client, initial.clone());
+            initial.clock.twenty_four_hour = true;
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line).unwrap();
+            if serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"] == "edit_settings" {
+                let message = "bad request: unknown variant `edit_settings`, expected `get_settings` or `set_settings`".into();
+                send_reply(&mut client, &Reply::Error { message }).unwrap();
+                snapshot_for_edit(&mut client, initial);
+                line.clear();
+                BufReader::new(&client).read_line(&mut line).unwrap();
+            }
+            let Request::SetSettings { settings } = serde_json::from_str(&line).unwrap() else { panic!("no compatible settings write") };
+            send_reply(&mut client, &Reply::Ok).unwrap();
+            assert_eq!(settings.tip_delay_ms, 321);
+            assert!(settings.clock.twenty_four_hour, "the edit erased the intervening clock change");
+        });
     }
 
     #[test]
@@ -264,7 +321,7 @@ mod tests {
             assert!(update(|s| s.tip_delay_ms = 321));
             let mut first = accept_settings_client(&listener);
             snapshot_for_edit(&mut first, initial.clone());
-            let (mut first, changed) = landed_edit(first, &listener);
+            let (mut first, changed) = landed_edit(first);
             assert_eq!(changed.tip_delay_ms, 321);
             assert!(update(|s| s.clock.twenty_four_hour = true));
 
@@ -285,7 +342,7 @@ mod tests {
                 snapshot_for_edit(&mut client, changed);
                 client
             });
-            let (mut second, final_settings) = landed_edit(second, &listener);
+            let (mut second, final_settings) = landed_edit(second);
             send_reply(&mut second, &Reply::Ok).unwrap();
             assert_eq!(final_settings.tip_delay_ms, 321, "the second edit replaced the first with an older snapshot");
             assert!(final_settings.clock.twenty_four_hour);
@@ -303,7 +360,7 @@ mod tests {
             assert!(matches!(read_request(&client), Some(Request::GetSettings)));
             let _queued = UnixStream::connect(sock).unwrap();
             send_reply(&mut client, &Reply::Settings { settings: Settings::default() }).unwrap();
-            assert!(matches!(read_request(&client), Some(Request::SetSettings { settings }) if settings.tip_delay_ms == 321), "the edit left the accepted socket before writing");
+            assert!(matches!(read_request(&client), Some(Request::EditSettings { settings, .. }) if settings.tip_delay_ms == 321), "the edit left the accepted socket before writing");
             send_reply(&mut client, &Reply::Ok).unwrap();
         });
     }
@@ -315,14 +372,14 @@ mod tests {
             assert!(update(|s| s.tip_delay_ms = 321));
             let mut first = accept_settings_client(&listener);
             snapshot_for_edit(&mut first, Settings::default());
-            let (mut first, changed) = landed_edit(first, &listener);
+            let (mut first, changed) = landed_edit(first);
             assert_eq!(changed.tip_delay_ms, 321);
             assert!(update(|s| s.clock.twenty_four_hour = true));
             assert_eq!(first.read(&mut [0]).expect("the settings writer waited forever for its reply"), 0);
 
             let mut second = accept_settings_client(&listener);
             snapshot_for_edit(&mut second, Settings { tip_delay_ms: 432, ..Settings::default() });
-            let (mut second, recovered) = landed_edit(second, &listener);
+            let (mut second, recovered) = landed_edit(second);
             send_reply(&mut second, &Reply::Ok).unwrap();
             assert_eq!(recovered.tip_delay_ms, 432);
             assert!(recovered.clock.twenty_four_hour);
@@ -416,6 +473,29 @@ mod tests {
         send_reply(&mut stream, &Reply::Ok).unwrap();
         assert!(matches!(read_request(&stream), Some(Request::GetSettings)));
         stream
+    }
+
+    #[test]
+    fn a_reconnected_watch_marks_even_an_unchanged_snapshot() {
+        run_in_child("OLO_TEST_SETTINGS_WATCH_NEW_SERVER", std::thread::current().name().unwrap(), |sock| {
+            let listener = UnixListener::bind(sock).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut old = settings_subscription(&listener, true);
+                send_reply(&mut old, &Reply::Settings { settings: Settings::default() }).unwrap();
+                send_reply(&mut old, &Reply::Event { event: Event::SettingsChanged { settings: Settings::default() } }).unwrap();
+                drop(old);
+                let mut new = settings_subscription(&listener, false);
+                send_reply(&mut new, &Reply::Settings { settings: Settings::default() }).unwrap();
+            });
+            let (tx, rx) = mpsc::channel();
+            watch_with_snapshot(move |_, snapshot| {
+                let _ = tx.send(snapshot);
+            });
+            for expected in [true, false, true] {
+                assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), expected);
+            }
+            server.join().unwrap();
+        });
     }
 
     #[test]

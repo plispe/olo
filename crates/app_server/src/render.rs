@@ -40,6 +40,7 @@ smithay::backend::renderer::element::render_elements! {
     /// ring round a window being shared (`private.rs`), and the colour of
     /// a workspace sliding in (`swipe.rs`).
     Warm=smithay::backend::renderer::element::solid::SolidColorRenderElement,
+    CapturedWarm=CapturedWarmPixel,
     #[cfg(feature = "debug")]
     // Note: We would like to borrow this element instead, but that would introduce
     // a feature-dependent lifetime, which introduces a lot more feature bounds
@@ -55,6 +56,7 @@ impl<R: Renderer> std::fmt::Debug for CustomRenderElements<R> {
             Self::Surface(arg0) => f.debug_tuple("Surface").field(arg0).finish(),
             Self::Overlay(arg0) => f.debug_tuple("Overlay").field(arg0).finish(),
             Self::Warm(arg0) => f.debug_tuple("Warm").field(arg0).finish(),
+            Self::CapturedWarm(arg0) => f.debug_tuple("CapturedWarm").field(arg0).finish(),
             #[cfg(feature = "debug")]
             Self::Fps(arg0) => f.debug_tuple("Fps").field(arg0).finish(),
             Self::_GenericCatcher(arg0) => f.debug_tuple("_GenericCatcher").field(arg0).finish(),
@@ -214,6 +216,9 @@ pub fn set_mirror_source(output: &Output, source: Option<Output>) {
 pub struct Fit {
     pub factor: f64,
     pub offset: Point<i32, Physical>,
+    // Only a padded mirror needs a clip. Measure its elements at the
+    // source scale, then clip them in the mirror's pixels.
+    pub(crate) clip: Option<(f64, Rectangle<i32, Physical>)>,
 }
 
 /// Fit a `source` picture (device pixels) into a `mirror`'s, keeping its
@@ -223,21 +228,36 @@ pub fn fit(source: Size<i32, Physical>, mirror: Size<i32, Physical>) -> Fit {
     let (mw, mh) = (mirror.w as f64, mirror.h as f64);
     let factor = (mw / sw).min(mh / sh);
     let offset = (((mw - sw * factor) / 2.0).round() as i32, ((mh - sh * factor) / 2.0).round() as i32);
-    Fit { factor, offset: offset.into() }
+    Fit { factor, offset: offset.into(), clip: None }
 }
 
 /// [`fit`] for a mirror output and its source.
-pub fn fit_outputs(mirror: &Output, source: &Output, space: &Space<WindowElement>) -> Fit {
-    let size = |o: &Output| o.current_mode().map(|m| o.current_transform().transform_size(m.size)).unwrap_or_default();
-    let from = space.output_geometry(source).map(|g| g.size.to_f64().to_physical(source.current_scale().fractional_scale()).to_i32_round()).unwrap_or_else(|| size(source));
-    fit(from, size(mirror))
+pub fn fit_outputs(mirror: &Output, source: &Output, _space: &Space<WindowElement>) -> Fit {
+    // Space rounds up to whole points. Converting back at a fractional
+    // scale can add a pixel and shrink even a same-size mirror.
+    let from = crate::capture::size(source).unwrap_or_default();
+    let to = crate::capture::size(mirror).unwrap_or_default();
+    let mut fit = fit(from, to);
+    let drawn = from.to_f64().upscale(fit.factor).to_i32_round();
+    if drawn != to {
+        fit.clip = Some((source.current_scale().fractional_scale(), Rectangle::new(fit.offset, drawn)));
+    }
+    fit
+}
+
+pub(crate) type Placed<E> = RelocateRenderElement<RescaleRenderElement<E>>;
+
+pub(crate) fn place<E: Element>(element: E, factor: f64, offset: Point<i32, Physical>) -> Placed<E> {
+    let scaled = RescaleRenderElement::from_element(element, (0, 0).into(), factor);
+    RelocateRenderElement::from_element(scaled, offset, Relocate::Relative)
 }
 
 smithay::backend::renderer::element::render_elements! {
     /// A frame: a screen's own elements, or its source's when it mirrors.
     pub FrameElements<R, E> where R: ImportAll + ImportMem;
     Normal=OutputRenderElements<R, E>,
-    Mirror=RelocateRenderElement<RescaleRenderElement<OutputRenderElements<R, E>>>,
+    Mirror=Placed<OutputRenderElements<R, E>>,
+    Clipped=CropRenderElement<Placed<OutputRenderElements<R, E>>>,
 }
 
 impl<R: Renderer + ImportAll + ImportMem, E: RenderElement<R> + std::fmt::Debug> std::fmt::Debug for FrameElements<R, E> {
@@ -245,6 +265,7 @@ impl<R: Renderer + ImportAll + ImportMem, E: RenderElement<R> + std::fmt::Debug>
         match self {
             Self::Normal(e) => f.debug_tuple("Normal").field(e).finish(),
             Self::Mirror(e) => f.debug_tuple("Mirror").field(e).finish(),
+            Self::Clipped(e) => f.debug_tuple("Clipped").field(e).finish(),
             Self::_GenericCatcher(e) => f.debug_tuple("_GenericCatcher").field(e).finish(),
         }
     }
@@ -261,9 +282,12 @@ where
         None => elements.into_iter().map(FrameElements::Normal).collect(),
         Some(fit) => elements
             .into_iter()
-            .map(|e| {
-                let scaled = RescaleRenderElement::from_element(e, (0, 0).into(), fit.factor);
-                FrameElements::Mirror(RelocateRenderElement::from_element(scaled, fit.offset, Relocate::Relative))
+            .filter_map(|e| {
+                let placed = place(e, fit.factor, fit.offset);
+                match fit.clip {
+                    Some((scale, rect)) if !rect.contains_rect(placed.geometry(scale.into())) => CropRenderElement::from_element(placed, scale, rect).map(FrameElements::Clipped),
+                    _ => Some(FrameElements::Mirror(placed)),
+                }
             })
             .collect(),
     }
@@ -282,6 +306,24 @@ where
     }
 }
 
+type PlacedLayer = (Layer, LayerSurface, Point<f64, Logical>);
+
+fn placed_layers(output: &Output, visible: impl Fn(&LayerSurface) -> bool) -> Vec<PlacedLayer> {
+    let map = layer_map_for_output(output);
+    map.layers().rev().filter(|l| visible(l)).filter_map(|l| crate::shell::layer_frame(output, &map, l).map(|g| (l.layer(), l.clone(), g.rect.loc))).collect()
+}
+
+/// Match the pointer's front-to-back order. A newly mapped surface
+/// takes precedence only over others on the same layer.
+fn on_layers<'a>(layers: &'a [PlacedLayer], order: &'a [Layer]) -> impl Iterator<Item = (&'a LayerSurface, &'a Point<f64, Logical>)> {
+    order.iter().flat_map(move |plane| layers.iter().filter_map(move |(kind, layer, at)| (kind == plane).then_some((layer, at))))
+}
+
+fn with_menu_shadow(bbox: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    let reach = crate::shell::shadow::REACH;
+    Rectangle::new(bbox.loc - Point::from((reach, reach)), bbox.size + Size::from((2 * reach, 2 * reach)))
+}
+
 /// The layer surfaces and windows, front first, as smithay's
 /// `space_render_elements` draws them but for the layer surfaces' menus
 /// (`shell::layer_menus`): over the windows and the whole Top layer
@@ -295,19 +337,7 @@ where
 {
     let scale = output.current_scale().fractional_scale();
     let capturing = CAPTURING.with(std::cell::Cell::get);
-    let layers: Vec<(LayerSurface, Point<f64, Logical>)> = {
-        let map = layer_map_for_output(output);
-        // (In Rescue, only Rescue's own. In a recording or a share, never a
-        // recording's controls nor a saved picture's card: on the screen,
-        // not in what's recorded; in a screenshot, never that card:
-        // `left_out`.)
-        map.layers()
-            .rev()
-            .filter(|l| crate::rescue::shows_layer(l))
-            .filter(|l| !left_out(capturing, l.namespace()))
-            .filter_map(|l| crate::shell::layer_frame(output, &map, l).map(|g| (l.clone(), g.rect.loc)))
-            .collect()
-    };
+    let layers = placed_layers(output, |l| crate::rescue::shows_layer(l) && !left_out(capturing, l.namespace()));
     let mut out = Vec::new();
     // A surface alone (`tree`): the Overlay layer's with its menus below.
     let tree = |renderer: &mut R, out: &mut Vec<_>, surface: &WlSurface, at: Point<f64, Logical>| {
@@ -319,7 +349,7 @@ where
     // under them (`shell::shadow`), as Smithay draws a layer and its
     // popups but for the shadows: drawn whole, its menus had none
     // (Astra's review, 2026-11-28).
-    for (l, at) in layers.iter().filter(|(l, _)| l.layer() == Layer::Overlay) {
+    for (l, at) in on_layers(&layers, &[Layer::Overlay]) {
         let start = std::time::Instant::now();
         let location = at.to_physical(scale).to_i32_round();
         for (popup, offset) in smithay::desktop::PopupManager::popups_for_surface(l.wl_surface()) {
@@ -349,7 +379,7 @@ where
     let menus_at = out.len();
     let mut menus = Vec::new();
     // The Top layer itself (Deskbar, banners), its menus over it all.
-    for (l, at) in layers.iter().filter(|(l, _)| l.layer() == Layer::Top) {
+    for (l, at) in on_layers(&layers, &[Layer::Top]) {
         tree(renderer, &mut out, l.wl_surface(), *at);
     }
     part("gather: upper layers", t);
@@ -377,15 +407,10 @@ where
         };
         for w in space.elements().rev() {
             let (Some(bbox), Some(at)) = (space.element_bbox(w), space.element_location(w)) else { continue };
-            // (Its menus' shadows reach past it: a menu at a display's edge
-            // throws one onto the display beside it: Astra's review,
-            // 2026-11-29.)
-            let reach = crate::shell::shadow::REACH;
-            let bbox = Rectangle::new(bbox.loc - Point::from((reach, reach)), bbox.size + Size::from((2 * reach, 2 * reach)));
             // Behind the window Focus shows (`shell::modes`), or filling
             // a display (drawn by that one).
             // (Kept to another display: not drawn on this one.)
-            if !region.overlaps(bbox) || w.meta().covered.get() || w.meta().fullscreen.get() && slide.is_none() || w.kept_to().is_some_and(|c| !c.overlaps(region)) {
+            if !region.overlaps(with_menu_shadow(bbox)) || w.meta().covered.get() || w.meta().fullscreen.get() && slide.is_none() || w.kept_to().is_some_and(|c| !c.overlaps(region)) {
                 // The window in hand not drawn here (a Scrolling column
                 // kept to the display it came from, one on its way
                 // elsewhere): its outline still where it is in the stack,
@@ -409,7 +434,7 @@ where
             }
             let location = ((at - SpaceElement::geometry(w).loc - region.loc).to_f64() + shift(w)).to_physical_precise_round(scale);
             let start = std::time::Instant::now();
-            let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), 1.0, false);
+            let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), w.opacity(), false);
             menus.extend(w.menu_elements(renderer, location, scale.into(), 1.0).into_iter().map(window));
             slow_elements(start, || format!("window {} {:?}", w.id(), SpaceElement::geometry(w).size));
             out.extend(elements.into_iter().map(window));
@@ -431,7 +456,7 @@ where
             let by: Point<f64, Logical> = (slide.beside_offset, 0.0).into();
             for (w, at) in &slide.beside {
                 let location = ((*at - SpaceElement::geometry(w).loc - region.loc).to_f64() + by).to_physical_precise_round(scale);
-                let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), 1.0, false);
+                let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), w.opacity(), false);
                 out.extend(elements.into_iter().map(window));
             }
         }
@@ -440,7 +465,7 @@ where
     part("gather: windows", t);
     // The lower layers themselves, without their menus.
     let t = std::time::Instant::now();
-    for (l, at) in layers.iter().filter(|(l, _)| matches!(l.layer(), Layer::Bottom | Layer::Background)) {
+    for (l, at) in on_layers(&layers, &[Layer::Bottom, Layer::Background]) {
         tree(renderer, &mut out, l.wl_surface(), *at);
     }
     part("gather: lower layers", t);
@@ -491,14 +516,39 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Clone + Send + 'static,
 {
+    elements_on(output, output, space, custom_elements, renderer, overview, desktop_color, locked)
+}
+
+/// A mirror shares the scene with its source. Each display tracks its
+/// own keep-warm pixel so one pass cannot consume the other's change.
+#[allow(clippy::too_many_arguments)]
+fn elements_on<R>(
+    display: &Output,
+    output: &Output,
+    space: &Space<WindowElement>,
+    custom_elements: impl IntoIterator<Item = CustomRenderElements<R>>,
+    renderer: &mut R,
+    overview: Option<&crate::overview::Overview>,
+    desktop_color: Color32F,
+    locked: bool,
+) -> (Vec<OutputRenderElements<R, WindowRenderElement<R>>>, Color32F)
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
     let fullscreen = crate::shell::shown_fullscreen(space, output).is_some();
-    let warm = keep_warm(output, fullscreen).map(|e| OutputRenderElements::Custom(CustomRenderElements::Warm(e)));
-    if warm_uploads() {
-        crate::shell::deco::warm_tab_upload(renderer);
-    }
+    let warm = if CAPTURING.with(|c| c.get().is_some()) {
+        captured_warm_pixel(display, fullscreen).map(CustomRenderElements::CapturedWarm)
+    } else {
+        let pixel = keep_warm(display, fullscreen);
+        if warm_uploads() {
+            crate::shell::deco::warm_tab_upload(renderer);
+        }
+        pixel.map(CustomRenderElements::Warm)
+    };
     let (mut elements, clear) = gather_elements(output, space, custom_elements, renderer, overview, desktop_color, locked);
     if let Some(warm) = warm {
-        elements.insert(0, warm);
+        elements.insert(0, OutputRenderElements::Custom(warm));
     }
     (elements, clear)
 }
@@ -513,6 +563,7 @@ const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 /// commit they share, when it last changed, and when a frame last drew
 /// anything else.
 struct Warm {
+    software: bool,
     ids: std::collections::HashMap<String, Id>,
     commit: CommitCounter,
     bumped: std::time::Instant,
@@ -528,6 +579,7 @@ struct Warm {
 
 thread_local! {
     static WARM: std::cell::RefCell<Warm> = std::cell::RefCell::new(Warm {
+        software: false,
         ids: Default::default(),
         commit: CommitCounter::default(),
         bumped: std::time::Instant::now(),
@@ -536,6 +588,12 @@ thread_local! {
         shown: Default::default(),
         changed: None,
     });
+}
+
+/// A software renderer has no GPU command memory to keep warm.
+/// Keep the display checks on schedule for throttled frame callbacks.
+pub(crate) fn drawing_in_software() {
+    WARM.with_borrow_mut(|w| w.software = true);
 }
 
 /// Whether the frames' memory is kept warm now (`keep_warm`): for
@@ -573,8 +631,13 @@ fn keep_warm(output: &Output, fullscreen: bool) -> Option<smithay::backend::rend
         let mut w = w.borrow_mut();
         let now = std::time::Instant::now();
         if now - w.bumped >= WARM_EVERY && warm_now(crate::power::unattended(), now - w.drawn) {
-            w.commit.increment();
             w.bumped = now;
+            if !w.software {
+                w.commit.increment();
+            }
+        }
+        if w.software {
+            return None;
         }
         // (Over a full-screen window, every screen's next frame, whatever
         // its rate.)
@@ -588,12 +651,73 @@ fn keep_warm(output: &Output, fullscreen: bool) -> Option<smithay::backend::rend
     })
 }
 
+/// A share needs the display's invisible pixel in the same place for
+/// `shows_picture` to reuse the display buffer. Its periodic changes
+/// should never wake a viewer or hide real damage at the same position.
+#[derive(Debug)]
+pub struct CapturedWarmPixel {
+    id: Id,
+    commit: CommitCounter,
+}
+
+fn captured_warm_pixel(output: &Output, fullscreen: bool) -> Option<CapturedWarmPixel> {
+    let name = output.name();
+    // A full-screen window only gets the pixel briefly on the display.
+    // Keep it out of the share even during those frames.
+    if fullscreen || name == olo_protocol::remote_desktop::OUTPUT {
+        return None;
+    }
+    WARM.with_borrow_mut(|w| {
+        if w.software {
+            return None;
+        }
+        let commit = w.shown.get(&name).copied().flatten().unwrap_or(w.commit);
+        let id = w.ids.entry(name).or_insert_with(Id::new).clone();
+        Some(CapturedWarmPixel { id, commit })
+    })
+}
+
+impl Element for CapturedWarmPixel {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        Rectangle::from_size((1., 1.).into())
+    }
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        Rectangle::from_size((1, 1).into())
+    }
+    fn alpha(&self) -> f32 {
+        0.
+    }
+    fn damage_since(&self, _: Scale<f64>, _: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        DamageSet::default()
+    }
+}
+
+impl<R: Renderer> RenderElement<R> for CapturedWarmPixel {
+    fn draw(
+        &self,
+        _: &mut R::Frame<'_, '_>,
+        _: Rectangle<f64, Buffer>,
+        _: Rectangle<i32, Physical>,
+        _: &[Rectangle<i32, Physical>],
+        _: &[Rectangle<i32, Physical>],
+        _: Option<&UserDataMap>,
+    ) -> Result<(), R::Error> {
+        Ok(())
+    }
+}
+
 /// Whether this frame does the uploads that keep the driver's memory for
 /// writing textures warm (once each time `keep_warm`'s pixel changes).
 fn warm_uploads() -> bool {
     WARM.with(|w| {
         let mut w = w.borrow_mut();
-        let due = w.uploaded < w.bumped;
+        let due = !w.software && w.uploaded < w.bumped;
         if due {
             w.uploaded = w.bumped;
         }
@@ -684,6 +808,17 @@ pub fn rest_for() -> std::time::Duration {
     })
 }
 
+/// A software display needs no uploads between frames. Keep checking
+/// the clients at the usual interval without gathering an idle scene.
+pub(crate) fn software_rest(output: &Output, waiting: impl FnOnce() -> bool) -> Option<std::time::Duration> {
+    if !WARM.with_borrow(|w| w.software) || waiting() {
+        return None;
+    }
+    // Advance the same clock as a full look, even on a quiet display.
+    let _ = keep_warm(output, false);
+    Some(rest_for())
+}
+
 /// A resting display's look when nothing at all is due (`rest_for`).
 pub const IDLE_SAFETY: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -751,12 +886,16 @@ where
         let mut front = Vec::new();
         let mut menus = Vec::new();
         if let Some(region) = space.output_geometry(output) {
-            for w in crate::shell::in_front_of_fullscreen(space, output, &window) {
-                let Some(at) = space.element_location(&w) else { continue };
-                let location = (at - SpaceElement::geometry(&w).loc - region.loc).to_physical_precise_round(scale);
+            for w in crate::shell::above_fullscreen(space, &window) {
+                let Some(bbox) = space.element_bbox(w) else { continue };
+                if !region.overlaps(with_menu_shadow(bbox)) {
+                    continue;
+                }
+                let Some(at) = space.element_location(w) else { continue };
+                let location = (at - SpaceElement::geometry(w).loc - region.loc).to_physical_precise_round(scale);
                 let menu: Vec<WindowRenderElement<R>> = w.menu_elements(renderer, location, scale, 1.0);
                 menus.extend(menu.into_iter().map(|e| OutputRenderElements::Window(Wrap::from(e))));
-                let parts: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale, 1.0, false);
+                let parts: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale, w.opacity(), false);
                 front.extend(parts.into_iter().map(|e| OutputRenderElements::Window(Wrap::from(e))));
             }
         }
@@ -822,7 +961,7 @@ pub fn render_output<'a, 'd, R>(
     overview: Option<&crate::overview::Overview>,
     desktop_color: Color32F,
     locked: bool,
-    fit: Option<Fit>,
+    mirror: Option<(&Output, Fit)>,
 ) -> Result<RenderOutputResult<'d>, OutputDamageTrackerError<R::Error>>
 where
     R: Renderer + ImportAll + ImportMem,
@@ -830,9 +969,13 @@ where
 {
     let start = std::time::Instant::now();
     let cpu = ThreadUse::now();
-    let (elements, clear_color) = output_elements(output, space, custom_elements, renderer, overview, desktop_color, locked);
-    let elements = frame(elements, fit);
-    note_content(output, &elements);
+    let scene = mirror.map_or(output, |(source, _)| source);
+    let (elements, clear_color) = elements_on(output, scene, space, custom_elements, renderer, overview, desktop_color, locked);
+    let elements = frame(elements, mirror.map(|(_, fit)| fit));
+    // A fitted copy says nothing about what changed on the source.
+    if mirror.is_none() {
+        note_content(output, &elements);
+    }
     let gathered = start.elapsed();
     part("gather (all)", start);
     let t = std::time::Instant::now();
@@ -872,9 +1015,16 @@ where
     result
 }
 
-/// One element of a frame, as far as what it shows goes: which, its
-/// content's commit, where, how see-through.
-type Shown = (Id, CommitCounter, Rectangle<i32, Physical>, u32);
+/// What a watcher sees. An opaque hint can hide or reveal a faded
+/// window's background without changing the page's buffer.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    id: Id,
+    commit: CommitCounter,
+    geometry: Rectangle<i32, Physical>,
+    alpha: u32,
+    covers_group: bool,
+}
 
 thread_local! {
     /// Whether the frames drawn now are watched (`watch_content`).
@@ -899,13 +1049,24 @@ pub fn content_changed() -> bool {
 
 fn note_content<E: Element>(output: &Output, elements: &[E]) {
     if !WATCHED.with(|w| w.get()) {
+        // The next watcher can start with this picture. Returning to
+        // the last watched picture is then a change it needs to see.
+        CONTENT.with_borrow_mut(|content| {
+            if !content.is_empty() {
+                content.remove(&output.name());
+            }
+        });
         CHANGED.with(|c| c.set(true));
         return;
     }
     let scale = output.current_scale().fractional_scale();
     let name = output.name();
     let warm = WARM.with(|w| w.borrow().ids.get(&name).cloned());
-    let now: Vec<Shown> = elements.iter().filter(|e| Some(e.id()) != warm.as_ref()).map(|e| (e.id().clone(), e.current_commit(), e.geometry(scale.into()), e.alpha().to_bits())).collect();
+    let now: Vec<Shown> = elements
+        .iter()
+        .filter(|e| Some(e.id()) != warm.as_ref())
+        .map(|e| Shown { id: e.id().clone(), commit: e.current_commit(), geometry: e.geometry(scale.into()), alpha: e.alpha().to_bits(), covers_group: e.covers_group() })
+        .collect();
     let changed = CONTENT.with(|c| c.borrow_mut().insert(name, now.clone()).is_none_or(|last| last != now));
     CHANGED.with(|c| c.set(changed));
 }
@@ -999,9 +1160,8 @@ where
     R::Error: std::fmt::Display,
 {
     let size = crate::capture::size(output).ok_or("output has no mode")?;
-    let scale = output.current_scale().fractional_scale();
     // (A screenshot is the screen as it is: never a recording's zoom.)
-    let (elements, clear_color) = capture_elements(renderer, output, space, overlays, overview, clear_color, locked, None, false);
+    let (elements, clear_color, scale) = capture_elements(renderer, output, space, overlays, overview, clear_color, locked, None, false);
     offscreen_start(renderer, size, scale, &elements, clear_color)
 }
 
@@ -1062,7 +1222,7 @@ pub fn capture_elements<R>(
     locked: bool,
     pointer: Option<(Point<f64, Logical>, &smithay::input::pointer::CursorImageStatus)>,
     zoomable: bool,
-) -> (Vec<FrameElements<R, WindowRenderElement<R>>>, Color32F)
+) -> (Vec<FrameElements<R, WindowRenderElement<R>>>, Color32F, f64)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: smithay::backend::renderer::Texture + Clone + Send + 'static,
@@ -1071,6 +1231,9 @@ where
     let source = mirror_source(output);
     let fit = source.as_ref().map(|s| fit_outputs(output, s, space));
     let from = source.as_ref().unwrap_or(output);
+    // The tracker measures the source elements at this scale even when
+    // the frame fits them into a mirror's buffer.
+    let scale = from.current_scale().fractional_scale();
     // A recording's zoom (`zoom`; not a mirror's): drawn magnified, the
     // shortcut's key cap apart, in its place over it.
     let geo = space.output_geometry(from).unwrap_or_default();
@@ -1093,15 +1256,14 @@ where
         let (elements, clear_color) = output_elements::<R>(from, space, overlays, renderer, overview, clear_color, locked);
         let mut framed = frame(elements, fit);
         framed.splice(0..0, caption(renderer));
-        return (framed, clear_color);
+        return (framed, clear_color, scale);
     };
     let ((elements, clear_color), chord) = crate::showing::apart(renderer, from, geo.size, |renderer| output_elements::<R>(from, space, overlays, renderer, overview, clear_color, locked));
-    let scale = from.current_scale().fractional_scale();
     let offset = Point::<f64, Logical>::from((-corner.x * k, -corner.y * k)).to_physical(scale).to_i32_round();
-    let mut framed = frame(elements, Some(Fit { factor: k, offset }));
+    let mut framed = frame(elements, Some(Fit { factor: k, offset, clip: None }));
     framed.splice(0..0, chord.into_iter().map(|e| FrameElements::Normal(OutputRenderElements::Custom(CustomRenderElements::Overlay(e)))));
     framed.splice(0..0, caption(renderer));
-    (framed, clear_color)
+    (framed, clear_color, scale)
 }
 
 /// A picture of window `id` alone, for a screen share of it: only what
@@ -1146,20 +1308,19 @@ where
 /// where it is, `at`, and drawn from what it showed last, parked) over
 /// the layer surfaces under windows, over the wallpaper. With a
 /// recording's caption, as a capture of the display has.
-pub fn workspace_picture<R>(renderer: &mut R, output: &Output, space: &Space<WindowElement>, windows: &[(WindowElement, Point<i32, Logical>)]) -> Vec<FrameElements<R, WindowRenderElement<R>>>
+pub fn workspace_picture<R>(renderer: &mut R, target: &Output, space: &Space<WindowElement>, windows: &[(WindowElement, Point<i32, Logical>)]) -> (Vec<FrameElements<R, WindowRenderElement<R>>>, f64)
 where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: smithay::backend::renderer::Texture + Clone + Send + 'static,
 {
+    let source = mirror_source(target);
+    let output = source.as_ref().unwrap_or(target);
     let scale = output.current_scale().fractional_scale();
-    let Some(region) = space.output_geometry(output) else { return Vec::new() };
-    let layers: Vec<(LayerSurface, Point<f64, Logical>)> = {
-        let map = layer_map_for_output(output);
-        map.layers().rev().filter(|l| !olo_protocol::recording::only_on_the_screen(l.namespace())).filter_map(|l| crate::shell::layer_frame(output, &map, l).map(|g| (l.clone(), g.rect.loc))).collect()
-    };
+    let Some(region) = space.output_geometry(output) else { return (Vec::new(), scale) };
+    let layers = placed_layers(output, |l| !olo_protocol::recording::only_on_the_screen(l.namespace()));
     let mut out: Vec<OutputRenderElements<R, WindowRenderElement<R>>> = Vec::new();
     let surfaces = |renderer: &mut R, out: &mut Vec<_>, of: &[Layer]| {
-        for (l, at) in layers.iter().filter(|(l, _)| of.contains(&l.layer())) {
+        for (l, at) in on_layers(&layers, of) {
             let elements: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(renderer, l.wl_surface(), at.to_physical(scale).to_i32_round(), scale, 1.0, Kind::Unspecified);
             out.extend(elements.into_iter().map(|e| OutputRenderElements::Space(SpaceRenderElements::Surface(e))));
         }
@@ -1167,14 +1328,16 @@ where
     surfaces(renderer, &mut out, &[Layer::Overlay, Layer::Top]);
     for (w, at) in windows {
         let location = (*at - SpaceElement::geometry(w).loc - region.loc).to_physical_precise_round(scale);
-        let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), 1.0, false);
+        let elements: Vec<WindowRenderElement<R>> = w.render_parts(renderer, location, scale.into(), w.opacity(), false);
         out.extend(elements.into_iter().map(|e| OutputRenderElements::Space(SpaceRenderElements::Element(Wrap::from(e)))));
     }
     surfaces(renderer, &mut out, &[Layer::Bottom, Layer::Background]);
     out.extend(crate::wallpaper::element(renderer, output).into_iter().map(|e| OutputRenderElements::Custom(CustomRenderElements::Overlay(e))));
-    let size = crate::capture::size(output).unwrap_or_default();
-    let caption = crate::showing::caption_elements(renderer, size, scale).into_iter().map(|e| OutputRenderElements::Custom(CustomRenderElements::Overlay(e)));
-    caption.chain(out).map(FrameElements::Normal).collect()
+    let size = crate::capture::size(target).unwrap_or_default();
+    let mut picture = frame(out, source.as_ref().map(|s| fit_outputs(target, s, space)));
+    let caption = crate::showing::caption_elements(renderer, size, target.current_scale().fractional_scale());
+    picture.splice(0..0, caption.into_iter().map(|e| FrameElements::Normal(OutputRenderElements::Custom(CustomRenderElements::Overlay(e)))));
+    (picture, scale)
 }
 
 /// The pointer as a capture of `output` draws it, if it is over it.
@@ -1223,8 +1386,13 @@ where
     }
     pointer.set_status(status.clone());
     let hotspot = crate::cursor::hotspot(status, scale, named.as_ref().map(|(_, image)| image.as_ref()));
-    let location = (local.to_physical(scale) - hotspot).to_i32_round();
+    let location = cursor_corner(local, scale, hotspot);
     pointer.render_elements(renderer, location, scale.into(), 1.0)
+}
+
+/// A mirror scales this whole-pixel corner with the rest of the scene.
+pub(crate) fn cursor_corner(local: Point<f64, Logical>, scale: f64, hotspot: Point<f64, Physical>) -> Point<i32, Physical> {
+    (local.to_physical(scale) - hotspot).to_i32_round()
 }
 
 /// The cursor alone, for a cursor capture (`capture::Captures::cursors`):
@@ -1275,8 +1443,8 @@ where
 /// ([`offscreen_start`]): its pixels copied into a buffer of the
 /// renderer's, which [`offscreen_finish`] maps.
 pub struct Readback<M> {
-    mapping: M,
-    size: Size<i32, Physical>,
+    pub(crate) mapping: M,
+    pub(crate) size: Size<i32, Physical>,
 }
 
 /// Draw `elements` offscreen and ask for the pixels back, without waiting
@@ -1298,7 +1466,9 @@ where
     let err = |e: R::Error| e.to_string();
     let mut target = kept_target(renderer, buffer_size).map_err(err)?;
     let mapping = {
-        let mut fb = renderer.bind(&mut target).map_err(err)?;
+        // GL can return a texture without storage. Retry with a new one
+        // even if the next picture has exactly the same size.
+        let mut fb = renderer.bind(&mut target).inspect_err(|_| TARGET.set(None)).map_err(err)?;
         let mut damage_tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
         damage_tracker.render_output(renderer, &mut fb, 0, elements, clear_color).map_err(|e| format!("{e:?}"))?;
         renderer.copy_framebuffer(&fb, Rectangle::from_size(buffer_size), Fourcc::Abgr8888).map_err(err)?
@@ -1387,7 +1557,7 @@ mod mirror_tests {
         assert!((f.factor - 0.675).abs() < 1e-9);
         assert_eq!(f.offset, (96, 0).into());
         // The same shape: edge to edge.
-        assert_eq!(fit((1280, 800).into(), (2560, 1600).into()), Fit { factor: 2.0, offset: (0, 0).into() });
+        assert_eq!(fit((1280, 800).into(), (2560, 1600).into()), Fit { factor: 2.0, offset: (0, 0).into(), clip: None });
     }
 }
 

@@ -173,6 +173,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for ClientState {
 
 delegate_noop!(ClientState: ignore wl_compositor::WlCompositor);
 delegate_noop!(ClientState: ignore wl_surface::WlSurface);
+delegate_noop!(ClientState: ignore wayland_client::protocol::wl_region::WlRegion);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
 delegate_noop!(ClientState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ClientState: ignore wl_buffer::WlBuffer);
@@ -380,6 +381,78 @@ fn wait_until<T>(server: &TestServer, wins: &mut [&mut FloatWindow], desc: &str,
 }
 
 #[test]
+fn bottom_surfaces_stay_above_the_desktop_in_either_launch_order() {
+    use std::os::unix::fs::FileExt;
+
+    let server = TestServer::start();
+    let desktop = FakeLayer::desktop(&server);
+    let mut clock = FakeLayer::open_layer(&server, Layer::Bottom, "clock", Anchor::Right | Anchor::Bottom, 0, 200, 150);
+    // A black clock on a white desktop.
+    let (file, _pool, buffer) = make_buffer(&clock.dir, 200, 150, clock.app.shm.as_ref().unwrap(), &clock.queue.handle());
+    file.write_all_at(&0xff000000_u32.to_ne_bytes().repeat(200 * 150), 0).unwrap();
+    clock.surface.attach(Some(&buffer), 0, 0);
+    clock.surface.damage(0, 0, 200, 150);
+    clock.surface.commit();
+    clock.queue.roundtrip(&mut clock.app).unwrap();
+    let mut check = || {
+        let picture = server.display_picture("HEADLESS-1");
+        let pixels = picture[8..].as_chunks::<4>().0;
+        assert_eq!(pixels[100 * 1280 + 100], [255; 4]);
+        assert_eq!(pixels[700 * 1280 + 1180], [0, 0, 0, 255]);
+        clock.click(&server, 590., 350.);
+    };
+    check();
+    desktop.destroy();
+    let _restarted = FakeLayer::desktop(&server);
+    check();
+}
+
+#[test]
+fn desktop_icons_follow_bottom_surfaces_that_take_clicks() {
+    use olo_protocol::{Event, EventKind};
+
+    let server = TestServer::with_screens("2560x1600", &[]);
+    let mut desktop = FakeLayer::desktop(&server);
+    let mut layer = FakeLayer::open_layer(&server, Layer::Bottom, "clock", Anchor::Right | Anchor::Bottom, 0, 200, 150);
+    let corner = Frame { x: 1080, y: 650, width: 200, height: 150 };
+    let mut client = server.ipc();
+    client.send(&Request::SubscribeTo { events: vec![EventKind::UsableAreas] }).unwrap();
+    assert!(matches!(client.read().unwrap(), Reply::Ok));
+    let mut expect = |covered: &[Frame]| {
+        let Reply::UsableAreas { areas } = server.request(&Request::UsableAreas) else { panic!("missing usable areas") };
+        assert_eq!(areas[0].area, Frame { x: 0, y: 0, width: 1280, height: 800 });
+        assert_eq!(areas[0].desktop_exclusions, covered);
+        let Reply::Event { event: Event::UsableAreasChanged { areas: sent } } = client.read().unwrap() else { panic!("missing desktop update") };
+        assert_eq!(sent, areas);
+    };
+    expect(&[corner]);
+    layer.click(&server, 1200., 730.);
+
+    let region = layer.app.compositor.as_ref().unwrap().create_region(&layer.queue.handle(), ());
+    layer.surface.set_input_region(Some(&region));
+    layer.surface.commit();
+    layer.queue.roundtrip(&mut layer.app).unwrap();
+    expect(&[]);
+    desktop.click(&server, 1200., 730.);
+
+    region.add(0, 0, 200, 150);
+    region.subtract(0, 0, 120, 150);
+    layer.surface.set_input_region(Some(&region));
+    region.destroy();
+    layer.surface.commit();
+    layer.queue.roundtrip(&mut layer.app).unwrap();
+    expect(&[Frame { x: 1200, width: 80, ..corner }]);
+    layer.set_place(Anchor::Left | Anchor::Top, 0, 200, 150);
+    expect(&[Frame { x: 120, y: 0, width: 80, ..corner }]);
+    layer.destroy();
+    expect(&[]);
+
+    let _full = FakeLayer::open_layer(&server, Layer::Bottom, "full", Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right, -1, 0, 0);
+    let Reply::UsableAreas { areas } = server.request(&Request::UsableAreas) else { panic!("missing usable areas") };
+    assert!(areas[0].desktop_exclusions.is_empty());
+}
+
+#[test]
 fn pager_hands_the_keyboard_back_without_closing_the_bar() {
     use zwlr_layer_surface_v1::KeyboardInteractivity::{Exclusive, None as Off};
     let server = TestServer::start();
@@ -519,8 +592,14 @@ fn pager_survives_old_edits_and_restore() {
     current.deskbar.running_group = true;
     current.deskbar.widgets = vec![Widget::new(1, Measure::Power), Widget::new(2, Measure::WorkspacePager), Widget::new(3, Measure::Cpu { cores: false })];
     server.ask(Request::SetSettings { settings: current.clone() });
-    let base = std::fs::read(&config).unwrap();
-    let mut old: serde_json::Value = serde_json::from_slice(&base).unwrap();
+    // The pager file is ready when SetSettings replies. The other
+    // widgets go into the main settings file on a separate worker.
+    let mut old = wait_until(&server, &mut [], "the non-pager widgets on disk", |_| {
+        let bytes = std::fs::read(&config).ok()?;
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        saved["deskbar"]["widgets"].as_array()?.first()?;
+        Some(saved)
+    });
     let bar = old["deskbar"].as_object_mut().unwrap();
     assert!(bar.get("pagers").is_none());
     assert_eq!(bar["widgets"].as_array().unwrap().len(), 2);

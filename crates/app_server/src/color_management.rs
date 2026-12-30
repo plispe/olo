@@ -192,7 +192,8 @@ pub struct Params {
 /// The ICC creator's (never offered: refused).
 pub struct CmIcc;
 
-/// Marks a surface that has its colour object (one each).
+/// A surface can have only one colour management object at a time.
+#[derive(Default)]
 struct HasColorObject(AtomicBool);
 
 impl<B: Backend + 'static> GlobalDispatch2<WpColorManagerV1, AnvilState<B>> for GlobalData {
@@ -234,11 +235,10 @@ impl<B: Backend + 'static> Dispatch2<WpColorManagerV1, AnvilState<B>> for Global
                 OUTPUTS.with(|v| v.borrow_mut().push(o));
             }
             Request::GetSurface { id, surface } => {
-                with_states(&surface, |s| s.data_map.insert_if_missing_threadsafe(|| HasColorObject(AtomicBool::new(false))));
-                let exists = with_states(&surface, |s| s.data_map.get::<HasColorObject>().is_some_and(|h| h.0.swap(true, Ordering::SeqCst)));
+                let exists = with_states(&surface, |s| s.data_map.get_or_insert_threadsafe(HasColorObject::default).0.swap(true, Ordering::SeqCst));
                 data_init.init(id, CmSurface(surface.downgrade()));
                 if exists {
-                    resource.post_error(wp_color_manager_v1::Error::SurfaceExists, "the surface has a colour management object already");
+                    resource.post_error(wp_color_manager_v1::Error::SurfaceExists, "the surface has a color management object already");
                 }
             }
             Request::GetSurfaceFeedback { id, surface } => {
@@ -247,7 +247,7 @@ impl<B: Backend + 'static> Dispatch2<WpColorManagerV1, AnvilState<B>> for Global
             }
             Request::CreateIccCreator { obj } => {
                 data_init.init(obj, CmIcc);
-                resource.post_error(wp_color_manager_v1::Error::UnsupportedFeature, "ICC files aren't taken: describe colours parametrically");
+                resource.post_error(wp_color_manager_v1::Error::UnsupportedFeature, "ICC files aren't taken: describe colors parametrically");
             }
             Request::CreateParametricCreator { obj } => {
                 data_init.init(obj, CmParams::default());
@@ -292,10 +292,12 @@ impl<B: Backend + 'static> Dispatch2<WpColorManagementSurfaceV1, AnvilState<B>> 
     ) {
         use wp_color_management_surface_v1::Request;
         let Ok(surface) = self.0.upgrade() else {
-            resource.post_error(wp_color_management_surface_v1::Error::Inert, "the surface is gone");
+            if !matches!(request, Request::Destroy) {
+                resource.post_error(wp_color_management_surface_v1::Error::Inert, "the surface is gone");
+            }
             return;
         };
-        let pending = |source: Option<ColorSource>| with_states(&surface, |s| s.cached_state.get::<SurfaceColor>().pending().0 = source);
+        let says = |source| with_states(&surface, |s| s.cached_state.get::<SurfaceColor>().pending().0 = source);
         match request {
             Request::SetImageDescription { image_description, render_intent } => {
                 let intent_ok = matches!(render_intent.into_result(), Ok(RenderIntent::Perceptual | RenderIntent::Relative));
@@ -305,14 +307,13 @@ impl<B: Backend + 'static> Dispatch2<WpColorManagementSurfaceV1, AnvilState<B>> 
                 }
                 match image_description.data::<CmDescription>().and_then(|d| d.0) {
                     Some(d) => {
-                        tracing::info!(surface = ?surface.id(), primaries = ?d.named, tf = d.tf, converted = d.source().is_some(), "a window says what colours it holds");
-                        pending(d.source());
+                        tracing::info!(surface = ?surface.id(), primaries = ?d.named, tf = d.tf, converted = d.source().is_some(), "a window says what colors it holds");
+                        says(d.source());
                     }
                     None => resource.post_error(wp_color_management_surface_v1::Error::ImageDescription, "that image description isn't ready"),
                 }
             }
-            Request::UnsetImageDescription => pending(None),
-            Request::Destroy => pending(None),
+            Request::UnsetImageDescription | Request::Destroy => says(None),
             _ => {}
         }
     }
@@ -320,8 +321,8 @@ impl<B: Backend + 'static> Dispatch2<WpColorManagementSurfaceV1, AnvilState<B>> 
     fn destroyed(&self, _state: &mut AnvilState<B>, _client: smithay::reexports::wayland_server::backend::ClientId, _resource: &WpColorManagementSurfaceV1) {
         if let Ok(surface) = self.0.upgrade() {
             with_states(&surface, |s| {
-                if let Some(h) = s.data_map.get::<HasColorObject>() {
-                    h.0.store(false, Ordering::SeqCst);
+                if let Some(object) = s.data_map.get::<HasColorObject>() {
+                    object.0.store(false, Ordering::SeqCst);
                 }
             });
         }
@@ -441,7 +442,7 @@ impl<B: Backend + 'static> Dispatch2<WpImageDescriptionCreatorParamsV1, AnvilSta
                 if primaries.plausible() {
                     r.ready(d.identity());
                 } else {
-                    r.failed(wp_image_description_v1::Cause::Unsupported, "those primaries aren't colours".into());
+                    r.failed(wp_image_description_v1::Cause::Unsupported, "those primaries aren't colors".into());
                 }
             }
             _ => {}

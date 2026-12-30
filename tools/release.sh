@@ -62,6 +62,7 @@ mkdir -p "$STAGE/olo/bin" "$STAGE/olo/share/olo/themes" "$STAGE/olo/system"
 for b in target/release/olo-*; do
     [ -x "$b" ] && [ -f "$b" ] || continue
     name=$(basename "$b")
+    [ "$name" != olo-otalk ] || continue
     # (Not the scheduler, scx_lavd as Olo carries it: a GPL program is
     # passed on with its source, which is the publisher's to arrange:
     # tools/build-scheduler.sh.)
@@ -73,6 +74,9 @@ for b in target/release/olo-*; do
     case "$name" in *.*) continue ;; olo-installer | olo-scx-lavd | olo-rex-link | olo-browser-engine | olo-browser-package) continue ;; esac
     strip --strip-debug -o "$STAGE/olo/bin/$name" "$b"
 done
+# Older updaters install programs named olo-*. The host embeds the
+# examples. Its default profile under share/olo stays with the user.
+strip --strip-debug -o "$STAGE/olo/bin/olo-otalk" target/release/otalk
 strip --strip-debug -o "$STAGE/olo/bin/pam_olo_keyring.so" target/release/libpam_olo_keyring.so
 # Face unlock's PAM module, beside the programs, where Preferences ▸
 # Security looks for it to install (with olo-faced and the models,
@@ -85,6 +89,7 @@ strip --strip-debug -o "$STAGE/olo/bin/libpam_olo_face.so" target/release/libpam
 # not in the repository), which went into the bundle and made it 4.7 GB
 # (2026-11-17; GitHub takes 2 GiB a file).
 SHARE="$STAGE/olo/share/olo"
+cp data/otalk/LICENSE-Ply3 "$SHARE/"
 # Older updaters copy regular files under share/olo. Each release gets
 # its own receipt so the updater can keep the previous set for rollback.
 engine="$SHARE/Browser/Engine"
@@ -165,13 +170,8 @@ strip --strip-debug -o "$OUT/olo-installer-$ARCH" target/release/olo-installer
 # plus host daemon (`olo-armadad`) and `oa` CLI binaries.
 if [ -x target/release/olo-armada ] && [ -f target/release/olo-armada ]; then
     APPIMG="Olo-Agent-Armada-$ARCH.AppImage"
-    rc=0
-    bash tools/package-armada-appimage.sh target/release/olo-armada "$OUT/$APPIMG" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        (cd "$OUT" && sha256sum "$APPIMG" > "$APPIMG.sha256" && sha512sum "$APPIMG" > "$APPIMG.sha512")
-    elif [ "$rc" -eq 3 ] || [ "$rc" -eq 4 ]; then
-        exit 1
-    fi
+    bash tools/package-armada-appimage.sh target/release/olo-armada "$OUT/$APPIMG"
+    (cd "$OUT" && sha256sum "$APPIMG" > "$APPIMG.sha256" && sha512sum "$APPIMG" > "$APPIMG.sha512")
 fi
 # The daemon and `oa` for hosts, for each kind of host: the builds the app
 # carries (crates/armadad-carried: static, musl, their symbols kept), which run on any

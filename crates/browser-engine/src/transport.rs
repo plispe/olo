@@ -1,23 +1,30 @@
-use crate::{Action, Change, Command, Event, Launch, package, private::Private, wire};
+use crate::{Action, Backend, Change, Command, Event, Launch, package, private::Private, wire};
 use rustix::net::{self, Shutdown};
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     io,
     os::fd::{AsFd as _, OwnedFd},
-    process::{Command as Process, Stdio},
+    path::{Path, PathBuf},
+    process::{Command as Process, ExitStatus, Stdio},
     sync::{Arc, Condvar, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
-/// Releasing displayed frames must still work after a burst of input.
+/// Frame releases and answers to the engine must survive a burst of input.
 const CAPACITY: usize = 256;
 const RESERVED: usize = 32;
+
+fn required_reply(action: &Action) -> bool {
+    matches!(action, Action::VideoGrant { .. } | Action::Files { drop_at: None, .. } | Action::Passwords { .. } | Action::PasskeyChoice { .. } | Action::Pin { .. })
+}
 
 #[derive(Default)]
 struct Pending {
     queue: VecDeque<Command>,
+    starting: Option<OwnedFd>,
     closed: bool,
 }
 
@@ -33,7 +40,7 @@ impl Outbox {
         if state.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        // One pending theme serves the whole Hub. Even during a burst of
+        // One pending theme serves the whole engine. Even during a burst of
         // input, its next view should open with the current colours.
         if matches!(command.action, Action::Theme(_))
             && let Some(pending) = state.queue.iter_mut().find(|item| matches!(item.action, Action::Theme(_)))
@@ -65,7 +72,8 @@ impl Outbox {
         }
         let limit = match command.action {
             Action::Theme(_) => CAPACITY + RESERVED + 1,
-            Action::Release { .. } | Action::VideoGrant { .. } => CAPACITY + RESERVED,
+            Action::Release { .. } => CAPACITY + RESERVED,
+            ref action if required_reply(action) => CAPACITY + RESERVED,
             _ => CAPACITY,
         };
         if state.queue.len() >= limit {
@@ -82,11 +90,43 @@ impl Outbox {
         state.queue.pop_front()
     }
 
+    // Until Ready, there is no sender thread to shut down the socket.
+    // Closing Browser must also release a worker stuck in initialization.
+    fn ready(&self, socket: &OwnedFd) -> io::Result<Event> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            state.starting = Some(socket.try_clone()?);
+        }
+        let result = initial_event(socket);
+        self.state.lock().unwrap().starting = None;
+        result
+    }
+
     fn finish(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        if let Some(socket) = state.starting.take() {
+            let _ = net::shutdown(socket, Shutdown::Both);
+        }
         self.available.notify_all();
     }
+}
+
+fn initial_event(socket: &OwnedFd) -> io::Result<Event> {
+    // Ready fits one packet. A driver probe has a ten-second budget
+    // before the Hub starts, then the Hub has its own four-second probe.
+    net::sockopt::set_socket_timeout(socket, net::sockopt::Timeout::Recv, Some(Duration::from_secs(30)))?;
+    let mut buffer = Zeroizing::new(vec![0; wire::LIMIT]);
+    let (body, files) = wire::receive(socket, &mut buffer)?;
+    net::sockopt::set_socket_timeout(socket, net::sockopt::Timeout::Recv, None)?;
+    let event: Event = serde_json::from_slice(body)?;
+    if !matches!(event.change, Change::Ready { .. }) || !files.is_empty() || event.id.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(event)
 }
 
 /// One credit per accepted page frame. The compositor can reuse its storage
@@ -147,19 +187,10 @@ impl Verification {
         Ok(Self { root, events })
     }
 
-    fn finish(self, launch: &Launch, mut progress: impl FnMut(u64, u64) -> bool) -> io::Result<package::Installation> {
+    fn finish(self, mut progress: impl FnMut(u64, u64) -> bool) -> io::Result<(package::Installation, Option<Marker>)> {
         loop {
             match self.events.recv() {
-                Ok(Check::Finished(result, marker)) => {
-                    let installation = result?;
-                    if let Some(task) = marker
-                        && !launch.private
-                    {
-                        let file = task.join().map_err(|_| io::Error::other("Browser profile setup stopped"))??;
-                        file.publish(&launch.profile)?;
-                    }
-                    return Ok(installation);
-                }
+                Ok(Check::Finished(result, marker)) => return result.map(|set| (set, marker)),
                 Ok(Check::Progress(done, total)) => {
                     if !progress(done, total) {
                         return Err(io::ErrorKind::Interrupted.into());
@@ -168,6 +199,22 @@ impl Verification {
                 Err(_) => return Err(io::Error::other("Browser package check stopped")),
             }
         }
+    }
+}
+
+/// Browser can offer different recovery steps for a missing adapter,
+/// a damaged installation and an engine that exited after startup.
+#[derive(Debug)]
+pub enum Failure {
+    Missing,
+    Verification(io::Error),
+    Exited(ExitStatus),
+    Other(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Other(error)
     }
 }
 
@@ -181,7 +228,7 @@ impl Engine {
     pub fn start(
         options: Launch,
         check: Option<Verification>,
-        attach: impl FnOnce(u32) -> io::Result<u32> + Send + 'static,
+        attach: impl FnMut(u32) -> io::Result<u32> + Send + 'static,
         mut deliver: impl FnMut(Event) -> bool + Send + 'static,
     ) -> io::Result<Self> {
         let outbox = Arc::new(Outbox::default());
@@ -190,7 +237,7 @@ impl Engine {
             let result = run(options, check, attach, &pending, &mut deliver);
             pending.finish();
             if let Err(error) = result {
-                deliver(Event { id: None, view: 0, change: Change::Lost(error.to_string()) });
+                deliver(Event { id: None, view: 0, change: Change::Lost(error) });
             }
         })?;
         Ok(Self { outbox })
@@ -207,10 +254,11 @@ impl Engine {
         if invalid {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let grant = matches!(command.action, Action::VideoGrant { .. });
+        let required = required_reply(&command.action);
         let result = self.outbox.put(command);
-        if grant && result.is_err() {
-            // A dropped revocation would strand the decoder and its grant.
+        if required && result.is_err() {
+            // After even the reserve fills, a dropped answer can strand a
+            // decoder grant, an upload or a sign-in until the worker exits.
             self.outbox.finish();
         }
         result
@@ -230,13 +278,13 @@ fn download_folder() -> Option<std::path::PathBuf> {
     if !folder.is_absolute() {
         return None;
     }
-    // A read-only home must still be able to browse. Hub reports an
+    // A read-only home must still be able to browse. The engine reports an
     // inaccessible destination to the window when a save is attempted.
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&folder);
     Some(folder)
 }
 
-fn run(mut launch: Launch, check: Option<Verification>, attach: impl FnOnce(u32) -> io::Result<u32>, outbox: &Arc<Outbox>, deliver: &mut dyn FnMut(Event) -> bool) -> io::Result<()> {
+fn run(mut launch: Launch, check: Option<Verification>, mut attach: impl FnMut(u32) -> io::Result<u32>, outbox: &Arc<Outbox>, deliver: &mut dyn FnMut(Event) -> bool) -> Result<(), Failure> {
     let mut last = Instant::now();
     let mut shown = None;
     let progress = |done: u64, total: u64| {
@@ -251,35 +299,125 @@ fn run(mut launch: Launch, check: Option<Verification>, attach: impl FnOnce(u32)
         }
         true
     };
-    let set = match check {
-        Some(check) if check.root == launch.root => check.finish(&launch, progress)?,
-        _ => package::Installation::for_browser(&launch.root, progress)?,
-    };
+    let (set, marker) = match check {
+        Some(check) if check.root == launch.root => check.finish(progress),
+        _ => package::Installation::for_browser(&launch.root, progress).map(|set| (set, None)),
+    }
+    .map_err(Failure::Verification)?;
+    set.require_backend(launch.backend).map_err(|error| match error.kind() {
+        io::ErrorKind::Unsupported => Failure::Missing,
+        _ => Failure::Verification(error),
+    })?;
+    if let Some(task) = marker
+        && !launch.private
+    {
+        let file = task.join().map_err(|_| io::Error::other("Browser profile setup stopped"))??;
+        file.publish(&launch.profile)?;
+    }
     if shown.is_some_and(|p| p < 100) && !deliver(Event { id: None, view: 0, change: Change::Checking(100) }) {
         return Ok(());
     }
     launch.root.clone_from(&set.root);
+    // Wait for Ready before sending any page commands. A GPU driver can
+    // fail during startup, before the engine can offer bitmap frames.
+    // Only an unopened queue can be retried without repeating a request.
+    let mut started = false;
+    // The software retry still runs Ladybird's system probe. Keep the
+    // desktop's identity for the loader without requesting GPU painting.
+    let desktop = launch.gpu.filter(|_| !launch.modifiers.is_empty());
+    let result = worker(&mut launch, desktop, &mut attach, outbox, deliver, &mut started);
+    if !started
+        && !launch.modifiers.is_empty()
+        && let Err(Failure::Exited(status)) = &result
+        && !matches!((launch.backend, status.code()), (Backend::Chromium, Some(21 | 24)) | (Backend::Ladybird, Some(1)))
+        && !outbox.state.lock().unwrap().closed
+    {
+        launch.software = Some(true);
+        launch.gpu = None;
+        launch.modifiers.clear();
+        return worker(&mut launch, desktop, &mut attach, outbox, deliver, &mut started);
+    }
+    result
+}
+
+/// A Vulkan instance can open the proprietary NVIDIA driver before
+/// Ladybird can match the desktop's DRM device to its Vulkan UUID.
+fn worker_command(backend: Backend, root: &Path, desktop: Option<u64>, system: &Path, var: impl Fn(&str) -> Option<OsString>) -> Process {
+    let mut process = Process::new(root.join(backend.worker()));
+    // Keep app control sockets, agents, desktop sign-ins and build settings
+    // out of the engine and its children.
+    process.env_clear();
+    if backend == Backend::Ladybird
+        && let Some(gpu) = desktop
+        && rustix::fs::major(gpu) == 226
+        && std::fs::read_to_string(system.join(format!("sys/dev/char/226:{}/device/vendor", rustix::fs::minor(gpu)))).is_ok_and(|v| v.trim() == "0x8086")
+        && !driver_chosen(system, var)
+    {
+        // Match the standard manifest with or without its architecture.
+        // Older loaders ignore this filter and keep their default search.
+        process.env("VK_LOADER_DRIVERS_DISABLE", "nvidia_icd.*");
+    }
+    process
+}
+
+/// Step aside for an explicit choice. Never forward paths to driver
+/// libraries or layer manifests across the worker's environment boundary.
+fn driver_chosen(system: &Path, var: impl Fn(&str) -> Option<OsString>) -> bool {
+    const CHOICES: &[&str] = &[
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "VK_LOADER_DEVICE_SELECT",
+        "VK_LOADER_DISABLE_SELECT",
+        "DRI_PRIME",
+        "MESA_VK_DEVICE_SELECT",
+        "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE",
+        "NODEVICE_SELECT",
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "__VK_LAYER_NV_optimus",
+        "ANVIL_DRM_DEVICE",
+        "OLO_RENDER_NODE",
+        "OLO_VULKAN_SOFTWARE",
+    ];
+    if CHOICES.iter().any(|name| var(name).is_some_and(|v| !v.is_empty())) {
+        return true;
+    }
+    let home = var("HOME").map(|home| PathBuf::from(home).join(".local/share"));
+    let data = var("XDG_DATA_HOME").map(PathBuf::from);
+    [home, data, Some(system.join("etc"))].into_iter().flatten().any(|dir| !dir.is_absolute() || dir.join("vulkan/loader_settings.d/vk_loader_settings.json").try_exists().unwrap_or(true))
+}
+
+fn worker(
+    launch: &mut Launch,
+    desktop: Option<u64>,
+    attach: &mut dyn FnMut(u32) -> io::Result<u32>,
+    outbox: &Arc<Outbox>,
+    deliver: &mut dyn FnMut(Event) -> bool,
+    started: &mut bool,
+) -> Result<(), Failure> {
     let private = Private::prepare(launch.private)?;
     if let Some(dir) = &private {
         launch.profile = dir.path().join("Profile");
     }
     let (parent, child_socket) = wire::pair()?;
-    let mut process = Process::new(set.root.join(package::WORKER));
-    // Hub's children select the subset each service needs. Keep app control
-    // sockets, agents, desktop sign-ins and build settings out of Hub too.
-    process.env_clear();
+    let mut process = worker_command(launch.backend, &launch.root, desktop, Path::new("/"), |name| std::env::var_os(name));
     if launch.agent {
         process.env("OLO_BROWSER_MASK_FIELDS", "1");
     }
-    // Every site can have a separate renderer. Bound its long-lived helper
-    // threads as well as the decoder pool. Both counts include the caller.
-    let cores = thread::available_parallelism().map_or(1, usize::from);
-    process.env("LIBGC_MARKER_THREADS", cores.min(2).to_string());
-    process.env("LIBWEB_STYLE_THREADS", (cores * 3 / 4).clamp(1, 3).to_string());
+    if launch.backend == Backend::Ladybird {
+        // Every site can have a separate renderer. Bound its long-lived helper
+        // threads as well as the decoder pool. Both counts include the caller.
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        process.env("LIBGC_MARKER_THREADS", cores.min(2).to_string());
+        process.env("LIBWEB_STYLE_THREADS", (cores * 3 / 4).clamp(1, 3).to_string());
+    }
     // The private test desktop can exercise Ladybird's file broker. Its
     // diagnostics include paths, so keep them out of the desktop log.
     #[cfg(debug_assertions)]
-    if private.is_none()
+    if launch.backend == Backend::Ladybird
+        && private.is_none()
         && std::env::var_os("OLO_SCREEN").is_none()
         && std::env::var("OLO_TEST_DESKTOP").as_deref() == Ok("br")
         && std::env::var_os("OLO_TEST_DESKTOP_ID").is_some_and(|id| !id.is_empty())
@@ -325,7 +463,7 @@ fn run(mut launch: Launch, check: Option<Verification>, attach: impl FnOnce(u32)
         }
     }
     // An explicit save in a private window must survive the temporary profile.
-    // Resolve the user's folder before replacing HOME for Hub.
+    // Resolve the user's folder before replacing HOME for the worker.
     if let Some(folder) = download_folder() {
         process.env("XDG_DOWNLOAD_DIR", folder);
     }
@@ -334,6 +472,31 @@ fn run(mut launch: Launch, check: Option<Verification>, attach: impl FnOnce(u32)
         for name in ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "TMPDIR"] {
             process.env(name, dir.path());
         }
+    }
+    // Chromium puts a Unix socket under TMPDIR. Even a short runtime
+    // directory plus our random private name can exceed sun_path. Keep
+    // all temporary files in the leased directory, using a short spelling.
+    // Chromium rejects even read-only file handles under /run and the
+    // user's cache. TMPDIR can point at either. Give ordinary workers
+    // a private disk directory outside those trees. Private windows
+    // continue to keep all their files in the leased runtime directory.
+    let scratch = (launch.backend == Backend::Chromium && private.is_none())
+        .then(|| {
+            let mut scratch = tempfile::Builder::new();
+            scratch.prefix("olo-chromium-");
+            scratch.tempdir_in("/var/tmp").or_else(|_| scratch.tempdir_in("/tmp"))
+        })
+        .transpose()?;
+    if launch.backend == Backend::Chromium {
+        if launch.gpu.is_some() && !launch.modifiers.is_empty() {
+            for name in ["WAYLAND_DISPLAY", "__EGL_VENDOR_LIBRARY_FILENAMES", "__EGL_VENDOR_LIBRARY_DIRS"] {
+                if let Some(value) = std::env::var_os(name) {
+                    process.env(name, value);
+                }
+            }
+        }
+        let directory = private.as_ref().map(Private::path).or_else(|| scratch.as_ref().map(tempfile::TempDir::path)).unwrap();
+        process.current_dir(directory).env("TMPDIR", "/proc/self/cwd");
     }
     if outbox.state.lock().unwrap().closed {
         return Ok(());
@@ -344,15 +507,25 @@ fn run(mut launch: Launch, check: Option<Verification>, attach: impl FnOnce(u32)
         launch.memory_limit_mib = page_limit_mib;
         let lease = private.as_ref().map(Private::lease);
         wire::send(&parent, &serde_json::to_vec(&launch)?, lease.as_slice())?;
+        let event = outbox.ready(&parent)?;
+        *started = true;
+        if !deliver(event) {
+            return Ok(());
+        }
         exchange(&parent, outbox, deliver)
     });
     let _ = net::shutdown(&parent, Shutdown::Both);
-    outbox.finish();
-    let exit = child.wait()?;
-    if !exit.success() {
-        return Err(io::Error::other(format!("Ladybird stopped ({exit})")));
+    if *started {
+        outbox.finish();
+    } else if outbox.state.lock().unwrap().closed || result.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::InvalidData)) {
+        let _ = child.kill();
     }
-    result
+    let exit = child.wait()?;
+    drop(scratch);
+    if !exit.success() {
+        return Err(Failure::Exited(exit));
+    }
+    result.map_err(Failure::Other)
 }
 
 fn exchange(parent: &OwnedFd, outbox: &Arc<Outbox>, deliver: &mut dyn FnMut(Event) -> bool) -> io::Result<()> {
@@ -362,7 +535,7 @@ fn exchange(parent: &OwnedFd, outbox: &Arc<Outbox>, deliver: &mut dyn FnMut(Even
         'commands: while let Some(command) = pending.take() {
             if let Action::Theme(theme) = &command.action {
                 // A host is at most 270 ASCII bytes. Even escaped, 128
-                // fit a packet. Only the final theme changes the Hub.
+                // fit a packet. Only the final theme changes the engine.
                 for hosts in theme.exceptions.chunks(128) {
                     let packet = serde_json::json!({"type":"theme_sites", "hosts":hosts});
                     if wire::send(&sender, &Zeroizing::new(packet.to_string().into_bytes()), &[]).is_err() {
@@ -406,8 +579,98 @@ fn exchange(parent: &OwnedFd, outbox: &Arc<Outbox>, deliver: &mut dyn FnMut(Even
 }
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod test_invocation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_intel_desktop_filters_nvidias_driver_for_ladybird() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let name = "transport::tests::only_an_intel_desktop_filters_nvidias_driver_for_ladybird";
+        let run = test_invocation::Invocation { marker: "OLO_BROWSER_CHECK_GPU", test: name, args: &["--exact", name] };
+        if run.is_child() {
+            assert!(std::env::var_os("VK_DRIVER_FILES").is_none());
+            let disabled = std::env::var_os("VK_LOADER_DRIVERS_DISABLE").unwrap_or_default();
+            fs::write("disabled", disabled.as_encoded_bytes()).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for backend in [Backend::Ladybird, Backend::Chromium] {
+            let worker = root.join(backend.worker());
+            fs::create_dir_all(worker.parent().unwrap()).unwrap();
+            symlink(std::env::current_exe().unwrap(), worker).unwrap();
+        }
+        for (minor, vendor) in [(1, "0x8086"), (128, "0x8086"), (0, "0x10de"), (129, "0x1002")] {
+            let node = root.join(format!("sys/dev/char/226:{minor}/device"));
+            fs::create_dir_all(&node).unwrap();
+            fs::write(node.join("vendor"), format!("{vendor}\n")).unwrap();
+        }
+        let check = |backend, minor: Option<u32>, choice: &str, expected: &str| {
+            let gpu = minor.map(|n| rustix::fs::makedev(226, n));
+            let mut command = worker_command(backend, root, gpu, root, |name| (name == choice).then(|| "chosen".into()));
+            let child = run.prepare(&mut command).current_dir(root).output().unwrap();
+            assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            let report = root.join("disabled");
+            assert_eq!(fs::read_to_string(&report).unwrap(), expected, "{backend:?} {minor:?} {choice}");
+            fs::remove_file(report).unwrap();
+        };
+        for node in [Some(0), Some(129), Some(130), None] {
+            check(Backend::Ladybird, node, "", "");
+        }
+        check(Backend::Chromium, Some(1), "", "");
+        for choice in ["VK_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE", "__NV_PRIME_RENDER_OFFLOAD", "DRI_PRIME"] {
+            check(Backend::Ladybird, Some(1), choice, "");
+        }
+        check(Backend::Ladybird, Some(1), "", "nvidia_icd.*");
+        check(Backend::Ladybird, Some(128), "", "nvidia_icd.*");
+        let settings = root.join("etc/vulkan/loader_settings.d");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("vk_loader_settings.json"), "{}").unwrap();
+        check(Backend::Ladybird, Some(1), "", "");
+    }
+
+    #[test]
+    fn an_input_burst_cannot_leave_the_site_waiting_for_a_picker_or_passwords() {
+        let (local, peer) = wire::pair().unwrap();
+        let engine = Engine { outbox: Arc::default() };
+        let send = |action| engine.send(Command { id: None, view: 1, request: 72, action });
+        for _ in 0..CAPACITY {
+            send(Action::Back).unwrap();
+        }
+        assert_eq!(send(Action::Back).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        send(Action::Files { drop_at: None, handles: vec![], names: vec![] }).unwrap();
+        send(Action::Passwords { payload: Zeroizing::default() }).unwrap();
+        engine.outbox.finish();
+        let worker = thread::spawn(move || exchange(&local, &engine.outbox, &mut |_| true));
+        let mut data = vec![0; wire::LIMIT];
+        for _ in 0..CAPACITY {
+            wire::receive(&peer, &mut data).unwrap();
+        }
+        for answer in ["files", "passwords"] {
+            let (packet, _) = wire::receive(&peer, &mut data).unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(packet).unwrap();
+            assert_eq!(reply["type"], answer);
+            assert_eq!(reply["request"], 72);
+        }
+        drop(peer);
+        worker.join().unwrap().unwrap_err();
+    }
+
+    #[test]
+    fn closing_browser_interrupts_an_engine_that_has_not_announced_itself() {
+        let (socket, _held) = wire::pair().unwrap();
+        let engine = Engine { outbox: Arc::default() };
+        let pending = engine.outbox.clone();
+        let (done, reply) = std::sync::mpsc::channel();
+        thread::spawn(move || done.send(pending.ready(&socket).is_err()).unwrap());
+        drop(engine);
+        assert!(reply.recv_timeout(Duration::from_secs(3)).unwrap());
+    }
 
     #[test]
     fn one_bad_request_leaves_the_next_tab_connected() {

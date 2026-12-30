@@ -118,6 +118,29 @@ fn settings_path() -> std::path::PathBuf {
     olo_xdg::config_dir().join("logs.json")
 }
 
+/// The window on reload. A fresh launch still starts from the saved filters.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    source: Option<std::ffi::OsString>,
+    search: String,
+    live: bool,
+    before_context: Option<String>,
+    place: Place,
+}
+
+/// Use source line numbers so a time filter can drop rows while Logs
+/// restarts. A continuous selection takes one range, even for Select All.
+#[derive(Clone, Serialize, Deserialize)]
+struct Place {
+    selected: Vec<Range<usize>>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+    roving: bool,
+    top: Option<usize>,
+    offset: (f32, f32),
+    following: bool,
+}
+
 struct Logs {
     settings: Settings,
     lines: Vec<Line>,
@@ -187,6 +210,9 @@ struct Logs {
     /// What the lines are of: the journal, or a log file an app writes
     /// beside it (an Agent Screen's).
     source: Option<PathBuf>,
+    /// Reapply the selection as the reader delivers each batch, then
+    /// restore the scroll position once the list has all its rows.
+    restoring: Option<Place>,
     /// Bumped when the source changes: the reader of the one before stops,
     /// and what it sent is dropped.
     generation: Arc<AtomicU64>,
@@ -333,6 +359,20 @@ fn screen_log_labels(logs: &[ScreenLog]) -> Vec<(String, &PathBuf)> {
             if counts[&label] > 1 {
                 let relative = display_relative_log_path(&log.relative);
                 label.push_str(&format!(" ({relative})"));
+                // A file's own name can already include this suffix.
+                // Keep those names and number only the conflicting labels.
+                if counts.contains_key(&label) {
+                    let base = label;
+                    let mut number = 2;
+                    loop {
+                        label = format!("{base} · {number}");
+                        if !counts.contains_key(&label) {
+                            break;
+                        }
+                        number += 1;
+                    }
+                }
+                counts.insert(label.clone(), 1);
             }
             (label, &log.path)
         })
@@ -354,7 +394,7 @@ fn screen_logs_menu(logs: &[ScreenLog], source: Option<&std::path::Path>) -> Men
 fn screen_logs() -> Vec<ScreenLog> {
     #[cfg(test)]
     tests::hold_log_scan();
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from).join("olo-screens");
+    let dir = olo_xdg::screens_runtime_dir(&olo_xdg::runtime_dir());
     screen_logs_in(&dir)
 }
 
@@ -497,8 +537,8 @@ fn rgba(h: Hsla) -> [u8; 4] {
 
 /// `text` highlighted in the palette's colours (highlight.rs), on `base`,
 /// what `query`'s words find marked.
-fn highlighted(text: &str, font: &Font, base: Hsla, p: &Palette, query: &search::Query) -> Vec<TextRun> {
-    highlighted_as(text, &highlight::spans(text), font, base, p, query)
+fn highlighted(text: &str, timestamp_len: usize, font: &Font, base: Hsla, p: &Palette, query: &search::Query) -> Vec<TextRun> {
+    highlighted_as(text, &highlight::after_timestamp(text, timestamp_len), font, base, p, query)
 }
 
 /// [`highlighted`] with `text`'s highlighting worked out already.
@@ -515,7 +555,7 @@ fn highlighted_as(text: &str, kinds: &[(Range<usize>, highlight::Kind)], font: &
         Kind::Str => c(p.success),
         Kind::Number => c(mix(p.failure, p.keyboard_navigation, 0.5)),
         Kind::Path => c(mix(p.success, p.keyboard_navigation, 0.5)),
-        Kind::Type => c(mix(p.failure, p.tab_focused, 0.5)),
+        Kind::Type => c(olo_theme::readable(mix(p.failure, p.tab_focused, 0.5), bg, 4.5)),
         Kind::Bad => c(p.failure),
     };
     let spans: Vec<(Range<usize>, Hsla)> = kinds.iter().map(|(r, k)| (r.clone(), color(*k))).collect();
@@ -534,6 +574,10 @@ fn message_text(l: &Line) -> SharedString {
 
 fn clock_key() -> (&'static str, bool) {
     (olo_kit::words::current().code, olo_kit::clock::twenty_four_hour())
+}
+
+fn level_label() -> &'static str {
+    olo_kit::words::tr_keyed("Log Level", "Level")
 }
 
 /// Line `line` (of level `level`) into the rows `view` (in order) or out
@@ -646,6 +690,7 @@ impl Logs {
             loaded: false,
             failed: None,
             source,
+            restoring: None,
             generation: Arc::new(AtomicU64::new(0)),
             panel: None,
             screen_logs: (None, Vec::new()),
@@ -669,6 +714,7 @@ impl Logs {
     /// reader stopping).
     fn start(&mut self, cx: &mut Cx<Self>) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.restoring = None;
         self.lines.clear();
         // (Their messages' highlighting goes with them: kept by the
         // line's index, which a new source's lines take again.)
@@ -930,6 +976,7 @@ impl Logs {
     }
 
     fn query_changed(&mut self, cx: &mut Cx<Self>) {
+        self.restoring = None;
         self.before_context = None;
         self.query = Query::from_text(&self.settings.search);
         self.refilter(None, cx);
@@ -976,6 +1023,12 @@ impl Logs {
             let i = self.lines.len();
             self.lines.push(l);
             if self.query.matches(&self.lines[i], &self.now) {
+                if let Some(place) = &self.restoring {
+                    let n = place.selected.partition_point(|span| span.end <= i);
+                    if place.selected.get(n).is_some_and(|span| span.contains(&i)) {
+                        self.list.state_mut().selected.insert(self.view.len());
+                    }
+                }
                 self.view.push(i);
                 self.count(i);
             }
@@ -987,7 +1040,7 @@ impl Logs {
             cx.send(Msg::Midnight(self.now.day_end));
         }
         self.at_end = following;
-        if following && self.settings.live && !self.view.is_empty() {
+        if self.restoring.is_none() && following && self.settings.live && !self.view.is_empty() {
             self.list.scroll_to_end(cx);
         }
         cx.invalidate();
@@ -1064,29 +1117,82 @@ impl Logs {
         if self.detail_stale {
             return;
         }
-        let text = self
+        let (text, timestamp_len) = self
             .selected
             .and_then(|i| self.lines.get(i))
             .map(|l| {
-                let pid = if l.pid != 0 { format!(" (process {})", l.pid) } else { String::new() };
+                let program = if l.pid != 0 { olo_kit::tr!("{} ({})", l.program, olo_kit::tr!("Process {}", l.pid)) } else { l.program.to_string() };
                 let when = model::display_time(l.time, None);
-                format!("{when} · {}{pid} · {}\n\n{}", l.program, l.level.name(), l.message)
+                (format!("{when} · {program} · {}\n\n{}", olo_kit::words::tr(l.level.name()), l.message), when.len())
             })
             .unwrap_or_default();
         let p = theme::palette();
         let words = self.query.words.clone();
         self.detail.update(cx, |d, cx| {
-            let runs = (!text.is_empty()).then(|| highlighted(&text, &d.font(), c(p.document_text), &p, &words));
+            let runs = (!text.is_empty()).then(|| highlighted(&text, timestamp_len, &d.font(), c(p.document_text), &p, &words));
             d.set_text(text, runs, cx);
         });
     }
 
     /// The list's selection changed.
     fn selection_changed(&mut self, cx: &mut Cx<Self>) {
+        self.restoring = None;
         self.sel_gen.set(self.sel_gen.get() + 1);
         let line = self.list.state().single().and_then(|r| self.view.get(r).copied());
         self.selected = line;
         self.show_detail(cx);
+        cx.invalidate();
+    }
+
+    fn place(&self) -> Place {
+        let state = self.list.state();
+        let line = |row: usize| self.view.get(row).copied();
+        let mut selected = Vec::<Range<usize>>::new();
+        let mut next = None;
+        for &row in &state.selected {
+            let Some(i) = line(row) else { continue };
+            if next == Some(row)
+                && let Some(span) = selected.last_mut()
+            {
+                span.end = i + 1;
+            } else {
+                selected.push(i..i + 1);
+            }
+            next = Some(row + 1);
+        }
+        let at = self.list.scroll().offset();
+        let offset = (f32::from(at.x), f32::from(at.y));
+        Place {
+            selected,
+            anchor: state.anchor.and_then(line),
+            cursor: state.cursor.and_then(line),
+            roving: state.roving,
+            top: line((-offset.1 / m::LIST_ROW) as usize),
+            offset,
+            following: self.settings.live && self.list.at_end(),
+        }
+    }
+
+    fn loaded(&mut self, cx: &mut Cx<Self>) {
+        self.loaded = true;
+        self.at_end = true;
+        if let Some(place) = self.restoring.take() {
+            let row = |i| self.view.binary_search(&i).ok();
+            {
+                let mut state = self.list.state_mut();
+                state.anchor = place.anchor.and_then(row).or_else(|| state.single());
+                state.cursor = place.cursor.and_then(row).or(state.anchor);
+                state.roving = place.roving && state.cursor.is_some();
+            }
+            self.selection_changed(cx);
+            let (x, y) = place.offset;
+            let y = place.top.map_or(y, |i| y % m::LIST_ROW - self.view.partition_point(|&l| l < i) as f32 * m::LIST_ROW);
+            self.list.scroll().set_offset_once_laid_out(cx, olo_kit::point(px(x), px(y)));
+            self.at_end = place.following;
+        }
+        if self.at_end && !self.view.is_empty() {
+            self.list.scroll_to_end(cx);
+        }
         cx.invalidate();
     }
 
@@ -1218,13 +1324,11 @@ impl Logs {
         for (name, n) in names {
             program = program.value(name.to_string(), name.to_string(), Some(*n));
         }
-        // ("Level" and "Time" are English in every language: the catalogs' are a sound's
-        // level and a clock's time.)
-        let mut level = Facet::new("level", "Level").any(tr(LEVELS[1].1));
+        let mut level = Facet::new("level", level_label()).any(tr(LEVELS[1].1));
         for ((_, label), code) in LEVELS.iter().zip(LEVEL_CODES) {
             level = level.value(code, tr(label), None);
         }
-        let mut time = Facet::new("since", "Time").any(tr("Since Startup"));
+        let mut time = Facet::new("since", tr("Time")).any(tr("Since Startup"));
         for (since, label) in TIMES {
             time = time.value(since.code(), tr(label), None);
         }
@@ -1269,18 +1373,18 @@ impl Logs {
 
     /// What the bar under the list says: the counts, and how it's going.
     fn status(&self) -> String {
-        let n = self.view.len();
-        let mut status = format!("{n} {}", if n == 1 { "line" } else { "lines" });
+        use olo_kit::words::{grouped_count, tr};
+        let mut status = grouped_count(self.view.len() as u64, "1 line", "{n} lines");
         if self.warnings > 0 {
-            status += &format!(", {} {}", self.warnings, if self.warnings == 1 { "warning" } else { "warnings" });
+            status = olo_kit::tr!("{}, {}", status, grouped_count(self.warnings as u64, "1 warning", "{n} warnings"));
         }
         if self.errors > 0 {
-            status += &format!(", {} {}", self.errors, if self.errors == 1 { "error" } else { "errors" });
+            status = olo_kit::tr!("{}, {}", status, grouped_count(self.errors as u64, "1 error", "{n} errors"));
         }
         if !self.loaded && self.failed.is_none() {
-            status += if self.source.is_some() { " (reading…)" } else { " (reading the journal…)" };
+            status = olo_kit::tr!("{} ({})", status, if self.source.is_some() { tr("Reading…") } else { tr("Reading the journal…") });
         } else if self.filter.is_some() {
-            status += " (finding…)";
+            status = olo_kit::tr!("{} ({})", status, tr("Searching…"));
         }
         if self.before_context.is_some() {
             status = olo_kit::tr!("All lines around the selected one. {}", status);
@@ -1297,7 +1401,11 @@ impl Logs {
         // A live file can stay open past midnight without a filter change.
         let today = olo_kit::when::local_day(olo_kit::when::now());
         let format = clock_key();
-        let columns = vec![Column::new("Time", 194.0), Column::new("Program", 132.0), Column::new("Level", 70.0), Column::new("Message", MESSAGE_LEAST)];
+        let level_width = LEVELS.iter().map(|(level, _)| {
+            let text = olo_kit::words::tr(level.name());
+            f32::from(style::text_width(text, style::PLAIN_SIZE, style::ui_font(FontWeight::NORMAL))).ceil() + 2.0 * m::CELL_INSET + 1.0
+        }).fold(70.0, f32::max);
+        let columns = vec![Column::new("Time", 194.0), Column::new("Program", 132.0), Column::new(SharedString::new(level_label()), level_width).fits_title(), Column::new("Message", MESSAGE_LEAST)];
         let empty = match (self.loaded, &self.source) {
             (true, _) => "No lines match.",
             (false, None) => "Reading the journal…",
@@ -1310,7 +1418,7 @@ impl Logs {
             let text: SharedString = match cell.column {
                 0 => model::display_time(l.time, Some(today)).into(),
                 1 => SharedString::new(l.program.clone()),
-                2 => SharedString::new_static(l.level.name()),
+                2 => SharedString::new_static(olo_kit::words::tr(l.level.name())),
                 _ => message_text(l),
             };
             let p = theme::palette();
@@ -1368,9 +1476,10 @@ impl Logs {
 
 /// The window's title for what it reads.
 fn title_of(source: Option<&std::path::Path>) -> String {
+    let title = olo_kit::words::tr(TITLE);
     match source {
-        Some(path) => format!("{} — {TITLE}", path.file_name().map(olo_kit::files::display_basename).unwrap_or_default()),
-        None => TITLE.into(),
+        Some(path) => olo_kit::tr!("{} · {}", path.file_name().map(olo_kit::files::display_basename).unwrap_or_default(), title),
+        None => title.into(),
     }
 }
 
@@ -1406,14 +1515,7 @@ impl View for Logs {
                 }
                 match update {
                     Update::Lines { new, more } => self.take(new, more, cx),
-                    Update::Loaded => {
-                        self.loaded = true;
-                        self.at_end = true;
-                        if !self.view.is_empty() {
-                            self.list.scroll_to_end(cx);
-                        }
-                        cx.invalidate();
-                    }
+                    Update::Loaded => self.loaded(cx),
                     Update::Failed(why) => {
                         self.failed = Some(why);
                         cx.invalidate();
@@ -1493,14 +1595,25 @@ impl View for Logs {
         self.store();
     }
 
-    fn save_state(&mut self, _: &mut Cx<Self>) -> Option<String> {
+    fn save_state(&mut self, cx: &mut Cx<Self>) -> Option<String> {
         self.store();
-        Some(String::new())
+        serde_json::to_string(&Saved {
+            source: self.source.clone().map(Into::into),
+            search: self.search.read(cx).text(cx).to_owned(),
+            live: self.settings.live,
+            before_context: self.before_context.clone(),
+            place: self.restoring.clone().unwrap_or_else(|| self.place()),
+        })
+        .ok()
     }
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
         let detail_shown = f32::from(cx.viewport_size().height) >= DETAIL_ROOM;
-        if self.detail_clock != clock_key() || (self.detail_stale && detail_shown) {
+        let clock = clock_key();
+        if self.detail_clock.0 != clock.0 {
+            cx.set_window_title(self.title());
+        }
+        if self.detail_clock != clock || (self.detail_stale && detail_shown) {
             self.show_detail(cx);
         }
         let bar = MenuBar::of(self, cx, |v, cx| v.menus(cx));
@@ -1558,9 +1671,15 @@ fn window_args<A: AsRef<std::ffi::OsStr>>(args: &[A], cwd: Option<&std::path::Pa
     }
     let file = file.map(|f| {
         let f = cwd.map_or_else(|| f.clone(), |c| c.join(&f));
-        std::path::absolute(&f).unwrap_or(f)
+        log_path(&f)
     });
     (query, file)
+}
+
+/// After the working directory is removed, getcwd fails but a name
+/// such as ../app.log can still be read through the process's directory.
+fn log_path(path: &std::path::Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| std::path::Path::new("/proc/self/cwd").join(path))
 }
 
 /// `--print`: the query's lines on standard output, for agents and
@@ -1606,13 +1725,7 @@ fn print_with(args: &[std::ffi::OsString], out: impl std::io::Write, wake: reade
     // A name given from the folder it's run in is followed from there:
     // the watch can't watch a relative name's folder, so a link named so
     // went unheard when pointed at another file. (A link stays a link.)
-    let file = match file.map(|f| std::path::absolute(&f).map_err(|e| (f, e))).transpose() {
-        Ok(file) => file,
-        Err((f, e)) => {
-            eprintln!("olo-logs: {}", olo_kit::tr!("“{}” couldn't be read: {}", style::one_line(&f.display().to_string()), e));
-            return 1;
-        }
-    };
+    let file = file.as_deref().map(log_path);
     let now = Now::get();
     let q = Query::from_text(&text);
     // (Nothing from before what is asked for is read: `--since 10m` of a
@@ -1891,6 +2004,24 @@ fn iso_time(micros: u64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, (micros / 1000) % 1000)
 }
 
+fn open_logs(mut settings: Settings, mut source: Option<PathBuf>, restored: Option<String>) -> WindowHandle<Logs> {
+    let saved = restored.and_then(|s| serde_json::from_str::<Saved>(&s).ok()).map(|saved| {
+        source = saved.source.map(Into::into);
+        settings.search = saved.search;
+        settings.live = saved.live;
+        (saved.before_context, saved.place)
+    });
+    let title = title_of(source.as_deref());
+    olo_kit::open_window(WindowOptions::new(title, 820.0, 520.0).min_size(MIN_WIDTH, MIN_HEIGHT).keep_size("main"), move |cx| {
+        let mut logs = Logs::new(settings, source, cx);
+        if let Some((before, place)) = saved {
+            logs.before_context = before;
+            logs.restoring = Some(place);
+        }
+        logs
+    })
+}
+
 fn main() {
     olo_crash::install();
     // A session or install from before the rename (Tabula) carries on.
@@ -1905,7 +2036,9 @@ fn main() {
     // UTF-8 can't be, so this process opens it beside that copy, which
     // goes on taking launches (as a copy of its own asked for does).
     let text: Option<Vec<String>> = args.iter().map(|a| a.to_str().map(str::to_owned)).collect();
-    if text.is_some_and(|args| instance::forward(APP_ID, &args)) {
+    // A copy already running cannot resolve a path from our deleted folder.
+    let cwd = std::env::current_dir().ok();
+    if cwd.is_some() && text.is_some_and(|args| instance::forward(APP_ID, &args)) {
         return;
     }
     olo_kit::run(APP_ID, move |app| {
@@ -1918,12 +2051,11 @@ fn main() {
         // A search's words are for now; its filters stay.
         settings.search = search::filters_only(&settings.search, model::KEYS);
         // A log file named on the command line, else the journal.
-        let (query, source) = window_args(&args, std::env::current_dir().ok().as_deref());
+        let (query, source) = window_args(&args, cwd.as_deref());
         if let Some(q) = query {
             settings.search = q;
         }
-        let title = title_of(source.as_deref());
-        let window = olo_kit::open_window(WindowOptions::new(title, 820.0, 520.0).min_size(MIN_WIDTH, MIN_HEIGHT).keep_size("main"), move |cx| Logs::new(settings, source, cx));
+        let window = open_logs(settings, source, olo_kit::restored_state());
         // Launched again: the window comes forward, with the search and
         // the log asked for.
         olo_kit::message_handler(app, move |message, _| {
@@ -1934,6 +2066,10 @@ fn main() {
         });
     });
 }
+
+#[cfg(test)]
+#[path = "../../../tools/dev/test_dir.rs"]
+mod test_dir;
 
 #[cfg(test)]
 #[path = "../../../tools/dev/test_language.rs"]
@@ -1953,29 +2089,78 @@ mod tests {
     }
 
     #[test]
+    fn reload_keeps_the_open_log_search_selection_and_scroll() {
+        use super::{Logs, Settings};
+        use olo_kit::lint::{self, drawn, until_drawn};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        if lint::own_program_with("tests::reload_keeps_the_open_log_search_selection_and_scroll", |cmd| {
+            cmd.current_dir(dir.path()).env("HOME", dir.path()).env("XDG_CONFIG_HOME", dir.path()).env("XDG_RUNTIME_DIR", dir.path());
+        })
+        .is_some()
+        {
+            return;
+        }
+        let _lint = lint::Lint::new();
+        let source = dir.path().join(std::ffi::OsStr::from_bytes(b"screen-\xff.log"));
+        let lines: String = (0..120).map(|i| format!("found {i}\nomitted {i}\n")).collect();
+        std::fs::write(&source, lines).unwrap();
+        let search = "since:all found";
+        let settings = Settings { search: search.into(), live: false, ..Default::default() };
+        let window = super::open_logs(settings, Some(source.clone()), None);
+        until_drawn(&window, "the log", |logs, _| logs.loaded || logs.failed.is_some());
+        drawn(&window, |cx| {
+            cx.update_main_view::<Logs, _>(|logs, cx| {
+                assert_eq!(logs.view.len(), 120);
+                logs.list.state_mut().select(29);
+                logs.list.state_mut().selected.insert(31);
+                logs.selection_changed(cx);
+                logs.list.scroll().set_offset_once_laid_out(cx, olo_kit::point(super::px(0.), super::px(-405.)));
+            })
+            .unwrap()
+        });
+        lint::settle(&window);
+        let saved = drawn(&window, |cx| cx.save_state());
+        window.close();
+        // The original launch named a different file and had no query.
+        let old = dir.path().join("original.log");
+        std::fs::write(&old, "another log\n").unwrap();
+        let next = super::open_logs(Settings::default(), Some(old), saved);
+        until_drawn(&next, "the restored log", |logs, _| logs.loaded || logs.failed.is_some());
+        lint::settle(&next);
+        let (path, query, live, rows, scroll) = drawn(&next, |cx| {
+            cx.update_main_view::<Logs, _>(|logs, cx| {
+                (logs.source.clone(), logs.search.read(cx).text(cx).to_owned(), logs.settings.live, logs.selected_text(), f32::from(logs.list.scroll().offset().y))
+            })
+            .unwrap()
+        });
+        next.close();
+        assert_eq!(path, Some(source));
+        assert_eq!(query, search);
+        assert!(!live);
+        assert_eq!(rows.lines().count(), 2);
+        assert!(rows.contains("found 29") && rows.contains("found 31"));
+        assert_eq!(scroll, -405.);
+    }
+
+    #[test]
+    fn print_reads_a_relative_log_from_a_deleted_folder() {
+        let Some(dir) = run_alone(("app.log", "one line\n"), &[]) else { return };
+        let gone = dir.join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(gone).unwrap();
+        let args = ["--print", "--file", "../app.log"].map(std::ffi::OsString::from);
+        let mut out = Vec::new();
+        assert_eq!(super::print_with(&args, &mut out, super::reader::Wake::default()), 0);
+        assert!(String::from_utf8(out).unwrap().contains("one line"));
+    }
+
+    #[test]
     fn recorder_fix1_log_discovery_leaves_the_window_looper_free() {
         use std::time::Duration;
-        const CHILD: &str = "OLO_LOGS_SCAN_TEST_DIR";
-        let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path().canonicalize().unwrap();
-            let log = root.join("source.log");
-            std::fs::write(&log, "hello\n").unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::recorder_fix1_log_discovery_leaves_the_window_looper_free", "--nocapture"])
-                .current_dir(&root)
-                .env(CHILD, &root)
-                .env("XDG_RUNTIME_DIR", &root)
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("OLO_LANGUAGE", "en")
-                .output()
-                .unwrap();
-            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&output.stderr));
-            return;
-        };
-        assert_eq!(std::env::current_dir().unwrap(), root);
-        assert_eq!(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), Some(root.as_os_str()));
-        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(root.join("config").as_os_str()));
+        let Some(root) = run_alone(("source.log", "hello\n"), &[]) else { return };
         let _lint = olo_kit::lint::Lint::new();
         let (entered, scans) = mpsc::channel();
         SCAN_GATE.set((entered, Mutex::new(false), Condvar::new())).unwrap();
@@ -2022,7 +2207,11 @@ mod tests {
             let runtime = directory.path().join("olo-screens");
             let files = [
                 ("qa (logs/qa.log)", "logs/qa.log"),
-                ("qa (qa.log)", "qa.log"),
+                // Other log names can spell both the path suffix and
+                // the first number added to tell it apart.
+                ("qa (qa.log) · 3", "qa.log"),
+                ("qa (qa.log)", "logs/qa (qa.log).log"),
+                ("qa (qa.log) · 2", "logs/qa (qa.log) · 2.log"),
                 ("qa · chrome", "logs/programs/qa/chrome.log"),
                 ("qa · Recorder (logs/recorders/qa.log)", "logs/recorders/qa.log"),
                 ("qa · Recorder (logs/programs/qa/Recorder.log)", "logs/programs/qa/Recorder.log"),
@@ -2093,31 +2282,7 @@ mod tests {
     #[test]
     fn recorder_fix2_multiline_program_filters_paint_and_match() {
         use std::time::{Duration, Instant};
-        const CHILD: &str = "OLO_LOGS_PROGRAM_FIXTURE";
-        let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path().canonicalize().unwrap();
-            let program_dir = root.join("olo-screens/logs/programs/qa");
-            std::fs::create_dir_all(&program_dir).unwrap();
-            std::fs::write(program_dir.join("foo\nbar.log"), "test log contents\n").unwrap();
-            olo_kit::lint::own_program_with("tests::recorder_fix2_multiline_program_filters_paint_and_match", |command| {
-                command
-                    .current_dir(&root)
-                    .env(CHILD, &root)
-                    .env("HOME", &root)
-                    .env("XDG_RUNTIME_DIR", &root)
-                    .env("XDG_CONFIG_HOME", root.join("config"))
-                    .env("OLO_LANGUAGE", "en")
-                    .env_remove("WAYLAND_DISPLAY")
-                    .env_remove("WAYLAND_SOCKET")
-                    .env_remove("OLO_SOCKET");
-            })
-            .unwrap();
-            return;
-        };
-        assert_eq!(std::env::current_dir().unwrap(), root);
-        assert_eq!(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), Some(root.as_os_str()));
-        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(root.join("config").as_os_str()));
+        let Some(root) = run_alone(("olo-screens/logs/programs/qa/foo\nbar.log", "test log contents\n"), &[]) else { return };
         let _lint = olo_kit::lint::Lint::new();
         let path = root.join("olo-screens/logs/programs/qa/foo\nbar.log");
         let window =
@@ -2182,6 +2347,53 @@ mod tests {
         });
     }
 
+    /// A test runner can inherit another test's language marker. Each
+    /// log still needs its own clock, even when one runner runs both.
+    #[test]
+    fn an_inherited_language_marker_cannot_change_a_logs_time_zone() {
+        use std::process::{Command, Stdio};
+        const NEW_YORK: &str = "tests::days_the_clocks_change_on_begin_and_end_at_their_midnights";
+        const UTC: &str = "tests::local_panels_print_keeps_the_same_bytes_after_a_language_change";
+        let dir = crate::test_dir::new("log-clock-");
+        let pid = std::process::id();
+        for (marker, both) in [(format!("0/{NEW_YORK}"), false), (format!("{pid}/{UTC}"), false), (format!("{pid}/{NEW_YORK}"), true)] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", NEW_YORK, "--nocapture"]);
+            if both {
+                cmd.arg(UTC);
+            }
+            let child = cmd
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("TMPDIR", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .env("OLO_TEST_LANGUAGE_CHILD", &marker)
+                .env("TZ", "UTC")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = Vec::new();
+            let result = olo_kit::lint::follow(child, olo_kit::lint::HANG_GUARD, |line| lines.push(line.to_owned())).unwrap();
+            let expected = if both { "test result: ok. 2 passed;" } else { "test result: ok. 1 passed;" };
+            assert!(result.status.success() && lines.iter().any(|line| line.starts_with(expected)), "{marker}: {lines:?} {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_type_in_a_log_message_is_legible_on_the_page() {
+        let font = super::style::ui_font(super::FontWeight::NORMAL);
+        for look in olo_theme::looks::THEMES {
+            for mode in [olo_theme::ThemeMode::Light, olo_theme::ThemeMode::Dark] {
+                let p = olo_theme::looks::palette(look.id, mode);
+                let runs = super::highlighted("TemporaryFailure(5ms)", 0, &font, super::c(p.document_text), &p, &Default::default());
+                let ink = super::rgba(runs[0].color);
+                let ratio = olo_theme::contrast(ink, p.document_background);
+                assert!(ratio >= 4.5, "{} {mode:?} type name reads at {ratio:.2} to 1", look.id);
+            }
+        }
+    }
+
     #[test]
     fn local_panels_logs_keep_milliseconds_on_short_and_long_days() {
         crate::test_language::in_zone("de", "America/New_York", || {
@@ -2193,6 +2405,18 @@ mod tests {
             assert_eq!(stamp(1_773_030_600, 1_772_946_000), "9. März, 12:30:00.007 AM");
             olo_kit::words::set("ja");
             assert_eq!(stamp(1_793_595_540, 1_793_595_600), "11月1日 午後11:59:00.007");
+            let when = super::model::display_time(1_793_595_540_007_000, None);
+            let detail = format!("{when} · olo-pool · Info\n\n12ms");
+            // Starting the desktop theme here would also restore the
+            // process's startup language halfway through this test.
+            let p = super::Palette::light();
+            let base = super::c(p.document_text);
+            let font = super::style::ui_font(super::FontWeight::NORMAL);
+            let runs = super::highlighted(&detail, when.len(), &font, base, &p, &Default::default());
+            assert!(when.contains("午後11:59:00.007"));
+            assert_eq!(runs[0].len, when.len(), "the entire timestamp uses the number colour");
+            assert_ne!(runs[0].color, base);
+            assert_eq!(runs[0].color, runs.last().unwrap().color);
             olo_kit::clock::set_twenty_four_hour(true);
             assert_eq!(stamp(1_793_595_540, 1_793_595_600), "11月1日 23:59:00.007");
             assert_eq!(super::model::display_time(1_793_595_540_007_000, None), "2026年11月1日 23:59:00.007");
@@ -2542,7 +2766,7 @@ mod tests {
     /// process of its own, whose folder it changes.
     #[test]
     fn print_follows_a_link_named_from_the_folder_it_runs_in() {
-        let Some(dir) = run_alone("OLO_LOGS_TEST_RELATIVE", "print_follows_a_link_named_from_the_folder_it_runs_in", ("a.log", "from a\n"), &[]) else { return };
+        let Some(dir) = run_alone(("a.log", "from a\n"), &[]) else { return };
         std::env::set_current_dir(&dir).unwrap();
         std::fs::write("b.log", "from b\n").unwrap();
         std::os::unix::fs::symlink("a.log", "app.log").unwrap();
@@ -2738,7 +2962,7 @@ mod tests {
         use std::{sync::atomic::Ordering::SeqCst, time::Duration};
         const GUARD: Duration = Duration::from_secs(75);
         const HOUR: u64 = 3_600_000_000;
-        let Some(dir) = run_alone("OLO_LOGS_TEST_KEEPS_UP", "the_window_keeps_up_with_its_lines_and_the_day", ("agent.log", ""), &[]) else { return };
+        let Some(dir) = run_alone(("agent.log", ""), &[]) else { return };
         let _lint = olo_kit::lint::Lint::new();
         let log = dir.join("agent.log");
         let real = Now::get();
@@ -3075,35 +3299,41 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The folder of a test that opens a window, run alone in a process
-    /// of its own: in its own process (`case` unset), the test makes it
-    /// (with `log`, its name and text, a folder for the settings Logs
-    /// keeps, which `XDG_CONFIG_HOME` names, and a mark), runs itself
-    /// again there with `env` too, and is given None; in that process, the
-    /// folder, checked first. Where `case` names a folder it didn't make
-    /// (set by chance), it fails, nothing touched.
-    fn run_alone(case: &str, test: &str, log: (&str, &str), env: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+    /// Only the test's child changes directory or opens Logs. Keep its
+    /// settings, runtime sockets and source log in the same private folder.
+    fn run_alone(log: (&str, &str), env: &[(&str, &str)]) -> Option<std::path::PathBuf> {
         const MARK: &str = "olo-logs-test";
-        if let Some(dir) = std::env::var_os(case).map(std::path::PathBuf::from) {
-            let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
-            let ours = std::fs::read_to_string(dir.join(MARK)).is_ok_and(|m| m == test) && config == Some(dir.join("config")) && std::fs::read_to_string(dir.join(log.0)).is_ok_and(|t| t == log.1);
-            assert!(ours, "{case} names {dir:?}, which this test didn't make");
-            return Some(dir);
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        let mut folder = None;
+        if olo_kit::lint::own_program_with(test, |child| {
+            let root = folder.insert(crate::test_dir::new("logs-")).path();
+            let path = root.join(log.0);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, log.1).unwrap();
+            std::fs::create_dir(root.join("config")).unwrap();
+            std::fs::write(root.join(MARK), test).unwrap();
+            child
+                .env_clear()
+                .current_dir(root)
+                .env("HOME", root)
+                .env("TMPDIR", root)
+                .env("XDG_RUNTIME_DIR", root)
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("OLO_LANGUAGE", "en")
+                .envs(["OLO_DATA", "CARGO_MANIFEST_DIR"].into_iter().filter_map(|key| Some((key, std::env::var_os(key)?))))
+                .envs(env.iter().copied());
+        })
+        .is_some()
+        {
+            return None;
         }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(log.0), log.1).unwrap();
-        std::fs::create_dir(dir.path().join("config")).unwrap();
-        std::fs::write(dir.path().join(MARK), test).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("tests::{test}"), "--nocapture", "--test-threads", "1"])
-            .env(case, dir.path())
-            .env("XDG_CONFIG_HOME", dir.path().join("config"))
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && said.contains("1 passed"), "{test}: {said}");
-        None
+        let root = std::env::current_dir().unwrap();
+        assert_eq!(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), Some(root.as_os_str()));
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(root.join("config").as_os_str()));
+        assert_eq!(std::fs::read_to_string(root.join(MARK)).unwrap(), test);
+        assert_eq!(std::fs::read_to_string(root.join(log.0)).unwrap(), log.1);
+        Some(root)
     }
 
     /// More text for a line in the window (a backtrace's frame, a log's last
@@ -3123,7 +3353,7 @@ mod tests {
     #[test]
     fn a_continuation_moves_its_row_into_or_out_of_a_search() {
         use super::{Level, Line, Msg, Update, View as _};
-        let Some(dir) = run_alone("OLO_LOGS_TEST_CONTINUATION_SEARCH", "a_continuation_moves_its_row_into_or_out_of_a_search", ("agent.log", ""), &[]) else { return };
+        let Some(dir) = run_alone(("agent.log", ""), &[]) else { return };
         let _lint = olo_kit::lint::Lint::new();
         let log = dir.join("agent.log");
         let line = |message: &&str| Line { time: 1, program: "agent".into(), pid: 0, level: Level::Warning, message: (*message).into(), olo: true, boot: [0; 16] };
@@ -3212,24 +3442,34 @@ mod tests {
     /// its own for the settings Logs keeps.
     #[test]
     fn the_bar_reads_in_german() {
-        use std::time::{Duration, Instant};
+        use olo_kit::lint;
         let log = ("olo-pool.log", "2026-12-09T10:00:00Z  INFO olo: ready\n2026-12-09T10:00:01Z  WARN olo: an account paused\n");
-        let Some(dir) = run_alone("OLO_LOGS_TEST_BAR_IN_GERMAN", "the_bar_reads_in_german", log, &[("OLO_LANGUAGE", "de")]) else { return };
+        let Some(dir) = run_alone(log, &[("OLO_LANGUAGE", "de")]) else { return };
         let _lint = olo_kit::lint::Lint::new();
         assert_eq!(olo_kit::words::tr("Program"), "Programm", "not in German: no German catalog in Olo's data?");
         let log = dir.join("olo-pool.log");
-        let window = olo_kit::open_window(super::WindowOptions::new("Logs", 1100.0, 520.0), move |cx| super::Logs::new(super::Settings::default(), Some(log), cx));
-        // (The bar as an agent reads it: each filter's name, and what it says.)
-        let until = Instant::now() + Duration::from_secs(20);
-        let bar = loop {
-            let bar: Vec<(String, String)> = olo_kit::lint::nodes(&window).into_iter().filter(|n| n.role == "ComboBox").map(|n| (n.name.unwrap_or_default(), n.value.unwrap_or_default())).collect();
-            if bar.len() >= 3 || Instant::now() > until {
-                break bar;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        for (name, says) in [("Programm", "Programm: Olo-Programme"), ("Level", "Level: Info und höher"), ("Time", "Time: Seit dem Start")] {
-            assert!(bar.iter().any(|(n, v)| n == name && v == says), "“{says}” isn't in the bar: {bar:?}");
+        let settings = super::Settings { search: "olo".into(), ..Default::default() };
+        let window = olo_kit::open_window(super::WindowOptions::new("Logs", 1100.0, 520.0), move |cx| super::Logs::new(settings, Some(log), cx));
+        lint::until_drawn(&window, "the two lines", |logs, _| logs.loaded && logs.filter.is_none());
+        let nodes = lint::nodes(&window);
+        for (name, says) in [("Programm", "Programm: Olo-Programme"), ("Stufe", "Stufe: Info und höher"), ("Zeit", "Zeit: Seit dem Start")] {
+            assert!(nodes.iter().any(|n| n.role == "ComboBox" && n.name.as_deref() == Some(name) && n.value.as_deref() == Some(says)), "missing “{says}”");
         }
+        assert!(nodes.iter().any(|n| n.role == "Button" && n.name.as_deref() == Some("Suche leeren")), "missing the search field’s clear button");
+        let clear = nodes.iter().find(|n| n.role == "Button" && n.name.as_deref() == Some("Leeren")).unwrap();
+        let needed = lint::drawn(&window, |_| {
+            f32::from(super::style::text_width("Leeren", super::style::PLAIN_SIZE, super::style::ui_font(super::FontWeight::NORMAL))) + 2.0 * super::m::TEXT_INSET
+        });
+        assert!(clear.width >= needed, "the filter bar has {} points for Leeren, which needs {needed}", clear.width);
+        assert!(nodes.iter().any(|n| n.name.as_deref() == Some("2 Zeilen, 1 Warnung")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        window.update(move |logs, cx| {
+            logs.list.state_mut().select(1);
+            logs.selection_changed(cx);
+            let _ = tx.send((logs.title(), logs.detail.read(cx).text().to_owned()));
+        });
+        let (title, detail) = rx.recv_timeout(lint::DRAWN_GUARD).unwrap();
+        assert!(title.contains("olo-pool.log") && title.ends_with("Protokollanzeige"), "{title}");
+        assert!(detail.contains("Warnung") && detail.ends_with("an account paused"), "{detail}");
     }
 }

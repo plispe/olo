@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::UserIdentity;
 
+#[path = "home_take.rs"]
+pub mod home_take;
 #[path = "home_upload.rs"]
 pub mod home_upload;
 
@@ -69,6 +71,9 @@ pub enum FileAsk {
     Put {
         tree_id: String,
         handle: String,
+        /// Refused where the agent of that name is another by now. (An older app says none.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
         name: String,
         size: u64,
         /// The app says [`TAKEN`] on a line once it has the file's path ([`FileAnswer::confirm`]):
@@ -109,6 +114,11 @@ pub enum FileAsk {
     /// An operator's batch upload into a directory in home. After the first
     /// FileAnswer, the stream uses [home_upload]'s frames and raw file data.
     HomePut { dir: String },
+    /// A person's download of items in home to the desktop: after the first answer the
+    /// stream uses [home_take]'s frames and raw file data. Each item is found in home as
+    /// it is read, never through a link, and nothing outside home is read. A person's
+    /// alone, as `HomeGet` is.
+    HomeTake {},
 }
 
 /// What the app says on a put's stream once it has the file's path.

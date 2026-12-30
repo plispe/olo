@@ -47,8 +47,8 @@ pub struct WindowOptions {
     pub dialog: Option<olo_interface::Dialog>,
     /// Never resized (an alert).
     pub fixed: bool,
-    /// Covers this output while the session is locked (`lock_session`).
-    pub lock_output: Option<String>,
+    /// The arrival number from `display_arrivals` for this lock window.
+    pub lock_output: Option<u64>,
     /// Belongs to the app's window that has the keyboard (a chat's Info
     /// over its chat): opens over it, never a tab beside it.
     pub child: bool,
@@ -72,6 +72,9 @@ pub struct WindowOptions {
     /// Opens at the size the window of this name was last left at, `size`
     /// the first time (`kept`): an app's main window, a document's.
     pub keep_size: Option<SharedString>,
+    /// Reopen a floating panel at the position kept for its size key
+    /// on this desktop (see [`Self::keep_frame`]).
+    pub keep_position: bool,
     /// What it shows needs this height: in a window less tall (on a short
     /// screen) it's laid out at it all the same and scrolls (the window's
     /// `Frame` does it; a panel needn't).
@@ -110,6 +113,7 @@ impl WindowOptions {
             restore_key: None,
             fullscreen: false,
             keep_size: None,
+            keep_position: false,
             content_height: None,
             fit_content: false,
             raise_group: None,
@@ -229,6 +233,14 @@ impl WindowOptions {
         self
     }
 
+    /// Keep the size as with [`Self::keep_size`]. For a floating panel,
+    /// also ask app_server to remember its position on this desktop.
+    /// Use a stable name without spaces, up to 128 bytes.
+    pub fn keep_frame(mut self, name: impl Into<SharedString>) -> Self {
+        self.keep_position = true;
+        self.keep_size(name)
+    }
+
     pub fn max_size(mut self, width: f32, height: f32) -> Self {
         self.max_size = Some((width, height));
         self
@@ -292,6 +304,14 @@ impl WindowOptions {
 }
 
 impl WindowOptions {
+    fn position_tag(&self) -> Option<String> {
+        let name = self.keep_size.as_ref()?.as_str();
+        if !self.keep_position || !self.floating || self.under_pointer || self.child || self.dialog.is_some() || self.foreign_parent.is_some() {
+            return None;
+        }
+        (!name.is_empty() && name.len() <= 128 && !name.contains(char::is_whitespace) && !name.contains(char::is_control)).then(|| format!("position:{name}"))
+    }
+
     /// What the display thread is asked for.
     fn spec(&self) -> WindowSpec {
         let (mut w, mut h) = self.size;
@@ -308,6 +328,8 @@ impl WindowOptions {
         let restore = self.restore_key.as_ref().map(|k| format!("restore:{}", k.split_whitespace().collect::<String>()));
         let mut tags: Vec<&str> = [(self.floating, "floating"), (self.under_pointer, "under-pointer")].into_iter().filter_map(|(on, tag)| on.then_some(tag)).collect();
         tags.extend(restore.as_deref());
+        let position = self.position_tag();
+        tags.extend(position.as_deref());
         if crate::chord::local() {
             tags.push(olo_protocol::app_keys::LOCAL_CHORDS_TAG);
         }
@@ -330,7 +352,7 @@ impl WindowOptions {
             dialog: self.dialog,
             toplevel_tag: (!tags.is_empty()).then(|| tags.join(" ")),
             foreign_parent: self.foreign_parent.clone(),
-            session_lock_output: self.lock_output.clone(),
+            session_lock_output: self.lock_output,
             // A layer that draws no panel (an overlay drawing its own
             // panel, the command palette's) shows what's under it.
             background: if self.layer.is_some() && !self.panel { olo_interface::WindowBackgroundAppearance::Transparent } else { olo_interface::WindowBackgroundAppearance::Opaque },
@@ -426,6 +448,10 @@ pub enum FrameMessage {
     BarOpened,
     /// What it shows needs this height (`set_content_height`).
     ContentHeight(Option<f32>),
+    /// The app measured new widths for a fixed window.
+    FittedWidth { width: f32, narrowest: f32 },
+    /// A new page replaces the one the user scrolled.
+    ResetScroll,
     /// A control here is lit for a moment (`spotlight::show`).
     Light(Bounds<Pixels>),
     /// The lit control's moment is over.
@@ -747,19 +773,33 @@ impl Frame {
             // laid out at it, or at what the compositor gave instead; or
             // it never comes, and the window is shown as it is after
             // `RESIZE_WAIT`.)
-            if fit.resizing.is_some_and(|(then, at)| then != now || at.elapsed() > RESIZE_WAIT) {
+            let timed_out = fit.resizing.is_some_and(|(then, at)| then == now && at.elapsed() > RESIZE_WAIT);
+            if timed_out || fit.resizing.is_some_and(|(then, _)| then != now) {
                 fit.resizing = None;
             }
             if off && fit.asked != Some((w, h)) {
-                fit.asked = Some((w, h));
+                // The view may already have asked for a size that fits
+                // the new display. A height cap based on the old viewport
+                // would undo its new width. Give that request the same
+                // bounded wait as one made here.
+                let waiting_for_view = !fit.fixed && fit.asked.is_none() && cx.resize_pending() && !timed_out;
+                if waiting_for_view && fit.resizing.is_some() {
+                    return;
+                }
+                if !waiting_for_view {
+                    fit.asked = Some((w, h));
+                    cx.resize_window(size(px(w), px(h)));
+                }
                 fit.resizing = Some((now, Instant::now()));
-                cx.resize_window(size(px(w), px(h)));
                 cx.hold_commit(RESIZE_WAIT);
                 // (Followed again once the wait is up: a resize refused, the
                 // size never changing, sent nothing else to follow, and its
                 // bars stayed as for the size asked for, what it shows out
                 // of reach: review, 2026-11-28.)
                 cx.after(RESIZE_WAIT + Duration::from_millis(2), FrameMessage::HoldLetGo);
+                if waiting_for_view {
+                    return;
+                }
             } else if off && fit.resizing.is_none() {
                 // Given another size than asked, and that's that (fitted
                 // beside Deskbar, onto a smaller display): scrolled as it
@@ -843,6 +883,19 @@ impl View for Frame {
                     cx.invalidate();
                 }
             }
+            FrameMessage::FittedWidth { width, narrowest } => {
+                if let Some(fit) = self.fit.as_mut()
+                    && fit.fixed
+                    && (fit.design.0 != width || fit.narrowest != narrowest)
+                {
+                    fit.design.0 = width;
+                    fit.narrowest = narrowest;
+                    fit.asked = None;
+                    cx.invalidate();
+                    self.follow(cx);
+                }
+            }
+            FrameMessage::ResetScroll => self.scroll.set_offset(cx, olo_interface::point(px(0.), px(0.))),
             FrameMessage::Light(bounds) => {
                 self.lit = Some((bounds, Instant::now()));
                 cx.after(crate::spotlight::LIT, FrameMessage::Unlit);
@@ -932,12 +985,19 @@ impl Frame {
             })
             // A chord's menus said as it comes, before anything in the
             // window has it (`menu::chord_coming`).
-            .capture_key_down(crate::menu::chord_coming)
+            .capture_key_down(|e, cx| {
+                if !e.is_held {
+                    crate::tip::key_down(cx);
+                }
+                crate::menu::chord_coming(e, cx);
+            })
             // The menu bar's keys, when nothing in the window took them
             // (a text field's ⌘C is its own).
             .on_key_down(|e, cx| {
-                if let Some((command, on_command)) = crate::menu::bar_shortcut(cx, &e.keystroke) {
-                    on_command(&command, cx);
+                if let Some((choice, on_command)) = crate::menu::bar_shortcut(cx, &e.keystroke) {
+                    if let crate::menu::TerminalShortcut::Command(command) = choice {
+                        on_command(&command, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -1066,6 +1126,22 @@ impl Frame {
 /// (`WindowOptions::content_height`, changed as what it shows changes).
 pub fn set_content_height(cx: &mut WindowCx, height: Option<f32>) {
     cx.send_root::<Frame>(FrameMessage::ContentHeight(height));
+}
+
+/// Update the design width of a fixed window that fits its content,
+/// for example after a change of language. Give the same minimum width
+/// as at opening, or None for a layout that needs its full width.
+/// The frame still respects a tile or zoom. Other windows keep their size.
+pub fn set_fitted_width(cx: &mut WindowCx, width: f32, minimum: Option<f32>) {
+    let width = width.max(1.0);
+    let narrowest = minimum.unwrap_or(width).clamp(1.0, width);
+    cx.send_root::<Frame>(FrameMessage::FittedWidth { width, narrowest });
+}
+
+/// Show the top left of a new page in a fitted window. Scroll views
+/// inside the page keep their own positions.
+pub fn reset_frame_scroll(cx: &mut WindowCx) {
+    cx.send_root::<Frame>(FrameMessage::ResetScroll);
 }
 
 /// Moves the window with the pointer, as if dragged by its tab, while the
@@ -1295,10 +1371,10 @@ pub fn message_handler(app: &mut AppCx, handler: impl FnMut(Box<dyn Any + Send>,
 /// Background Applications widget lists it while it has no windows.
 /// Choosing the app opens a window. Quit on its row asks the app to quit
 /// ([`on_quit_requested`](crate::roster::on_quit_requested)).
-/// An app whose windows can ask before they close (a "save changes?"
-/// first) registers that handler and runs its own Quit: without one, a
-/// window that asks counts as one that said no, and the app runs on once
-/// it closes. A service that opens windows only when asked calls
+/// A window waiting for a save or a reply calls [`WindowCx::defer_close`]
+/// before returning false from `close_requested`. Otherwise false
+/// cancels Quit. For a decision across windows, register the handler
+/// above. A service that opens windows only when asked calls
 /// [`background_app`] instead.
 pub fn stay_resident() {
     olo_interface::stay_resident();
@@ -1382,11 +1458,27 @@ fn takes_launches() -> bool {
     LAUNCH_WHILE.get().is_none_or(|f| f())
 }
 
+static BEFORE_CONNECTING: olo_sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = olo_sync::Mutex::new(None);
+
+/// Has `f` run once [`run`] has made its changes to the environment, which
+/// need the program to have one thread, and before it waits for app_server.
+/// A service starts the thread here that has to answer meanwhile.
+pub fn before_connecting(f: impl FnOnce() + Send + 'static) {
+    *BEFORE_CONNECTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
 /// Runs the program as `app_id` ("olo.deskcalc"): its theme, its socket
 /// for agents, and `build`, which opens its windows. It returns when the
 /// program quits: when its last window closes, unless it's
 /// [`stay_resident`].
 pub fn run(app_id: &str, build: impl FnOnce(&mut AppCx)) {
+    run_with_settings(app_id, move |app, _| build(app));
+}
+
+/// Like [`run`], with the settings the Kit received before opening
+/// any windows. The snapshot can be missing if app_server was unavailable.
+/// Use [`crate::settings::watch`] to follow later changes.
+pub fn run_with_settings(app_id: &str, build: impl FnOnce(&mut AppCx, Option<olo_protocol::Settings>)) {
     // (A question, `--help`, never opens a window. Read as bytes: a first
     // argument that isn't UTF-8, a file's name, panicked in `args()`.)
     olo_kit_base::instance::no_window_for_a_question(app_id, std::env::args_os().nth(1).as_ref().and_then(|a| a.to_str()));
@@ -1398,11 +1490,11 @@ pub fn run(app_id: &str, build: impl FnOnce(&mut AppCx)) {
     // GPUs.
     // SAFETY: the app's first act, before any thread is started.
     unsafe { std::env::remove_var("ZED_DEVICE_ID") };
-    // The state an upgrade handed over, its file gone whether or not the
-    // app asks for it.
-    olo_kit_base::restore::claim();
     olo_kit_base::moving::claim();
     crate::upgrade::claim();
+    // Claim the saved state last. This can start the reaper thread, so
+    // the other claims must finish changing the environment first.
+    olo_kit_base::restore::claim();
     // Olo's own crates keep their info (what is rare and worth knowing
     // after), dependencies only their warnings.
     // (Ready for a crash first: its report, and stderr to the journal
@@ -1411,7 +1503,12 @@ pub fn run(app_id: &str, build: impl FnOnce(&mut AppCx)) {
     olo_crash::install();
     log_to_stderr();
     olo_kit_base::keys::set_app_id(app_id);
-    theme::init();
+    let before = BEFORE_CONNECTING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(before) = before {
+        before();
+    }
+    // (This waits for app_server too, for 3 s at most.)
+    let settings = theme::init();
     // (Quit with what it copied still on the clipboard, it runs on for
     // that alone: launches start a copy of their own meanwhile, and what
     // it keeps is on disk.)
@@ -1423,11 +1520,12 @@ pub fn run(app_id: &str, build: impl FnOnce(&mut AppCx)) {
     // (A listed app goes from Deskbar when its looper ends, before it
     // may linger for the clipboard.)
     olo_interface::on_looper_exit(|| crate::roster::withdraw());
-    olo_interface::run(app_id, |app| {
+    olo_interface::run(app_id, move |app| {
+        crate::kept::start(olo_interface::has_compositor());
         crate::agent::init();
         crate::upgrade::init();
         carry_messages(app);
-        build(app)
+        build(app, settings)
     });
     // (Launches from now on start a copy of their own at once.) What the
     // app saved (`store::save`), and how its windows were left, is on
@@ -1438,176 +1536,4 @@ pub fn run(app_id: &str, build: impl FnOnce(&mut AppCx)) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::widgets::SCROLL_BAR;
-
-    fn now(w: f32, h: f32) -> Size<Pixels> {
-        size(px(w), px(h))
-    }
-
-    /// A window that follows what it shows: as big as it needs where the
-    /// screen has room; past the room down, as tall as the room and
-    /// widened by its bar; past it across (a fixed panel wider than the
-    /// screen), as wide as the room and scrolled across too.
-    #[test]
-    fn a_fitted_window_stays_in_the_screens_room() {
-        // The smallest screen, beside Deskbar: Display (950 × 551) fits,
-        // as it is.
-        let room = (1094.0, 736.0);
-        assert_eq!(fitted((950.0, 400.0), 950.0, true, now(950.0, 400.0), 551.0, room), ((950.0, 551.0), (false, false)));
-        // Too tall: the room's height, the bar beside it.
-        assert_eq!(fitted((950.0, 400.0), 950.0, true, now(950.0, 551.0), 900.0, room), ((950.0 + SCROLL_BAR, 736.0), (true, false)));
-        // 1440 × 900 at 2× (720 × 450): too wide and too tall, both ways.
-        let small = (656.0, 386.0);
-        assert_eq!(fitted((950.0, 400.0), 950.0, true, now(950.0, 551.0), 551.0, small), ((656.0, 386.0), (true, true)));
-        // Too wide only, but the bar across takes it past the room down.
-        assert_eq!(fitted((700.0, 300.0), 700.0, true, now(700.0, 380.0), 380.0, small), ((656.0, 386.0), (true, true)));
-        // Too wide, room down for the bar across: as tall as it needs and the bar.
-        assert_eq!(fitted((700.0, 300.0), 700.0, true, now(700.0, 300.0), 300.0, small), ((656.0, 300.0 + SCROLL_BAR), (false, true)));
-        // Its bar down would take it past the room across.
-        assert_eq!(fitted((1088.0, 400.0), 1088.0, true, now(1088.0, 400.0), 900.0, room), ((1094.0, 736.0), (true, true)));
-        // One the person sizes: their width, never scrolled across.
-        assert_eq!(fitted((950.0, 400.0), 950.0, false, now(900.0, 500.0), 551.0, small), ((900.0, 386.0), (true, false)));
-    }
-
-    /// A fixed window that can be laid out narrower (its columns stacked:
-    /// `narrowest`) is as wide as the room has for it, scrolled only
-    /// down; narrower than that room, it is laid out at its narrowest and
-    /// scrolled across; as wide as its own where there's room.
-    #[test]
-    fn a_window_that_can_narrow_scrolls_only_down() {
-        let small = (534.0, 386.0);
-        // Display (940, its columns stacked at 480): 534 across, its bar
-        // down its side, laid out at 520.
-        assert_eq!(fitted((940.0, 520.0), 480.0, true, now(940.0, 520.0), 900.0, small), ((534.0, 386.0), (true, false)));
-        assert_eq!(fitted((940.0, 300.0), 480.0, true, now(940.0, 300.0), 300.0, small), ((534.0, 300.0), (false, false)));
-        // A room narrower than it can be: at its narrowest, across.
-        assert_eq!(fitted((940.0, 300.0), 480.0, true, now(940.0, 300.0), 300.0, (400.0, 386.0)), ((400.0, 300.0 + SCROLL_BAR), (false, true)));
-        // Room for it: its own width.
-        assert_eq!(fitted((940.0, 520.0), 480.0, true, now(940.0, 520.0), 551.0, (1094.0, 736.0)), ((940.0, 551.0), (false, false)));
-        // Held at a width it can be laid out at: down only.
-        assert_eq!(scrolls_at((940.0, 520.0), 480.0, true, now(534.0, 386.0), 900.0), (true, false));
-    }
-
-    /// A fitted view chooses its layout using the room inside the Frame.
-    /// Its bar used to make the view choose columns it had no room for,
-    /// and the two layouts kept asking the window for different sizes.
-    #[cfg(feature = "lint")]
-    #[test]
-    fn ui_lint_a_fitted_view_keeps_its_width_beside_its_scroll_bar() {
-        use std::sync::mpsc::{Sender, channel};
-
-        const FIT_HANG_GUARD: Duration = Duration::from_secs(60);
-        struct Files {
-            tall: bool,
-            sized: Sender<(Size<Pixels>, Pixels)>,
-        }
-
-        impl View for Files {
-            type Message = ();
-
-            fn command(&mut self, command: &str, cx: &mut Cx<Self>) -> bool {
-                self.tall = command == "show-files";
-                cx.invalidate();
-                true
-            }
-
-            fn body(&mut self, cx: &mut Cx<Self>) -> Element {
-                let width = cx.viewport_size().width;
-                let outer = olo_interface::WindowCx::viewport_size(cx);
-                let _ = self.sized.send((outer, width));
-                let height = if self.tall && width < px(730.0) { 760.0 } else { 617.0 };
-                div().h(px(height)).flex_shrink_0().into_element()
-            }
-        }
-
-        let _lint = crate::lint::Lint::new();
-        let (sized, sizes) = channel();
-        let options = WindowOptions { fixed: true, ..WindowOptions::new("DiskBackup", 720.0, 300.0).fits_content() };
-        let window = open_window(options, move |_| Files { tall: false, sized });
-        let saw = |outer, width| {
-            let end = Instant::now() + FIT_HANG_GUARD;
-            loop {
-                let (seen, inside) = sizes.recv_timeout(end.saturating_duration_since(Instant::now())).expect("fitted window hang guard expired waiting for its size");
-                if seen == outer {
-                    assert!(inside < px(730.0), "the view laid out on the scrollbar's width at {seen:?}");
-                    if inside == width {
-                        break;
-                    }
-                }
-            }
-        };
-
-        let plain = now(720.0, 617.0);
-        saw(plain, px(720.0));
-        window.with(|cx| {
-            cx.command("show-files");
-        });
-        saw(now(720.0 + SCROLL_BAR, 736.0), px(720.0));
-        let scroll = crate::lint::on(&window, |cx| {
-            assert!(cx.flush_now());
-            crate::lint::frame_scroll(cx.window_id()).unwrap().1.height
-        });
-        assert!(scroll.is_some_and(|range| range > px(0.0)), "the bottom of the Files page is reachable");
-        window.with(|cx| {
-            cx.command("show-schedule");
-        });
-        saw(plain, px(720.0));
-        window.close();
-    }
-
-    /// The room across is beside Deskbar: on 1440 × 900 at 2× (720
-    /// points), 534, as app_server's `usable_area` leaves a window's
-    /// content there (Deskbar's 172, its gap of 4, the frame's 5 each
-    /// side); on the smallest screen, 1,094, Display's 940 fitting whole.
-    #[test]
-    fn the_room_across_is_beside_deskbar() {
-        assert_eq!(room_across(720.0), 534.0);
-        assert_eq!(room_across(1280.0), 1094.0);
-        assert!(room_across(1280.0) >= 950.0);
-        // Never under 320.
-        assert_eq!(room_across(200.0), 320.0);
-    }
-
-    /// On a display whose room app_server has said, a window has all of
-    /// it but its frame: beside Deskbar the same room as the estimate
-    /// (the smallest screen's 1,104 less 10, 1,094), and with Deskbar
-    /// folded away its whole width (1,280 less 10), a 1,200-point panel
-    /// fitting whole there; never under 320.
-    #[test]
-    fn the_room_is_the_displays_once_it_is_known() {
-        assert_eq!(room_in(1104.0), room_across(1280.0));
-        assert_eq!(room_in(1280.0), 1270.0);
-        let ((w, _), (down, across)) = fitted((1200.0, 160.0), 1200.0, true, now(1094.0, 160.0), 150.0, (room_in(1280.0), 736.0));
-        assert_eq!((w, down, across), (1200.0, false, false));
-        let ((w, _), (_, across)) = fitted((1200.0, 160.0), 1200.0, true, now(1094.0, 160.0), 150.0, (room_in(1104.0), 736.0));
-        assert_eq!((w, across), (1094.0, true));
-        assert_eq!(room_in(200.0), 320.0);
-        // Down, its display's room less the tab's and edges' (a panel's
-        // zone of 120 over an 800-point display: 680, so 616).
-        assert_eq!(room_down_in(680.0), 616.0);
-        assert_eq!(room_down_in(800.0), 736.0);
-        assert_eq!(room_down_in(100.0), 240.0);
-    }
-
-    /// Held at a size (a tile, a zoom, given less than asked): scrolled
-    /// as it is there, across too where a fixed window is narrower than
-    /// its own width, the bar across taking from the height.
-    #[test]
-    fn a_held_window_scrolls_as_it_is() {
-        // Put beside Deskbar on a 720-point screen: across, and down for
-        // the bar along its foot.
-        assert_eq!(scrolls_at((940.0, 520.0), 940.0, true, now(534.0, 386.0), 380.0), (true, true));
-        // Room down for the bar: across only.
-        assert_eq!(scrolls_at((940.0, 300.0), 940.0, true, now(534.0, 386.0), 300.0), (false, true));
-        // As wide as it is: down only, as before.
-        assert_eq!(scrolls_at((520.0, 300.0), 520.0, true, now(534.0, 300.0), 386.0), (true, false));
-        // Its bar down takes it past the width held.
-        assert_eq!(scrolls_at((530.0, 300.0), 530.0, true, now(534.0, 300.0), 386.0), (true, true));
-        // One the person sizes is never scrolled across.
-        assert_eq!(scrolls_at((940.0, 520.0), 940.0, false, now(534.0, 386.0), 380.0), (false, false));
-        // Nothing to scroll.
-        assert_eq!(scrolls_at((520.0, 300.0), 520.0, true, now(534.0, 386.0), 300.0), (false, false));
-    }
-}
+mod tests;

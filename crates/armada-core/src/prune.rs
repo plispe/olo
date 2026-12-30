@@ -1,7 +1,7 @@
 //! An agent pruned: its record and all the host keeps of it removed, for good, and what goes
 //! said first (`oa prune`, D4). What another program keeps of it (its working folder, its
-//! harness's records in the account's home) is never touched, nor the project's events of
-//! it, which the project's retention takes.
+//! harness's records in the account's home) is never touched, nor its history in Activity,
+//! its messages and replies with it, which the project's retention takes.
 
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
@@ -27,16 +27,16 @@ fn not_ended(job: &JobRecord) -> bool {
 /// What a name in an agent's folder of the daemon's is, in a person's words.
 fn part_said(name: &str, ssh_keys: usize) -> String {
     match name {
-        files::AGENT_FILES => "the files put for it to read (files)".into(),
-        files::AGENT_PINS => "the pictures of pins drawn for it (pins)".into(),
-        runs::RULES => "its rules, as its harness is given them (rules)".into(),
+        files::AGENT_FILES => /* words */ "the files put for it to read (files)".into(),
+        files::AGENT_PINS => /* words */ "the pictures of pins drawn for it (pins)".into(),
+        runs::RULES => /* words */ "its rules, as its harness is given them (rules)".into(),
         runs::OLD_SSH => match ssh_keys {
-            0 => "the ~/.ssh of its own an older build gave it (ssh)".into(),
-            1 => "the ~/.ssh of its own an older build gave it, with 1 private key (ssh)".into(),
-            n => format!("the ~/.ssh of its own an older build gave it, with {n} private keys (ssh)"),
+            0 => /* words */ "the ~/.ssh of its own an older build gave it (ssh)".into(),
+            1 => /* words */ "the ~/.ssh of its own an older build gave it, with 1 private key (ssh)".into(),
+            n => format!(/* words */ "the ~/.ssh of its own an older build gave it, with {n} private keys (ssh)"),
         },
-        "xdg-state" => "its screens\u{2019} state: their browsers\u{2019} profiles, sign-ins among them (xdg-state)".into(),
-        "jobs" => "its jobs\u{2019} logs (jobs)".into(),
+        "xdg-state" => /* words */ "its screens\u{2019} state: their browsers\u{2019} profiles, sign-ins among them (xdg-state)".into(),
+        "jobs" => /* words */ "its jobs\u{2019} logs (jobs)".into(),
         other => format!("`{other}`"),
     }
 }
@@ -79,18 +79,18 @@ impl ArmadaEngine {
         self.require_lead_or_operator(Some(tree_id), caller, "agent_prune")?;
         let agent = self.db.get_agent(tree_id, handle).map_err(|_| ("no_agent".to_owned(), format!("there is no agent `{handle}` in `{tree_id}`")))?;
         let until = Instant::now() + SIZED_FOR;
-        let mut goes = vec![PrunePart { what: "its record: its settings, the messages waiting for it, and what was shared with it".into(), ..Default::default() }];
+        let mut goes = vec![PrunePart { what: /* words */ "its record: its settings and what was shared with it".into(), ..Default::default() }];
         let jobs = self.db.jobs_of(tree_id, handle).map_err(|e| e.refusal())?;
         match jobs.iter().filter(|j| !not_ended(j)).count() {
             0 => {}
-            1 => goes.push(PrunePart { what: "1 ended job it asked for: its record and its log".into(), ..Default::default() }),
-            n => goes.push(PrunePart { what: format!("{n} ended jobs it asked for: their records and their logs"), ..Default::default() }),
+            1 => goes.push(PrunePart { what: /* words */ "1 ended job it asked for: its record and its log".into(), ..Default::default() }),
+            n => goes.push(PrunePart { what: format!(/* words */ "{n} ended jobs it asked for: their records and their logs"), ..Default::default() }),
         }
         let agents = self.state_dir.join(AGENTS);
         if let Some((whole, parts)) = temp::usage_by_part(&agents, &agent.agent_id, until) {
             let folder = agents.join(&agent.agent_id);
             goes.push(PrunePart {
-                what: "its folder of the daemon\u{2019}s".into(),
+                what: /* words */ "its folder of the daemon\u{2019}s".into(),
                 path: Some(folder.to_string_lossy().into_owned()),
                 bytes: Some(whole.bytes),
                 at_least: whole.at_least,
@@ -109,22 +109,27 @@ impl ArmadaEngine {
         }
         if let Some((folder, usage)) = self.temp.agent_usage(&agent.agent_id, until) {
             goes.push(PrunePart {
-                what: "its temporary folder".into(),
+                what: /* words */ "its temporary folder".into(),
                 path: Some(folder.to_string_lossy().into_owned()),
                 bytes: Some(usage.bytes),
                 at_least: usage.at_least,
                 within: false,
             });
         }
-        goes.extend(self.sources_in_prune(tree_id, handle));
+        goes.extend(self.sources_in_prune(tree_id, handle).map_err(|e| e.refusal())?);
         goes.extend(files::pin_files::in_prune(self, tree_id, handle));
         let mut stays = vec![
-            format!("its working folder, {}, and all in it", self.said_path(Path::new(&agent.manifest.cwd))),
-            "the project\u{2019}s events of it (its history in Activity), for the project\u{2019}s retention to take".into(),
+            format!(/* words */ "its working folder, {}, and all in it", self.said_path(Path::new(&agent.manifest.cwd))),
+            /* words */ "its history in Activity, with its messages and replies, until the project\u{2019}s retention deletes them".into(),
         ];
+        match self.db.messages_not_given(tree_id, handle).map_err(|e| e.refusal())? {
+            0 => {}
+            1 => stays.push(/* words */ "1 message it was never given, shown in Activity as not delivered".into()),
+            n => stays.push(format!(/* words */ "{n} messages it was never given, shown in Activity as not delivered")),
+        }
         // (A command has no harness: nothing of its own in the account's home.)
         if agent.manifest.cli != CliKind::Command {
-            stays.push(format!("what {} keeps of its own in the account\u{2019}s home (its conversations among it)", agent.manifest.cli.display_name()));
+            stays.push(format!(/* words */ "what {} keeps of its own in the account\u{2019}s home (its conversations among it)", agent.manifest.cli.display_name()));
         }
         let refused = self.prune_refused(tree_id, handle, &jobs).map(|(_, why)| why);
         Ok(ResponseData::PruneWhat(PruneList { goes, stays, refused, agent_id: Some(agent.agent_id) }))
@@ -171,6 +176,8 @@ impl ArmadaEngine {
         // (Its record and its ended jobs' in one transaction, which reads its jobs again under
         // its lock: one saved for it since the look refuses the prune, nothing removed. From
         // here on, whatever the database says, its files go and the audit says so.)
+        let writing = self.pin_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let sources = self.source_count(tree_id, handle).map_err(dbe)?;
         let jobs = match self.db.prune_agent_and_ended_jobs(tree_id, handle).map_err(dbe)? {
             Ok(ended) => ended,
             Err(open) => {
@@ -178,12 +185,15 @@ impl ArmadaEngine {
                 return Err((code.to_owned(), why));
             }
         };
+        self.sources_end_owner(tree_id, handle);
+        drop(writing);
+        if sources > 0 {
+            let _ = self.pins_told(tree_id);
+        }
         self.endpoints.retire(tree_id, handle);
         self.clear_live_resources_any(tree_id, handle);
         self.clear_codex_filter_episode(tree_id, handle);
         self.forget_keep_going(tree_id, handle);
-        // (Its pins' runs under way ended, and their sources taken off its pins, which stay.)
-        let sources = self.sources_end_owner(tree_id, handle);
         // (The files on its pins gone, put there for the person by it: the pins stay.)
         let pin_files = files::pin_files::owner_pruned(self, tree_id, handle);
         // (Its record gone and its sources ended: every app showing it is told, where its
@@ -199,7 +209,7 @@ impl ArmadaEngine {
         // where something is there: a log is a file, never a tree.)
         let own = agent_id.as_ref().map(|id| self.state_dir.join(AGENTS).join(id));
         let old_logs = self.state_dir.join(OLD_JOB_LOGS);
-        for log in jobs.iter().filter_map(|j| j.output_path.as_deref().map(Path::new)) {
+        for log in jobs.iter().filter_map(crate::jobs::log_file_of) {
             let named = log.is_absolute() && log.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
             if named && own.as_ref().is_some_and(|own| log.starts_with(own)) {
                 continue;
@@ -243,6 +253,7 @@ impl ArmadaEngine {
         if agent_id.is_empty() || agent_id.contains(['/', '.']) {
             return Vec::new();
         }
+        self.stood_in.lock().unwrap_or_else(|e| e.into_inner()).remove(agent_id);
         let mut left = temp::remove_from(&self.state_dir.join(AGENTS), agent_id);
         left.extend(self.temp.forget_agent(agent_id));
         left
@@ -339,7 +350,7 @@ mod tests {
         assert_eq!(
             whats,
             [
-                ("its record: its settings, the messages waiting for it, and what was shared with it", false),
+                ("its record: its settings and what was shared with it", false),
                 ("2 ended jobs it asked for: their records and their logs", false),
                 ("its folder of the daemon’s", false),
                 ("`a-link`", true),
@@ -357,7 +368,7 @@ mod tests {
         assert_eq!(at("its temporary").path.as_deref(), temp.to_str());
         assert!(at("its folder").bytes.is_some_and(|b| b > 0) && at("its temporary").bytes.is_some_and(|b| b > 0));
         assert!(at("`a-link`").bytes.is_some_and(|b| b < 64 << 10), "the folder a link names was counted as the agent's: {:?}", at("`a-link`").bytes);
-        assert_eq!(said.stays[0], "its working folder, ~/work, and all in it");
+        assert_eq!(said.stays[..2], ["its working folder, ~/work, and all in it", "its history in Activity, with its messages and replies, until the project’s retention deletes them"]);
         // (What its harness keeps stays, said; a command has none, and nothing is said of one.)
         let harness = "what Claude Code keeps of its own in the account’s home (its conversations among it)";
         assert_eq!(said.stays.last().map(String::as_str), Some(harness), "{:?}", said.stays);
@@ -440,6 +451,33 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&linked).unwrap(), "linked\n");
         assert!(eng.db.jobs_of("website", "w").unwrap().is_empty(), "their records are gone");
         assert!(eng.db.get_agent("website", "w").is_err(), "its record is gone");
+    }
+
+    #[test]
+    fn a_prune_removes_read_only_test_folders_without_changing_a_links_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let (eng, dir) = test_engine();
+        let id = two(&eng, &eng.home_dir);
+        let temp = eng.temp.agent_folder(&id).unwrap();
+        let inside = temp.join("fixtures");
+        let outside = dir.join("keep");
+        for path in [&inside, &outside] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("notes"), "keep me").unwrap();
+        }
+        symlink(&outside, inside.join("other")).unwrap();
+        let mode = |path: &Path, bits| std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        mode(&inside, 0o500);
+        mode(&outside, 0o500);
+        let reply = ask(&eng, &CallerContext::operator(), Request::AgentPrune { tree_id: "website".into(), handle: "w".into(), agent_id: Some(id) });
+        let kept = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        mode(&outside, 0o700);
+        if inside.is_dir() {
+            mode(&inside, 0o700);
+        }
+        assert!(reply.ok && !temp.exists(), "{:?}", reply.error);
+        assert_eq!(kept, 0o500);
+        assert_eq!(std::fs::read_to_string(outside.join("notes")).unwrap(), "keep me");
     }
 
     #[test]

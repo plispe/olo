@@ -11,8 +11,8 @@
 //! autohinter, so Noto was unhinted, and no weights from variable faces.)
 
 use crate::{
-    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, Size,
-    SubpixelLayout, TextRendering, point, px, size,
+    Bounds, DevicePixels, Font, FontId, FontMetrics, FontRaster, FontRun, FontStyle, GlyphId, LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun,
+    Size, SubpixelLayout, TextRendering, point, px, size,
 };
 use anyhow::{Context as _, Result, anyhow};
 use parking_lot::{RwLock, RwLockWriteGuard};
@@ -32,13 +32,14 @@ use vello_cpu::kurbo;
 
 type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
 type FontInstanceKey = (usize, u32, Vec<(String, u32)>, Option<String>);
-type FontDescriptorKey = (String, u32, bool, Vec<(String, u32)>, Option<String>);
+type FontDescriptorKey = (String, u32, bool, Vec<(String, u32)>, Option<String>, Option<crate::FontFallbacks>);
 
 /// One face in a font file.
 struct Source {
     data: Data,
     index: u32,
     family: String,
+    slanted: bool,
     /// A static face's weight; a variable one's default.
     weight: f32,
     /// The `wght` axis's range, if it has one.
@@ -69,7 +70,7 @@ impl Source {
         let weight = font.axes().iter().find(|a| a.tag() == WGHT).map_or(weight, |a| a.default_value());
         let color = font.colr().is_ok() || font.cbdt().is_ok() || font.sbix().is_ok() || font.ebdt().is_ok();
         let shaper = harfrust::ShaperData::new(&font);
-        Some(Self { data, index, family, weight, wght, styles: OnceLock::new(), color, shaper })
+        Some(Self { data, index, family, slanted: info.style != fontdb::Style::Normal, weight, wght, styles: OnceLock::new(), color, shaper })
     }
 
     /// Only the picker and an exact style request need the named instances.
@@ -136,6 +137,22 @@ struct Instance {
     fallbacks: OnceLock<Arc<[FontId]>>,
 }
 
+/// Variants share the face and shaping data. Each one has its own ID
+/// so the glyph atlas, the bounds and warmed glyphs agree.
+#[derive(Clone)]
+struct RasterFace {
+    base: FontId,
+    raster: FontRaster,
+    instance: Arc<Instance>,
+}
+
+impl std::ops::Deref for RasterFace {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.instance
+    }
+}
+
 pub(crate) struct OloTextSystem(RwLock<State>);
 
 struct State {
@@ -145,7 +162,8 @@ struct State {
     system: Option<Arc<fontdb::Database>>,
     sources: Vec<Arc<Source>>,
     source_ids: FxHashMap<(bool, fontdb::ID), usize>,
-    instances: Vec<Arc<Instance>>,
+    instances: Vec<RasterFace>,
+    variants: FxHashMap<(FontId, FontRaster), FontId>,
     instance_ids: FxHashMap<FontInstanceKey, FontId>,
     font_ids: FxHashMap<FontDescriptorKey, FontId>,
     /// The face found for a character none of a chain has, if any.
@@ -184,12 +202,15 @@ struct WordGlyph {
 const WORDS: usize = 40_000;
 
 /// Olo's families, for the names GPUI had of its own and the generic ones.
-fn families(name: &str) -> Vec<&str> {
+fn families<'a>(name: &'a str, fallbacks: Option<&'a crate::FontFallbacks>) -> Vec<&'a str> {
     match name {
         ".SystemUIFont" | "Zed Plex Sans" | "IBM Plex Sans" | "system-ui" | "sans-serif" => olo_theme::fonts::UI.to_vec(),
         ".ZedMono" | "Zed Plex Mono" | "Zed Mono" | "Lilex" | "monospace" => olo_theme::fonts::MONO.to_vec(),
         name => {
             let mut v = vec![name];
+            if let Some(extra) = fallbacks {
+                v.extend(extra.fallback_list().iter().map(String::as_str));
+            }
             v.extend_from_slice(olo_theme::fonts::UI);
             v
         }
@@ -220,15 +241,21 @@ fn fixed_width(font: &FontRef<'_>, location: &Location) -> bool {
     true
 }
 
+/// The file a face is in, and its place there.
+fn face_file(face: &fontdb::FaceInfo) -> Option<(&std::path::Path, u32)> {
+    match &face.source {
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => Some((path.as_path(), face.index)),
+        fontdb::Source::Binary(_) => None,
+    }
+}
+
 fn regular_key((i, face): &(usize, &fontdb::FaceInfo)) -> (usize, bool, u16) {
     (*i, face.style != fontdb::Style::Normal, face.weight.0.abs_diff(400))
 }
 
 fn regular_is_mono(db: &fontdb::Database, face: &fontdb::FaceInfo) -> bool {
     face.style == fontdb::Style::Normal
-        && db.with_face_data(face.id, |bytes, index| {
-            FontRef::from_index(bytes, index).is_ok_and(|font| fixed_width(&font, &font.axes().location([(WGHT, 400.0)])))
-        }).unwrap_or(false)
+        && db.with_face_data(face.id, |bytes, index| FontRef::from_index(bytes, index).is_ok_and(|font| fixed_width(&font, &font.axes().location([(WGHT, 400.0)])))).unwrap_or(false)
 }
 
 fn declared_styles(font: &FontRef<'_>) -> Vec<DeclaredStyle> {
@@ -287,6 +314,7 @@ impl OloTextSystem {
             sources: Vec::new(),
             source_ids: FxHashMap::default(),
             instances: Vec::new(),
+            variants: FxHashMap::default(),
             instance_ids: FxHashMap::default(),
             font_ids: FxHashMap::default(),
             last_resort: FxHashMap::default(),
@@ -322,6 +350,63 @@ impl PlatformTextSystem for OloTextSystem {
             return;
         }
         FontAccess(self.0.write()).ensure_system();
+    }
+
+    fn preload_fallbacks(&self, primary: FontId, chars: &[char]) {
+        let mut state = FontAccess(self.0.write());
+        let mut missing: Vec<_> = chars.iter().copied().filter(|ch| !state.last_resort.contains_key(ch)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        // A hit anywhere in the usual chain needs no system search.
+        // Leave the choice of face, including color, to face_for.
+        let chain = state.fallbacks(primary);
+        let faces: Vec<_> = std::iter::once(primary).chain(chain.iter().copied()).map(|id| state.sources[state.instances[id.0].source].clone()).collect();
+        RwLockWriteGuard::unlocked(&mut state.0, || {
+            for face in faces {
+                if let Some(font) = face.font() {
+                    let map = font.charmap();
+                    missing.retain(|&ch| map.map(ch).is_none_or(|g| g.to_u32() == 0));
+                }
+            }
+        });
+        if missing.is_empty() {
+            return;
+        }
+        state.ensure_system();
+        let Some(db) = state.system.clone() else { return };
+        // Use the same order as face_for, opening each face once for
+        // the batch. Other windows can draw throughout the search.
+        let mut found = Vec::new();
+        RwLockWriteGuard::unlocked(&mut state.0, || {
+            for face in db.faces() {
+                if missing.is_empty() {
+                    break;
+                }
+                db.with_face_data(face.id, |data, index| {
+                    let Ok(font) = FontRef::from_index(data, index) else { return };
+                    let map = font.charmap();
+                    missing.retain(|&ch| {
+                        if map.map(ch).is_some_and(|g| g.to_u32() != 0) {
+                            found.push((ch, face.id));
+                            return false;
+                        }
+                        true
+                    });
+                });
+            }
+        });
+        // A newly installed font may cover a character we missed.
+        if state.system.as_ref().is_some_and(|now| Arc::ptr_eq(now, &db)) {
+            for ch in missing {
+                state.last_resort.entry(ch).or_insert(None);
+            }
+        }
+        for (ch, id) in found {
+            if let Some(source) = state.source(true, id) {
+                state.last_resort.entry(ch).or_insert(Some(source));
+            }
+        }
     }
 
     fn all_font_names(&self) -> Vec<String> {
@@ -361,15 +446,19 @@ impl PlatformTextSystem for OloTextSystem {
 
     fn monospaced_font_styles(&self, family: &str) -> Result<crate::FontFamilyStyles> {
         self.preload_system_fonts();
-        let databases: Vec<_> = {
+        let read = || -> Vec<_> {
             let state = self.0.read();
             std::iter::once(state.own.clone()).chain(state.system.iter().cloned()).collect()
         };
+        let mut databases = read();
+        if !databases.iter().any(|db| db.faces().any(|face| face.families.iter().any(|(name, _)| name == family))) {
+            // It may have been installed since the system's fonts were read.
+            FontAccess(self.0.write()).add_new_system_faces();
+            databases = read();
+        }
         // A saved setting can name a family the picker would reject.
         // Inspect only that family, in the same order as find_style.
-        let faces: Vec<_> = databases.iter().enumerate().flat_map(|(i, db)| {
-            db.faces().filter(|face| face.families.iter().any(|(name, _)| name == family)).map(move |face| (i, face))
-        }).collect();
+        let faces: Vec<_> = databases.iter().enumerate().flat_map(|(i, db)| db.faces().filter(|face| face.families.iter().any(|(name, _)| name == family)).map(move |face| (i, face))).collect();
         let mut styles = Vec::new();
         if !faces.iter().copied().min_by_key(regular_key).is_some_and(|(i, face)| regular_is_mono(&databases[i], face)) {
             return Ok(crate::FontFamilyStyles { family: family.into(), styles });
@@ -395,20 +484,57 @@ impl PlatformTextSystem for OloTextSystem {
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let features: Vec<(String, u32)> = font.features.0.iter().map(|(name, value)| (name.clone(), *value)).collect();
         let italic = font.style != FontStyle::Normal;
-        let key = (font.family.to_string(), font.weight.0.to_bits(), italic, features, font.face_style.as_ref().map(|s| s.to_string()));
+        let fallbacks = font.fallbacks.as_ref().filter(|list| !list.fallback_list().is_empty());
+        let key = (font.family.to_string(), font.weight.0.to_bits(), italic, features, font.face_style.as_ref().map(|s| s.to_string()), fallbacks.cloned());
         if let Some(id) = self.0.read().font_ids.get(&key) {
             return Ok(*id);
         }
         let mut state = FontAccess(self.0.write());
         let exact = key.4.as_deref().filter(|_| !italic);
-        let source = match exact {
-            Some(name) => state.find_style(&font.family, name),
-            None => state.find(&families(&font.family), font.weight.0, italic),
-        }
-        .with_context(|| format!("no font for {} {:?}", font.family, exact))?;
-        let id = state.instance(source, font.weight.0, &key.3, exact)?;
+        let (source, style) = if let Some(name) = exact
+            && let Some(source) = state.find_style(&font.family, name)
+        {
+            (Some(source), Some(name))
+        } else if exact.is_some() && fallbacks.is_none() {
+            // Keep the family and weight when a named face disappears.
+            // If the family is gone too, let the caller try its global stack.
+            (state.find(&[&font.family], font.weight.0, false), None)
+        } else {
+            (state.find(&families(&font.family, fallbacks), font.weight.0, italic), None)
+        };
+        let source = source.with_context(|| format!("no font for {} {:?}", font.family, exact))?;
+        let id = state.instance(source, font.weight.0, &key.3, style)?;
         state.font_ids.insert(key, id);
         Ok(id)
+    }
+
+    fn raster_face(&self, id: FontId, mut raster: FontRaster) -> FontId {
+        let base = {
+            let state = self.0.read();
+            let Some(face) = state.instances.get(id.0) else { return id };
+            let source = &state.sources[face.source];
+            if source.color {
+                return face.base;
+            }
+            raster.synthesize_bold &= face.weight < 600.0;
+            raster.synthesize_italic &= !source.slanted;
+            if raster == FontRaster::default() {
+                return face.base;
+            }
+            if let Some(id) = state.variants.get(&(face.base, raster)) {
+                return *id;
+            }
+            face.base
+        };
+        let mut state = self.0.write();
+        if let Some(id) = state.variants.get(&(base, raster)) {
+            return *id;
+        }
+        let instance = state.instances[base.0].instance.clone();
+        let variant = FontId(state.instances.len());
+        state.instances.push(RasterFace { base, raster, instance });
+        state.variants.insert((base, raster), variant);
+        variant
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -535,7 +661,7 @@ impl PlatformTextSystem for OloTextSystem {
     /// moment's read, drawn on a rasterizer of its own, the pixels kept
     /// for frames to take in a moment's write.
     fn draw_ahead(&self, font_id: FontId, font_size: Pixels, scale_factor: f32, rendering: TextRendering, chars: &[char]) -> Vec<(RenderGlyphParams, Bounds<DevicePixels>)> {
-        let (data, index, location) = {
+        let (data, index, location, effects) = {
             let state = self.0.read();
             let Some(instance) = state.instances.get(font_id.0) else {
                 return Vec::new();
@@ -544,7 +670,7 @@ impl PlatformTextSystem for OloTextSystem {
             if source.color {
                 return Vec::new();
             }
-            (source.data.clone(), source.index, instance.location.clone())
+            (source.data.clone(), source.index, instance.location.clone(), instance.raster)
         };
         let Ok(font) = FontRef::from_index((*data).as_ref(), index) else {
             return Vec::new();
@@ -568,7 +694,7 @@ impl PlatformTextSystem for OloTextSystem {
                     is_emoji: false,
                     rendering,
                 };
-                if let Some(glyph) = draw_outline(&outlines, &location, hinting.as_ref(), &mut raster, &params, ppem) {
+                if let Some(glyph) = draw_outline(&outlines, &location, hinting.as_ref(), &mut raster, &params, ppem, effects) {
                     drawn.push((params, glyph));
                 }
             }
@@ -611,6 +737,31 @@ impl FontAccess<'_> {
             });
             self.system.get_or_insert(db);
         }
+    }
+
+    /// Reads the system's fonts again and adds the faces installed since.
+    /// Those already known keep their IDs, which `source_ids` goes by: a
+    /// new database would give the same IDs to other faces.
+    fn add_new_system_faces(&mut self) {
+        let found = RwLockWriteGuard::unlocked(&mut self.0, || {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        });
+        let mut system = self.system.clone().unwrap_or_default();
+        let known: FxHashSet<_> = system.faces().filter_map(face_file).collect();
+        let new: Vec<_> = found.faces().filter(|face| face_file(face).is_some_and(|file| !known.contains(&file))).cloned().collect();
+        if new.is_empty() {
+            return;
+        }
+        let db = Arc::make_mut(&mut system);
+        for face in new {
+            db.push_face_info(face);
+        }
+        self.system = Some(system);
+        // What was looked for and not found may be there now.
+        self.font_ids.clear();
+        self.last_resort.retain(|_, found| found.is_some());
     }
 
     /// The best face of the first of `names` there is, Olo's own first.
@@ -705,7 +856,7 @@ impl FontAccess<'_> {
             return Ok(*id);
         }
         let id = FontId(self.instances.len());
-        self.instances.push(Arc::new(prepared));
+        self.instances.push(RasterFace { base: id, raster: FontRaster::default(), instance: Arc::new(prepared) });
         self.instance_ids.insert(key, id);
         Ok(id)
     }
@@ -760,9 +911,8 @@ impl FontAccess<'_> {
             Some(found) => *found,
             None => {
                 self.ensure_system();
-                let db = self.system.clone();
+                let Some(db) = self.system.clone() else { return primary };
                 let found = RwLockWriteGuard::unlocked(&mut self.0, || {
-                    let db = db?;
                     db.faces()
                         .find(|f| {
                             db.with_face_data(f.id, |data, index| FontRef::from_index(data, index).ok().and_then(|font| font.charmap().map(ch)).is_some_and(|g| g.to_u32() != 0)).unwrap_or(false)
@@ -770,7 +920,10 @@ impl FontAccess<'_> {
                         .map(|f| f.id)
                 });
                 let source = found.and_then(|id| self.source(true, id));
-                self.last_resort.insert(ch, source);
+                // A refresh during the search cleared misses from this catalog.
+                if source.is_some() || self.system.as_ref().is_some_and(|now| Arc::ptr_eq(now, &db)) {
+                    self.last_resort.insert(ch, source);
+                }
                 source
             }
         };
@@ -780,6 +933,8 @@ impl FontAccess<'_> {
 
     /// (`keep`: its words are kept for the next line that has them.)
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun], keep: bool) -> LineLayout {
+        let directions = crate::BidiLayout::resolve(text);
+        let mut starts = Vec::new();
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut x = 0.0f32;
         let (mut ascent, mut descent) = (0.0f32, 0.0f32);
@@ -804,16 +959,18 @@ impl FontAccess<'_> {
                 };
                 let len = ch.len_utf8();
                 match pieces.last_mut() {
-                    Some(last) if last.2 == face => last.1 = i + len,
+                    Some(last) if last.2 == face && directions.as_ref().is_none_or(|d| d.levels[last.0] == d.levels[i]) => last.1 = i + len,
                     _ => pieces.push((i, i + len, face)),
                 }
             }
             for (from, to, face) in pieces {
-                x = self.shape(text, from, to, face, size, x, &mut runs, keep);
+                let bidi = directions.as_ref().map(|d| (d.levels[from].is_rtl(), &mut starts));
+                x = self.shape(text, from, to, face, size, x, &mut runs, keep, bidi);
             }
             start = end;
         }
-        LineLayout { font_size, width: px(x), ascent: px(ascent), descent: px(descent), runs, len: text.len(), painted: Default::default() }
+        let bidi = directions.map(|info| crate::BidiLayout::new(info, starts, px(x), &mut runs));
+        LineLayout { font_size, width: px(x), ascent: px(ascent), descent: px(descent), runs, bidi, len: text.len(), painted: Default::default() }
     }
 
     /// Shapes `text[from..to]` in `face` from `x`; returns where it ends.
@@ -822,7 +979,7 @@ impl FontAccess<'_> {
     /// such text), the rest as a whole. A word not to be kept (`keep`)
     /// is shaped each time.
     #[allow(clippy::too_many_arguments)]
-    fn shape(&mut self, text: &str, from: usize, to: usize, face: FontId, font_size: Pixels, mut x: f32, runs: &mut Vec<ShapedRun>, keep: bool) -> f32 {
+    fn shape(&mut self, text: &str, from: usize, to: usize, face: FontId, font_size: Pixels, mut x: f32, runs: &mut Vec<ShapedRun>, keep: bool, bidi: Option<(bool, &mut Vec<(usize, Pixels)>)>) -> f32 {
         let instance = &self.instances[face.0];
         let source = &self.sources[instance.source];
         let scale = font_size.0 / instance.units_per_em;
@@ -835,7 +992,19 @@ impl FontAccess<'_> {
             }
         };
         let part = &text[from..to];
-        if part.is_ascii() && !is_emoji {
+        if let Some((rtl, starts)) = bidi {
+            let direction = if rtl { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight };
+            let mut glyphs = self.shape_units(part, face, Some(direction));
+            // Keep the shaped marks with their base. Wrapping and style
+            // changes still visit clusters in source order.
+            if rtl {
+                glyphs.sort_by_key(|g| g.cluster);
+            }
+            for cluster in glyphs.chunk_by(|a, b| a.cluster == b.cluster) {
+                starts.push((from + cluster[0].cluster as usize, px(x)));
+                place(&mut x, from, cluster);
+            }
+        } else if part.is_ascii() && !is_emoji {
             let bytes = part.as_bytes();
             let mut i = 0;
             while i < bytes.len() {
@@ -856,7 +1025,7 @@ impl FontAccess<'_> {
                 match self.words.get(&key) {
                     Some((w, glyphs)) if &**w == word => place(&mut x, from + start, glyphs),
                     _ => {
-                        let glyphs = self.shape_units(word, face);
+                        let glyphs = self.shape_units(word, face, None);
                         place(&mut x, from + start, &glyphs);
                         if !keep {
                             continue;
@@ -869,7 +1038,7 @@ impl FontAccess<'_> {
                 }
             }
         } else {
-            let glyphs = self.shape_units(part, face);
+            let glyphs = self.shape_units(part, face, None);
             place(&mut x, from, &glyphs);
         }
         match runs.last_mut() {
@@ -882,9 +1051,12 @@ impl FontAccess<'_> {
     /// `text` shaped in `face` (harfrust, with the face's plan for its
     /// direction, script and language), in the face's units, each glyph's
     /// cluster from `text`'s start.
-    fn shape_units(&mut self, text: &str, face: FontId) -> Vec<WordGlyph> {
+    fn shape_units(&mut self, text: &str, face: FontId, direction: Option<harfrust::Direction>) -> Vec<WordGlyph> {
         let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.push_str(text);
+        if let Some(direction) = direction {
+            buffer.set_direction(direction);
+        }
         buffer.guess_segment_properties();
         let key = (face.0, buffer.direction(), buffer.script(), buffer.language());
         let cached = self.plans.get(&key).cloned();
@@ -966,12 +1138,12 @@ impl State {
         let font = source.font()?;
         let outlines = font.outline_glyphs();
         let hinted = !matches!(params.rendering, TextRendering::Unhinted);
-        let key = (params.font_id.0, ppem.to_bits());
+        let key = (instance.base.0, ppem.to_bits());
         if hinted && !self.hinting.contains_key(&key) {
             self.hinting.insert(key, hinting_at(&outlines, ppem, &instance.location)?);
         }
         let hinting = if hinted { self.hinting.get(&key) } else { None };
-        draw_outline(&outlines, &instance.location, hinting, &mut self.raster, params, ppem)
+        draw_outline(&outlines, &instance.location, hinting, &mut self.raster, params, ppem, instance.raster)
     }
 }
 
@@ -989,6 +1161,7 @@ fn draw_outline(
     raster: &mut ab_glyph_rasterizer::Rasterizer,
     params: &RenderGlyphParams,
     ppem: f32,
+    effects: FontRaster,
 ) -> Option<(Bounds<DevicePixels>, Vec<u8>)> {
     let glyph = outlines.get(skrifa::GlyphId::new(params.glyph_id.0))?;
     // LCD subpixel glyphs are drawn three times as wide, a sample per
@@ -998,16 +1171,20 @@ fn draw_outline(
         TextRendering::Unhinted => (None, true),
         TextRendering::Hinted => (None, false),
     };
-    let across = if lcd.is_some() { 3.0 } else { 1.0 };
     let mut path = kurbo::BezPath::new();
-    let mut pen = Pen { path: &mut path, x: f64::from(params.subpixel_variant.x) / f64::from(SUBPIXEL_VARIANTS_X) * across, across };
+    let mut pen = Pen { path: &mut path, x: f64::from(params.subpixel_variant.x) / f64::from(SUBPIXEL_VARIANTS_X) };
     match hinting {
         Some(hinting) if !unhinted => glyph.draw(DrawSettings::hinted(hinting, false), &mut pen).ok()?,
         _ => glyph.draw(DrawSettings::unhinted(Ppem::new(ppem), location), &mut pen).ok()?,
     };
-    let darken = darkening(params.font_size.0) * params.scale_factor;
+    if effects.synthesize_italic {
+        // Shear around a common height so combining marks follow the base.
+        path.apply_affine(kurbo::Affine::new([1., 0., -0.2, 1., -f64::from(ppem) * 0.05, 0.]));
+    }
+    let smoothing = if effects.no_smoothing { 0.0 } else { darkening(params.font_size.0) * params.scale_factor };
+    let darken = smoothing + if effects.synthesize_bold { ppem / 24.0 } else { 0.0 };
     let reach = f64::from(darken / 2.0);
-    let path = if darken > 0.0 { embolden(&path, reach) } else { path };
+    let mut path = if darken > 0.0 { embolden(&path, reach) } else { path };
     // (The box of what's filled, emboldened: a pixel the outline reaches
     // outside the grid would leave its row's coverage unsummed, a grey
     // bar across the glyph.)
@@ -1015,17 +1192,20 @@ fn draw_outline(
     // Whole pixels, and for LCD glyphs one more each side, where the
     // filter spreads them.
     let spread = if lcd.is_some() { 1.0 } else { 0.0 };
-    let (x0, x1) = ((b.x0 / across).floor() - spread, (b.x1 / across).ceil() + spread);
+    let (x0, x1) = (b.x0.floor() - spread, b.x1.ceil() + spread);
     let (y0, y1) = (b.y0.floor(), b.y1.ceil());
     let (width, height) = ((x1 - x0) as u16, (y1 - y0) as u16);
     if width == 0 || height == 0 {
         return None;
     }
-    let samples = (f64::from(width) * across) as u16;
-    let coverage = fill(raster, &path, (-x0 * across, -y0), samples.into(), height.into());
-    let pixels = match lcd {
-        Some(layout) => lcd_filter(&coverage, width.into(), height.into(), layout),
-        None => coverage,
+    // Grow strokes in device pixels. Stretching first would give the
+    // uprights only a third of the extra width.
+    let pixels = if let Some(layout) = lcd {
+        path.apply_affine(kurbo::Affine::scale_non_uniform(3., 1.));
+        let coverage = fill(raster, &path, (-x0 * 3., -y0), usize::from(width) * 3, height.into());
+        lcd_filter(&coverage, width.into(), height.into(), layout)
+    } else {
+        fill(raster, &path, (-x0, -y0), width.into(), height.into())
     };
     Some((Bounds { origin: point(DevicePixels(x0 as i32), DevicePixels(y0 as i32)), size: size(DevicePixels(width.into()), DevicePixels(height.into())) }, pixels))
 }
@@ -1067,9 +1247,7 @@ fn lcd_filter(samples: &[u8], width: usize, height: usize, layout: SubpixelLayou
 /// smoother text, without turning it bold. `OLO_TEXT_DARKEN` sets the
 /// amount at 12 points (0: none).
 fn darkening(points: f32) -> f32 {
-    static AT_12: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let at_12 = *AT_12.get_or_init(|| std::env::var("OLO_TEXT_DARKEN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1));
-    at_12 * ((24.0 - points) / 12.0).clamp(0.0, 1.0)
+    olo_xdg::text_darkening(points)
 }
 
 /// A colour glyph (an emoji), unhinted, cropped to what it paints.
@@ -1260,17 +1438,15 @@ fn embolden(path: &kurbo::BezPath, r: f64) -> kurbo::BezPath {
     out
 }
 
-/// An outline into a path, y down, `x` pixels to the right, stretched
-/// `across` times as wide.
+/// An outline in device pixels, y down, `x` pixels to the right.
 struct Pen<'a> {
     path: &'a mut kurbo::BezPath,
     x: f64,
-    across: f64,
 }
 
 impl Pen<'_> {
     fn at(&self, x: f32, y: f32) -> (f64, f64) {
-        (f64::from(x) * self.across + self.x, -f64::from(y))
+        (f64::from(x) + self.x, -f64::from(y))
     }
 }
 
@@ -1301,376 +1477,4 @@ impl OutlinePen for Pen<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn font_catalog(fonts: Vec<Vec<u8>>) -> OloTextSystem {
-        let system = OloTextSystem::new();
-        {
-            let mut state = system.0.write();
-            state.own = Arc::new(fontdb::Database::new());
-            state.system = Some(Arc::new(fontdb::Database::new()));
-        }
-        system.add_fonts(fonts.into_iter().map(Cow::Owned).collect()).unwrap();
-        system
-    }
-
-    #[test]
-    fn an_open_window_can_draw_while_another_face_is_loading() {
-        use std::{
-            sync::{Mutex, mpsc},
-            time::Duration,
-        };
-
-        const FONT_HANG_GUARD: Duration = Duration::from_secs(75);
-
-        // fontdb inspects the bytes at registration too. Hold only the
-        // next read, when the other window asks for this face.
-        struct HeldFont {
-            bytes: Vec<u8>,
-            gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
-        }
-        impl AsRef<[u8]> for HeldFont {
-            fn as_ref(&self) -> &[u8] {
-                let gate = self.gate.lock().unwrap().take();
-                if let Some((started, release)) = gate {
-                    started.send(()).unwrap();
-                    release.recv_timeout(FONT_HANG_GUARD).expect("hang guard waiting for the first window to draw");
-                }
-                &self.bytes
-            }
-        }
-
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).unwrap();
-        let system = font_catalog(vec![bytes]);
-        let ui = system.font_id(&crate::font("Noto Sans")).unwrap();
-        let line = || system.layout_line("Now", px(13.0), &[FontRun { len: 3, font_id: ui, size: None }]);
-        let width = line().width;
-        assert!(width > px(0.0));
-
-        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSansMono[wght].ttf")).unwrap();
-        let held = Arc::new(HeldFont { bytes, gate: Mutex::new(None) });
-        Arc::make_mut(&mut system.0.write().own).load_font_source(fontdb::Source::Binary(held.clone()));
-        let (started, reading) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        *held.gate.lock().unwrap() = Some((started, resume));
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let mut font = crate::font("Noto Sans Mono");
-                font.face_style = Some("Medium".into());
-                system.font_id(&font).unwrap()
-            });
-            reading.recv_timeout(FONT_HANG_GUARD).expect("hang guard waiting for the font read");
-            assert_eq!(line().width, width);
-            release.send(()).unwrap();
-            assert_ne!(worker.join().unwrap(), ui);
-        });
-    }
-
-    #[test]
-    fn monospaced_catalog_excludes_proportional_faces() {
-        let mono = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSansMono[wght].ttf")).unwrap();
-        let proportional = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).unwrap();
-        let system = font_catalog(vec![mono, proportional]);
-        assert_eq!(system.monospaced_font_names(), ["Noto Sans Mono"]);
-        assert!(system.monospaced_font_styles("Noto Sans").unwrap().styles.is_empty(), "a saved proportional family must not reach Terminal");
-        assert!(system.monospaced_font_styles("Gone").unwrap().styles.is_empty());
-    }
-
-    // Limit each search to the records declared in the bundled font.
-    fn table_record<'a>(data: &'a mut [u8], tag: &[u8; 4]) -> &'a mut [u8; 16] {
-        let count = u16::from_be_bytes([data[4], data[5]]) as usize;
-        data[12..].as_chunks_mut::<16>().0[..count].iter_mut().find(|record| &record[..4] == tag).unwrap()
-    }
-
-    fn table_offset(data: &mut [u8], tag: &[u8; 4]) -> usize {
-        u32::from_be_bytes(table_record(data, tag)[8..12].try_into().unwrap()) as usize
-    }
-
-    fn name_records(data: &mut [u8]) -> &mut [[u8; 12]] {
-        let name = table_offset(data, b"name");
-        let count = u16::from_be_bytes([data[name + 2], data[name + 3]]) as usize;
-        &mut data[name + 6..].as_chunks_mut::<12>().0[..count]
-    }
-
-    #[test]
-    fn monospaced_catalog_checks_widths_despite_a_fixed_pitch_flag() {
-        let mut data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).unwrap();
-        let post = table_offset(&mut data, b"post");
-        data[post + 12..post + 16].copy_from_slice(&1u32.to_be_bytes());
-        let system = font_catalog(vec![data]);
-        assert!(system.monospaced_font_names().is_empty(), "a proportional face must not qualify by its post flag alone");
-    }
-
-    #[test]
-    fn a_fixed_width_family_can_have_a_proportional_style() {
-        // Give the two bundled fonts the same family name and give the
-        // proportional face one style name of its own.
-        let mut mono = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSansMono[wght].ttf")).unwrap();
-        let mut proportional = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).unwrap();
-        let family = name_records(&mut mono).iter_mut().find(|record| record[6..8] == 1u16.to_be_bytes()).unwrap();
-        family[8..10].copy_from_slice(&(2 * "Noto Sans".len() as u16).to_be_bytes());
-        let encoded = |name: &str| name.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
-        let medium = encoded("Medium");
-        let at = proportional.windows(medium.len()).position(|bytes| bytes == medium).unwrap();
-        proportional[at..at + medium.len()].copy_from_slice(&encoded("Narrow"));
-
-        let system = font_catalog(vec![mono, proportional]);
-        assert_eq!(system.monospaced_font_names(), ["Noto Sans"]);
-        let mut narrow = crate::font("Noto Sans");
-        narrow.face_style = Some("Narrow".into());
-        system.font_id(&narrow).expect("the proportional style exists");
-        let catalog = system.monospaced_font_styles("Noto Sans").unwrap();
-        assert!(catalog.select("Narrow", crate::FontWeight::NORMAL).unwrap().missing);
-        let regular = catalog.select("Regular", crate::FontWeight::NORMAL).unwrap();
-        assert_eq!(regular.bold.name, "Bold");
-    }
-
-    #[test]
-    fn font_styles_keep_the_contrast_between_regular_and_bold() {
-        let mono = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSansMono[wght].ttf")).unwrap();
-        let italic = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans-Italic[wght].ttf")).unwrap();
-        let system = font_catalog(vec![mono, italic]);
-        assert!(system.monospaced_font_styles("Noto Sans").unwrap().styles.is_empty(), "italic instances aren't upright styles");
-        let catalog = system.monospaced_font_styles("Noto Sans Mono").unwrap();
-        let medium = catalog.select("Medium", crate::FontWeight::NORMAL).unwrap();
-        assert!(!medium.missing);
-        assert_eq!(medium.normal.weight, crate::FontWeight(500.0));
-        // The bundled family stops at Bold. A family with a wider range
-        // can keep the full 300-unit difference on either side of Regular.
-        assert_eq!(medium.bold.weight, crate::FontWeight::BOLD);
-        let mut range = catalog.clone();
-        let face = |name: &str, weight| crate::FontFaceStyle { name: name.into(), weight, ..medium.normal.clone() };
-        range.styles.insert(0, face("Light", crate::FontWeight::LIGHT));
-        range.styles.push(face("ExtraBold", crate::FontWeight::EXTRA_BOLD));
-        assert_eq!(range.select("Light", crate::FontWeight::NORMAL).unwrap().bold.weight, crate::FontWeight::SEMIBOLD);
-        assert_eq!(range.select("Medium", crate::FontWeight::NORMAL).unwrap().bold.weight, crate::FontWeight::EXTRA_BOLD);
-        range.styles.retain(|s| s.weight != crate::FontWeight::BOLD);
-        let tied = range.select("", crate::FontWeight::NORMAL).unwrap();
-        assert_eq!(tied.bold.weight, crate::FontWeight::EXTRA_BOLD, "a tie goes to the heavier face");
-        let mut pair = catalog.clone();
-        pair.styles.retain(|s| matches!(s.name.as_str(), "Regular" | "Bold"));
-        assert_eq!(pair.select("", crate::FontWeight::NORMAL).unwrap().bold.name, "Bold");
-        let normal = system.font_id(&medium.normal.font(catalog.family.clone())).unwrap();
-        let bold = system.font_id(&medium.bold.font(catalog.family.clone())).unwrap();
-        assert_ne!(normal, bold);
-        assert_eq!(system.advance(normal, system.glyph_for_char(normal, 'M').unwrap()).unwrap().width, system.advance(bold, system.glyph_for_char(bold, 'M').unwrap()).unwrap().width);
-        let heaviest = catalog.styles.last().unwrap();
-        let selected = catalog.select(&heaviest.name, crate::FontWeight::NORMAL).unwrap();
-        assert_eq!(selected.normal, selected.bold);
-        let missing = catalog.select("Retired style", crate::FontWeight(900.0)).unwrap();
-        assert!(missing.missing);
-        assert_eq!(missing.normal.name, "Regular");
-        let carried = catalog.select("", crate::FontWeight(500.0)).unwrap();
-        assert_eq!(carried.normal.name, "Medium");
-        assert!(!carried.missing);
-    }
-
-    #[test]
-    fn font_styles_do_not_invent_faces_for_a_static_medium_font() {
-        let mut data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSansMono[wght].ttf")).unwrap();
-        let medium_id = {
-            let font = FontRef::new(&data).unwrap();
-            font.named_instances().iter().find(|i| font.localized_strings(i.subfamily_name_id()).english_or_first().unwrap().to_string() == "Medium").unwrap().subfamily_name_id().to_u16()
-        };
-        let records = name_records(&mut data);
-        let medium = records.iter().find(|r| r[6..8] == medium_id.to_be_bytes()).unwrap();
-        let description: [u8; 4] = medium[8..12].try_into().unwrap();
-        for record in records {
-            if [2, 17].contains(&u16::from_be_bytes(record[6..8].try_into().unwrap())) {
-                record[8..12].copy_from_slice(&description);
-            }
-        }
-        let os2 = table_offset(&mut data, b"OS/2");
-        data[os2 + 4..os2 + 6].copy_from_slice(&500u16.to_be_bytes());
-        table_record(&mut data, b"fvar")[..4].copy_from_slice(b"xvar");
-        let system = font_catalog(vec![data]);
-        let catalog = system.monospaced_font_styles("Noto Sans Mono").unwrap();
-        assert_eq!(catalog.styles.iter().map(|s| (s.name.as_str(), s.weight)).collect::<Vec<_>>(), [("Medium", crate::FontWeight(500.0))]);
-        let selected = catalog.select("Removed style", crate::FontWeight::NORMAL).unwrap();
-        assert!(selected.missing);
-        assert_eq!(selected.normal, selected.bold, "a single-face family must not invent heavier styles");
-        let face = system.font_id(&selected.normal.font(catalog.family.clone())).unwrap();
-        assert!(system.glyph_for_char(face, 'M').is_some());
-    }
-
-    /// A word joiner (U+2060) inside a word takes no room and draws
-    /// nothing: "Air⁠Pods" (joined so Chrome lists Olo's sources by their
-    /// names, `olo_system::audio::listed_name`) lays out as "AirPods" does.
-    #[test]
-    fn a_word_joiner_is_nothing_to_see() {
-        let system = OloTextSystem::new();
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).expect("Olo's Noto Sans");
-        system.add_fonts(vec![Cow::Owned(data)]).unwrap();
-        let id = system.font_id(&crate::font("Noto Sans")).unwrap();
-        let line = |t: &str| system.layout_line(t, px(13.0), &[FontRun { len: t.len(), font_id: id, size: None }]);
-        let (plain, joined) = (line("AirPods Pro"), line("Air\u{2060}Pods Pro"));
-        assert_eq!(plain.width, joined.width);
-        // Each letter where it was (the joiner's 3 bytes, at 3, between).
-        let at = |l: &crate::LineLayout, index: usize| l.runs.iter().flat_map(|r| r.glyphs.iter()).find(|g| g.index == index).map(|g| g.position.x);
-        for i in [0, 1, 2, 3, 4, 8] {
-            let j = if i < 3 { i } else { i + 3 };
-            assert_eq!(at(&plain, i), at(&joined, j), "the letter at {i}");
-        }
-    }
-
-    /// How long a line never laid out before takes, as a table's cells
-    /// are (`cargo test --release -p olo-interface shaping_cost -- --ignored --nocapture`).
-    #[test]
-    #[ignore]
-    fn shaping_cost() {
-        let system = OloTextSystem::new();
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).expect("Olo's Noto Sans");
-        system.add_fonts(vec![Cow::Owned(data)]).unwrap();
-        let id = system.font_id(&crate::font("Noto Sans")).unwrap();
-        let cells = |n: usize, round: usize| -> Vec<String> {
-            (0..n)
-                .map(|i| match i % 6 {
-                    0 => format!("{}", 100_000 + i * 7 + round * 1_000_000),
-                    1 => format!("{}.{} MB", i % 997, round),
-                    2 => format!("kworker/u{}:{}-events_unbound{round}", i % 64, i % 9),
-                    3 => format!("{}:{:02}.{:02}", i % 60, i % 59, round % 100),
-                    4 => format!("{}.{} KB/s", i % 512, round),
-                    _ => format!("Nov {} {:02}:{:02}", 1 + i % 30, i % 24, round % 60),
-                })
-                .collect()
-        };
-        // (Warm: the faces' tables, plans.)
-        for line in cells(500, 0) {
-            system.layout_line(&line, px(13.0), &[FontRun { len: line.len(), font_id: id, size: None }]);
-        }
-        let mut best = f64::MAX;
-        for round in 1..8 {
-            let lines = cells(1000, round);
-            let t = std::time::Instant::now();
-            for line in &lines {
-                system.layout_line(line, px(13.0), &[FontRun { len: line.len(), font_id: id, size: None }]);
-            }
-            best = best.min(t.elapsed().as_secs_f64() * 1e6 / lines.len() as f64);
-        }
-        eprintln!("a new line laid out in {best:.2} µs");
-    }
-
-    /// A glyph with sharp corners (w, v, A), emboldened as small text
-    /// is, never spills out of its bitmap: a pixel its outline doesn't
-    /// touch stays empty, at every size, scale and subpixel offset. (A
-    /// w's points once reached past its box, and the rows they crossed
-    /// were left grey: a box round the letter.)
-    #[test]
-    fn sharp_glyphs_stay_in_their_box() {
-        use kurbo::Shape as _;
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).expect("Olo's Noto Sans");
-        let font = FontRef::new(&data).expect("a font");
-        let outlines = font.outline_glyphs();
-        let charmap = font.charmap();
-        let mut raster = ab_glyph_rasterizer::Rasterizer::new(0, 0);
-        let mut worst = (0u8, String::new());
-        for ch in "wvWVyAMk".chars() {
-            let glyph_id = charmap.map(ch).expect("in the font");
-            let glyph = outlines.get(glyph_id).expect("an outline");
-            for points in [9.0f32, 10.5, 11.0, 12.0, 13.0, 15.0, 18.0, 20.0] {
-                for scale in [1.0f32, 1.5, 2.0] {
-                    for x in 0..SUBPIXEL_VARIANTS_X {
-                        let params = RenderGlyphParams {
-                            font_id: FontId(0),
-                            glyph_id: GlyphId(glyph_id.to_u32()),
-                            font_size: px(points),
-                            subpixel_variant: point(x, 0),
-                            scale_factor: scale,
-                            is_emoji: false,
-                            rendering: TextRendering::Unhinted,
-                        };
-                        let ppem = points * scale;
-                        let (b, pixels) = draw_outline(&outlines, &Location::default(), None, &mut raster, &params, ppem).expect("drawn");
-                        // The outline as drawn: placed and emboldened alike.
-                        let mut path = kurbo::BezPath::new();
-                        let mut pen = Pen { path: &mut path, x: f64::from(x) / f64::from(SUBPIXEL_VARIANTS_X), across: 1.0 };
-                        glyph.draw(DrawSettings::unhinted(Ppem::new(ppem), &Location::default()), &mut pen).expect("an outline");
-                        let path = embolden(&path, f64::from(darkening(points) * scale / 2.0));
-                        let (w, h) = (b.size.width.0 as usize, b.size.height.0 as usize);
-                        for (i, &a) in pixels.iter().enumerate() {
-                            let (px0, py0) = ((i % w) as f64 + f64::from(b.origin.x.0), (i / w) as f64 + f64::from(b.origin.y.0));
-                            let touched = (0..64).any(|k| path.winding(kurbo::Point::new(px0 + (k % 8) as f64 / 8.0 + 1.0 / 16.0, py0 + (k / 8) as f64 / 8.0 + 1.0 / 16.0)) != 0);
-                            if !touched && a > worst.0 {
-                                worst = (a, format!("{ch:?} at {points} pt, {scale}×, variant {x}, pixel {} of {w}×{h}", i));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // (A pixel the outline only grazes between samples may hold a few
-        // levels.)
-        assert!(worst.0 <= 24, "ink outside the outline: {}/255 ({})", worst.0, worst.1);
-    }
-
-    /// Glyphs are filled to their true coverage: each pixel of Noto
-    /// Sans's letters, emboldened as small text is, at the sizes text
-    /// takes at every scale and a subpixel offset, within a few levels of
-    /// grey of 16 × 16 samples of the outline (vello_cpu's fill, before,
-    /// was up to 57 levels off on curves).
-    #[test]
-    fn fill_is_exact() {
-        use kurbo::Shape as _;
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/fonts/NotoSans[wght].ttf")).expect("Olo's Noto Sans");
-        let font = FontRef::new(&data).expect("a font");
-        let outlines = font.outline_glyphs();
-        let charmap = font.charmap();
-        let mut raster = ab_glyph_rasterizer::Rasterizer::new(0, 0);
-        let (mut worst, mut total, mut n) = (0u32, 0u64, 0u64);
-        for ppem in [10.5f32, 13.0, 16.5, 22.0, 36.0] {
-            for ch in "AaBgQ@&8e(ß".chars() {
-                let Some(glyph) = charmap.map(ch).and_then(|g| outlines.get(g)) else {
-                    continue;
-                };
-                let mut path = kurbo::BezPath::new();
-                let mut pen = Pen { path: &mut path, x: 0.3, across: 1.0 };
-                glyph.draw(DrawSettings::unhinted(Ppem::new(ppem), &Location::default()), &mut pen).expect("an outline");
-                let path = embolden(&path, 0.05);
-                let b = path.control_box();
-                let (x0, y0) = (b.x0.floor(), b.y0.floor());
-                let (w, h) = ((b.x1.ceil() - x0) as usize, (b.y1.ceil() - y0) as usize);
-                let ours = fill(&mut raster, &path, (-x0, -y0), w, h);
-                for (i, &a) in ours.iter().enumerate() {
-                    let (x, y) = ((i % w) as f64 + x0, (i / w) as f64 + y0);
-                    let inside = (0..256).filter(|k| path.winding(kurbo::Point::new(x + (k % 16) as f64 / 16.0 + 1.0 / 32.0, y + (k / 16) as f64 / 16.0 + 1.0 / 32.0)) != 0).count();
-                    let d = (i32::from(a) - (inside as f64 * 255.0 / 256.0).round() as i32).unsigned_abs();
-                    worst = worst.max(d);
-                    total += u64::from(d);
-                    n += 1;
-                }
-            }
-        }
-        let mean = total as f64 / n as f64;
-        // (The samples are within a few levels themselves.)
-        assert!(worst <= 10 && mean < 1.5, "worst {worst}/255, mean {mean:.3}/255 over {n} pixels");
-    }
-
-    /// Emboldening grows a square by `r` on every side, and shrinks a
-    /// hole in it, whichever way its contours run.
-    #[test]
-    fn embolden_grows_outlines_and_shrinks_holes() {
-        use kurbo::Shape as _;
-        for flip in [false, true] {
-            let square = |x0: f64, y0: f64, s: f64, cw: bool| {
-                let mut pts = vec![(x0, y0), (x0 + s, y0), (x0 + s, y0 + s), (x0, y0 + s)];
-                if !cw {
-                    pts.reverse();
-                }
-                pts
-            };
-            let mut path = kurbo::BezPath::new();
-            for (contour, cw) in [(square(0.0, 0.0, 10.0, !flip), !flip), (square(3.0, 3.0, 4.0, flip), flip)] {
-                let _ = cw;
-                path.move_to(contour[0]);
-                for p in &contour[1..] {
-                    path.line_to(*p);
-                }
-                path.close_path();
-            }
-            let grown = embolden(&path, 0.5);
-            // Outer 11 × 11, hole 3 × 3.
-            assert!((grown.area().abs() - (121.0 - 9.0)).abs() < 1e-9, "{}", grown.area());
-        }
-    }
-}
+mod tests;

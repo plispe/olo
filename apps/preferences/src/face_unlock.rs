@@ -145,8 +145,8 @@ fn link(proxy: olo_kit::Proxy) -> &'static Link {
                             });
                             sh.lock().unwrap().looks = None;
                             match r.as_deref() {
+                                Ok(answer) if let Some(e) = olo_system::face::refused(answer) => said(&sh, Some(crate::security_keys::refused(e)), None),
                                 Ok("enrolled") => said(&sh, None, Some("Set up: a look now stands for your password.")),
-                                Ok("wrong-password") => said(&sh, Some(olo_kit::words::tr("That password isn’t right.").into()), None),
                                 Ok("no-face") => said(&sh, Some(olo_kit::words::tr("Your face wasn’t seen well enough: sit facing the camera, at arm’s length, and try again.").into()), None),
                                 Ok("no-camera") => said(&sh, Some(olo_kit::words::tr("The infrared camera couldn’t be opened (its shutter, or another program).").into()), None),
                                 Ok(other) => said(&sh, Some(olo_kit::tr!("It wasn’t set up ({}).", other)), None),
@@ -155,7 +155,7 @@ fn link(proxy: olo_kit::Proxy) -> &'static Link {
                         }
                         Request::Forget(password) => match olo_system::face::forget(&password).as_deref() {
                             Ok("forgotten") => said(&sh, None, Some("Your face was forgotten.")),
-                            Ok("wrong-password") => said(&sh, Some(olo_kit::words::tr("That password isn’t right.").into()), None),
+                            Ok(answer) if let Some(e) = olo_system::face::refused(answer) => said(&sh, Some(crate::security_keys::refused(e)), None),
                             Ok(other) => said(&sh, Some(olo_kit::tr!("It wasn’t forgotten ({}).", other)), None),
                             Err(e) => said(&sh, Some(olo_kit::tr!("It wasn’t forgotten ({}).", e)), None),
                         },
@@ -298,12 +298,16 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         } else if busy {
             ui.note("Working…");
         } else if let Some(e) = error {
-            ui.add(StringView::new(e).wrap(true));
+            ui.problem_note(e);
         } else if let Some(n) = note {
             ui.note(n);
         }
     });
 }
+
+#[cfg(test)]
+#[path = "../../../tools/dev/test_dir.rs"]
+mod test_dir;
 
 #[cfg(test)]
 mod tests {
@@ -316,8 +320,11 @@ mod tests {
 
     #[test]
     fn face_service_lookup_takes_only_a_regular_absolute_build_marker() {
-        const CHILD: &str = "OLO_TEST_FACE_BUILD_FIFO";
-        if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        let invocation = crate::test_invocation::Invocation { marker: "OLO_TEST_FACE_BUILD_FIFO", test, args: &["--exact", test, "--nocapture"] };
+        if invocation.is_child() {
+            let root = std::env::current_dir().unwrap();
             let bin = root.join("bin");
             let share = root.join("share/olo");
             let build = root.join("tree/target/release");
@@ -349,14 +356,8 @@ mod tests {
             return;
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-            .env_clear()
-            .env(CHILD, dir.path())
-            .current_dir(dir.path())
-            .spawn()
-            .unwrap();
+        let dir = test_dir::new("face-build-");
+        let mut child = invocation.prepare(Command::new(std::env::current_exe().unwrap()).env_clear()).current_dir(dir.path()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait().unwrap() {

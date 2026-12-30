@@ -19,6 +19,8 @@ use olo_protocol::{Appearance, Client, ClientError, Event, EventKind, OutputInfo
 use olo_sync::RwLock;
 use olo_theme::{Palette, ThemeMode};
 
+pub use olo_interface::reduce_motion;
+
 static PALETTE: RwLock<Option<Arc<Palette>>> = RwLock::new(None);
 static INITIAL_SETTINGS: olo_sync::Mutex<()> = olo_sync::Mutex::new(());
 
@@ -35,7 +37,7 @@ pub(crate) fn usable_area_in(display: olo_interface::Bounds<olo_interface::Pixel
     area_in(display, |u| Some(u.area))
 }
 
-fn area_in(display: olo_interface::Bounds<olo_interface::Pixels>, pick: impl FnOnce(&UsableArea) -> Option<olo_protocol::Frame>) -> Option<olo_protocol::Frame> {
+fn area_in<T>(display: olo_interface::Bounds<olo_interface::Pixels>, pick: impl FnOnce(&UsableArea) -> Option<T>) -> Option<T> {
     let (x, y) = (f32::from(display.origin.x), f32::from(display.origin.y));
     let (w, h) = (f32::from(display.size.width), f32::from(display.size.height));
     // (The one whose middle is on that display: an area is always within
@@ -51,9 +53,27 @@ fn area_in(display: olo_interface::Bounds<olo_interface::Pixels>, pick: impl FnO
 /// This includes Deskbar's corner column but excludes rows and other
 /// panels. An older window server supplies only the area for windows.
 pub fn free_area_in(display: olo_interface::Bounds<olo_interface::Pixels>) -> Option<olo_interface::Bounds<olo_interface::Pixels>> {
+    area_in(display, |u| u.free).map(|free| local_rect(display, free))
+}
+
+fn local_rect(display: olo_interface::Bounds<olo_interface::Pixels>, frame: olo_protocol::Frame) -> olo_interface::Bounds<olo_interface::Pixels> {
     use olo_interface::{Bounds, point, px, size};
-    let free = area_in(display, |u| u.free)?;
-    Some(Bounds::new(point(px(free.x as f32), px(free.y as f32)) - display.origin, size(px(free.width as f32), px(free.height as f32))))
+    Bounds::new(point(px(frame.x as f32), px(frame.y as f32)) - display.origin, size(px(frame.width as f32), px(frame.height as f32)))
+}
+
+/// Room for desktop icons, relative to the display's top left.
+#[derive(Default, PartialEq)]
+pub struct DesktopArea {
+    /// Space between edge panels. Older servers can omit it.
+    pub free: Option<olo_interface::Bounds<olo_interface::Pixels>>,
+    /// Areas where Bottom surfaces take clicks from the desktop.
+    pub exclusions: Vec<olo_interface::Bounds<olo_interface::Pixels>>,
+}
+
+/// Read the panels and Bottom surfaces from the same layout.
+pub fn desktop_area_in(display: olo_interface::Bounds<olo_interface::Pixels>) -> DesktopArea {
+    area_in(display, |area| Some(DesktopArea { free: area.free.map(|f| local_rect(display, f)), exclusions: area.desktop_exclusions.iter().map(|&f| local_rect(display, f)).collect() }))
+        .unwrap_or_default()
 }
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -74,22 +94,53 @@ pub fn on_free_areas_changed(f: impl Fn() + Send + Sync + 'static) {
 /// Where windows go now, kept: if it changed, the windows that fit what
 /// they show fit it again (their frames, each on its looper).
 fn apply_usable(areas: Vec<UsableArea>) {
-    let free_changed = {
+    let (windows_changed, free_changed) = {
         let mut kept = USABLE.write().unwrap_or_else(|e| e.into_inner());
         if *kept == areas {
             return;
         }
-        let changed = kept.len() != areas.len() || kept.iter().zip(&areas).any(|(a, b)| a.output != b.output || a.free != b.free);
+        let outputs = kept.len() != areas.len() || kept.iter().zip(&areas).any(|(a, b)| a.output != b.output);
+        let windows = outputs || kept.iter().zip(&areas).any(|(a, b)| a.area != b.area);
+        let icons = outputs || kept.iter().zip(&areas).any(|(a, b)| a.free != b.free || a.desktop_exclusions != b.desktop_exclusions);
         *kept = areas;
-        changed
+        (windows, icons)
     };
-    olo_interface::all_windows(|cx| cx.send_root::<crate::app::Frame>(crate::app::FrameMessage::Displays));
+    if windows_changed {
+        olo_interface::all_windows(|cx| cx.send_root::<crate::app::Frame>(crate::app::FrameMessage::Displays));
+    }
     if free_changed {
         let hooks: Vec<Hook> = FREE_AREAS_CHANGED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
             hook();
         }
     }
+}
+
+// A cold palette can set the language for the whole test process. Only
+// tests with private servers should read desktop settings or OLO_LANGUAGE.
+#[cfg(test)]
+static TEST_SERVER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn enable_test_server() {
+    TEST_SERVER.set(()).unwrap();
+}
+
+#[cfg(test)]
+fn has_test_server() -> bool {
+    TEST_SERVER.get().is_some()
+}
+
+fn desktop_settings() -> Option<Settings> {
+    #[cfg(test)]
+    if !has_test_server() {
+        return None;
+    }
+    #[cfg(feature = "lint")]
+    if crate::lint::resident() {
+        return None;
+    }
+    olo_kit_base::settings::current()
 }
 
 /// The palette windows draw in. From any thread: a looper reads it as it
@@ -101,7 +152,7 @@ pub fn palette() -> Arc<Palette> {
     // (Asked before the program has started following the look: the
     // look it starts with.)
     let startup = StartupLanguage::capture();
-    let settings = olo_kit_base::settings::current();
+    let settings = desktop_settings();
     if let Some(palette) = kept_palette() {
         return palette;
     }
@@ -111,7 +162,7 @@ pub fn palette() -> Arc<Palette> {
     if let Some(palette) = kept_palette() {
         return palette;
     }
-    let palette = Arc::new(initial(settings, language).palette());
+    let palette = Arc::new(initial(settings.as_ref(), language).palette());
     PALETTE.write().unwrap_or_else(|e| e.into_inner()).get_or_insert(palette).clone()
 }
 
@@ -131,7 +182,11 @@ pub(crate) fn set_palette(palette: Arc<Palette>) -> bool {
 /// Services and glance providers refresh the clock and the language
 /// together. Keep both if the server is between runs.
 pub(crate) fn choose_language() {
-    let setting = olo_kit_base::settings::current().map(|s| {
+    #[cfg(test)]
+    if !has_test_server() {
+        return;
+    }
+    let setting = desktop_settings().map(|s| {
         crate::when::set_twenty_four_hour(s.clock.twenty_four_hour);
         s.language
     });
@@ -140,23 +195,38 @@ pub(crate) fn choose_language() {
     }
 }
 
-fn startup_words(startup: StartupLanguage, settings: Option<&Settings>) -> PreparedLanguage {
-    startup.prepare(settings.map_or("", |s| s.language.as_str()))
+fn startup_words(startup: StartupLanguage, settings: Option<&Settings>) -> Option<PreparedLanguage> {
+    #[cfg(test)]
+    if !has_test_server() {
+        return None;
+    }
+    // The resident lint already chose its language at startup. Its
+    // first window can have selected another one before asking for colors.
+    #[cfg(feature = "lint")]
+    if crate::lint::resident() {
+        return None;
+    }
+    Some(startup.prepare(settings.map_or("", |s| s.language.as_str())))
 }
 
-fn initial(settings: Option<Settings>, language: PreparedLanguage) -> Appearance {
+fn initial(settings: Option<&Settings>, language: Option<PreparedLanguage>) -> Appearance {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    if let Some(s) = &settings {
+    if let Some(s) = settings {
+        olo_xdg::experimental::set_otalk_enabled(s.otalk_enabled());
         set_keys(&s.keyboard);
         crate::tip::set_delay(s.tip_delay_ms);
         crate::when::set_twenty_four_hour(s.clock.twenty_four_hour);
         olo_interface::set_natural_swiping(s.touchpad.natural_swiping());
+        olo_interface::set_wheel_speed(s.wheel_speed);
+        olo_interface::set_reduce_motion(s.appearance.reduce_motion());
         crate::widgets::strip::set_dot_fade(s.unread_dot_fade());
     }
     // (The words' language with the look: before any window is made.)
-    language.apply();
+    if let Some(language) = language {
+        language.apply();
+    }
     // (Outside Olo, for tests and screenshots: `$OLO_LOOK` names the theme.)
-    let mut a = settings.map(|s| s.appearance).unwrap_or_else(|| Appearance { look: env("OLO_LOOK").unwrap_or_else(|| olo_theme::looks::DEFAULT.into()), ..Appearance::default() });
+    let mut a = settings.map(|s| s.appearance.clone()).unwrap_or_else(|| Appearance { look: env("OLO_LOOK").unwrap_or_else(|| olo_theme::looks::DEFAULT.into()), ..Appearance::default() });
     if let Some(mode) = env("OLO_THEME") {
         a.effective_theme = if mode == "dark" { ThemeMode::Dark } else { ThemeMode::Light };
     }
@@ -212,22 +282,25 @@ fn feed() -> Option<(Client, Snapshot)> {
     Some((client, snapshot))
 }
 
-/// Sets the look up and follows app_server's.
-pub(crate) fn init() {
+/// Follow app_server's look and give the application the settings
+/// that went into its first frame.
+pub(crate) fn init() -> Option<Settings> {
     let startup = StartupLanguage::capture();
     let follows = olo_protocol::socket_path().is_some();
+    #[cfg(test)]
+    let follows = follows && has_test_server();
     let (mut first, snapshot) = if follows { feed() } else { None }.map(|(client, snapshot)| (Some(client), snapshot)).unwrap_or_default();
     let language = startup_words(startup, snapshot.settings.as_ref());
     {
         let _initial = INITIAL_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
-        let appearance = initial(snapshot.settings, language);
+        let appearance = initial(snapshot.settings.as_ref(), language);
         olo_xdg::themes::set(appearance.icons());
         set_palette(Arc::new(appearance.palette()));
     }
     apply_outputs(&snapshot.outputs);
     apply_usable(snapshot.usable);
     if !follows {
-        return;
+        return snapshot.settings;
     }
     std::thread::Builder::new()
         .name("theme-watch".into())
@@ -256,6 +329,7 @@ pub(crate) fn init() {
             }
         })
         .ok();
+    snapshot.settings
 }
 
 fn follow_outputs(outputs: &[OutputInfo]) {
@@ -273,11 +347,15 @@ fn set_keys(keyboard: &olo_protocol::KeyboardSettings) {
 /// The settings as they are now: the windows draw again if the look
 /// changed.
 fn look(settings: Settings) {
+    let keys = olo_kit_base::keys::generation();
+    let apps_changed = olo_xdg::experimental::set_otalk_enabled(settings.otalk_enabled());
     set_keys(&settings.keyboard);
     // (How long a tip waits: the desktop's, for every program at once.)
     crate::tip::set_delay(settings.tip_delay_ms);
     // (And which way a swipe goes Back: the touchpad's natural swiping.)
     olo_interface::set_natural_swiping(settings.touchpad.natural_swiping());
+    olo_interface::set_wheel_speed(settings.wheel_speed);
+    let motion_changed = olo_interface::set_reduce_motion(settings.appearance.reduce_motion());
     // (And whether a tab's red dot fades once read, and over how long.)
     crate::widgets::strip::set_dot_fade(settings.unread_dot_fade());
     // (And the clock's 12 or 24 hours: every time said again in them.)
@@ -289,7 +367,7 @@ fn look(settings: Settings) {
     let (colours, icons) = (set_palette(Arc::new(a.palette())), olo_xdg::themes::set(a.icons()));
     // (Another language: every window says its words again.)
     let words = std::env::var_os("OLO_LANGUAGE").is_none_or(|v| v.is_empty()) && olo_kit_base::words::set(&settings.language);
-    if colours || icons || words || clock {
+    if colours || icons || words || clock || apps_changed || motion_changed || keys != olo_kit_base::keys::generation() {
         olo_interface::refresh_all_windows();
     }
 }
@@ -354,15 +432,25 @@ mod tests {
     const TEST_GUARD: Duration = Duration::from_secs(30);
 
     fn in_private_session(cases: &[&str], body: impl FnOnce(&str, PathBuf)) {
-        const CHILD: &str = "OLO_TEST_THEME_WATCH";
-        let Ok(case) = std::env::var(CHILD) else {
+        in_session("OLO_TEST_THEME_WATCH", cases, &[], |case, socket| {
+            enable_test_server();
+            body(case, socket);
+        });
+    }
+
+    fn in_session(marker: &str, cases: &[&str], environment: &[(&str, &str)], body: impl FnOnce(&str, PathBuf)) {
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        let invocation = crate::test_invocation::Invocation { marker: "OLO_TEST_THEME_PARENT", test, args: &["--exact", test, "--nocapture"] };
+        if !invocation.is_child() {
             for case in cases {
                 let dir = tempfile::tempdir().unwrap();
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                let output = invocation
+                    .prepare(cmd.env_clear())
                     .current_dir(dir.path())
-                    .env_clear()
-                    .env(CHILD, case)
+                    .envs(environment.iter().copied())
+                    .env(marker, case)
                     .env("HOME", dir.path())
                     .env("TMPDIR", dir.path())
                     .env("XDG_RUNTIME_DIR", dir.path())
@@ -374,7 +462,8 @@ mod tests {
                 assert!(output.status.success() && report.contains("test result: ok. 1 passed;"), "{case}: {report}{}", String::from_utf8_lossy(&output.stderr));
             }
             return;
-        };
+        }
+        let case = std::env::var(marker).unwrap();
         std::thread::spawn(|| {
             std::thread::sleep(TEST_GUARD);
             std::process::exit(2);
@@ -409,7 +498,7 @@ mod tests {
 
     fn area(width: i32) -> Vec<UsableArea> {
         let area = olo_protocol::Frame { x: 0, y: 0, width, height: 800 };
-        vec![UsableArea { output: "test-output".into(), area, free: Some(area) }]
+        vec![UsableArea { output: "test-output".into(), area, free: Some(area), desktop_exclusions: Vec::new() }]
     }
 
     fn output(hdr: bool) -> Vec<OutputInfo> {
@@ -450,6 +539,31 @@ mod tests {
                 Reply::Event { event: Event::UsableAreasChanged { areas: area(width + 1) } },
             ],
         );
+    }
+
+    #[test]
+    fn kit_tests_ignore_the_desktop_they_inherit() {
+        let german = [("OLO_LANGUAGE", "de"), ("LC_ALL", "de_DE.UTF-8"), ("OLO_TEST_THEME_WATCH", "stale"), ("OLO_TEST_GLANCE_CLOCK", "stale")];
+        in_session("OLO_TEST_INHERITED_DESKTOP", &["German desktop"], &german, |_, socket| {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut client = connect(&listener);
+                let mut request = String::new();
+                if client.read_line(&mut request).unwrap() != 0 {
+                    answer(&mut client, [Reply::Settings { settings: tell_settings("de", ThemeMode::Dark) }]);
+                }
+                request
+            });
+            palette();
+            assert_eq!(words::current().code, "en");
+            choose_language();
+            assert_eq!(words::current().code, "en");
+            init();
+            assert_eq!(words::current().code, "en");
+            // An empty connection ends the server if the kit left it alone.
+            drop(UnixStream::connect(socket).unwrap());
+            assert_eq!(server.join().unwrap(), "");
+        });
     }
 
     #[test]
@@ -532,6 +646,96 @@ mod tests {
             assert_eq!(startup, ("fr", true, olo_protocol::CommandKey::Alt));
             assert_eq!(mode, ThemeMode::Dark);
             assert_eq!(after, startup, "the cold palette reply restored older settings");
+        });
+    }
+
+    #[test]
+    fn motion_follows_appearance_without_a_palette_change() {
+        in_private_session(&["motion"], |_, _| {
+            let mut settings = tell_settings("en", ThemeMode::Light);
+            assert!(!reduce_motion());
+            settings.appearance.reduce_motion = Some(true);
+            initial(Some(&settings), None);
+            assert!(reduce_motion());
+            settings.appearance.reduce_motion = Some(false);
+            look(settings.clone());
+            assert!(!reduce_motion());
+            settings.appearance.reduce_motion = Some(true);
+            look(settings);
+            assert!(reduce_motion());
+        });
+    }
+
+    #[test]
+    fn reduce_motion_keeps_direct_and_momentum_scroll_but_stops_the_bounce() {
+        use olo_interface::{Elastic, ScrollKind, TouchPhase};
+        in_private_session(&["bounce"], |_, _| {
+            let mut scroll = Elastic::default();
+            let mut at = point(px(0.), px(0.));
+            scroll.set_extent(size(px(50.), px(100.)), size(px(100.), px(100.)));
+            let outside = point(px(30.), px(15.));
+            scroll.scroll(&mut at, outside, ScrollKind::Fingers, TouchPhase::Moved);
+            assert!(scroll.stretched());
+            let mut settings = tell_settings("en", ThemeMode::Light);
+            settings.appearance.reduce_motion = Some(true);
+            look(settings.clone());
+            assert_eq!(scroll.offset(at), (at, false));
+            assert!(!scroll.stretched());
+            assert!(!scroll.scroll(&mut at, outside, ScrollKind::Fingers, TouchPhase::Moved));
+            assert!(scroll.scroll(&mut at, point(px(-10.), px(-15.)), ScrollKind::Fingers, TouchPhase::Moved));
+            assert_eq!(at, point(px(-10.), px(-15.)));
+            assert!(scroll.scroll(&mut at, point(px(-100.), px(-200.)), ScrollKind::Glide, TouchPhase::Moved));
+            assert_eq!(at, point(px(-50.), px(-100.)));
+            settings.appearance.reduce_motion = Some(false);
+            look(settings);
+            assert_eq!(scroll.offset(at), (at, false));
+            assert!(!scroll.stretched());
+        });
+    }
+
+    #[test]
+    fn desktop_subscribers_follow_a_bottom_surface_without_a_panel_change() {
+        in_private_session(&["Bottom"], |_, _| {
+            let display = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+            let (tx, rx) = mpsc::channel();
+            let mut layout = area(1280);
+            layout[0].desktop_exclusions.push(olo_protocol::Frame { x: 1080, y: 650, width: 200, height: 150 });
+            apply_usable(layout);
+            on_free_areas_changed(move || tx.send(desktop_area_in(display).exclusions).unwrap());
+            assert_eq!(rx.recv_timeout(TEST_GUARD).unwrap(), [Bounds::new(point(px(1080.), px(650.)), size(px(200.), px(150.)))]);
+            apply_usable(area(1280));
+            assert!(rx.recv_timeout(TEST_GUARD).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn tracker_and_deskbar_start_with_the_settings_received_during_setup() {
+        in_private_session(&["one connection"], |_, socket| {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let mut conn = connect(&listener);
+                // The open connection still works. A second settings
+                // request from the window loop can no longer reach it.
+                std::fs::remove_file(&socket).unwrap();
+                expect_subscription(&mut conn);
+                answer(&mut conn, [Reply::Ok]);
+                assert!(matches!(heard(&mut conn), Request::GetSettings));
+                answer(&mut conn, [Reply::Settings { settings: Settings::default() }]);
+                assert!(matches!(heard(&mut conn), Request::UsableAreas));
+                answer(&mut conn, [Reply::UsableAreas { areas: area(600) }]);
+                assert!(matches!(heard(&mut conn), Request::Outputs));
+                let mut settings = Settings::default();
+                settings.tracker.column_width = 316;
+                settings.deskbar.main_display_only = true;
+                answer(&mut conn, [Reply::Event { event: Event::SettingsChanged { settings } }, Reply::Outputs { outputs: output(false) }]);
+            });
+            let (send, received) = mpsc::channel();
+            crate::app::run_with_settings("olo.test.startup-settings", move |app, settings| {
+                send.send(settings.map(|s| (s.tracker.column_width, s.deskbar.main_display_only))).unwrap();
+                app.quit();
+            });
+            server.join().unwrap();
+            assert_eq!(received.recv_timeout(TEST_GUARD).unwrap(), Some((316, true)));
         });
     }
 
@@ -678,12 +882,15 @@ mod tests {
     fn a_display_finds_its_own_usable_area() {
         let area = |x, w| olo_protocol::Frame { x, y: 0, width: w, height: 800 };
         let old = serde_json::json!({"output": "eDP-1", "area": area(0, 1104)});
-        *USABLE.write().unwrap() = vec![serde_json::from_value(old).unwrap(), UsableArea { output: "DP-1".into(), area: area(1360, 1664), free: Some(area(1360, 1840)) }];
+        *USABLE.write().unwrap() =
+            vec![serde_json::from_value(old).unwrap(), UsableArea { output: "DP-1".into(), area: area(1360, 1664), free: Some(area(1360, 1840)), desktop_exclusions: vec![area(3000, 200)] }];
         let display = |x: f32, w: f32| Bounds::new(point(px(x), px(0.0)), size(px(w), px(800.0)));
         assert_eq!(usable_area_in(display(0.0, 1280.0)), Some(area(0, 1104)));
         assert_eq!(usable_area_in(display(1280.0, 1920.0)), Some(area(1360, 1664)));
         assert_eq!(free_area_in(display(0.0, 1280.0)), None);
         assert_eq!(free_area_in(display(1280.0, 1920.0)), Some(display(80.0, 1840.0)));
+        assert!(desktop_area_in(display(0., 1280.)).exclusions.is_empty());
+        assert_eq!(desktop_area_in(display(1280., 1920.)).exclusions, [display(1720., 200.)]);
         assert_eq!(usable_area_in(display(-1920.0, 1920.0)), None);
         USABLE.write().unwrap().clear();
     }

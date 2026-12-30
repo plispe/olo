@@ -187,7 +187,7 @@ fn approval_cannot_change_a_different_account_or_publish_twice() {
     let steps: Vec<_> = rows.iter().map(|ev| &ev.payload["account_step"]["step"]).collect();
     assert_eq!(json!(steps), json!(["change_requested", "changed", "finished"]));
     assert!(!json!(rows).to_string().contains(target));
-    let list = Request::ActivityList { tree_id: "t".into(), kinds: vec![], archived: false, before_seq: None, limit: 0, news_after: None, sort: None, skip: 0 };
+    let list = Request::ActivityList { tree_id: "t".into(), kinds: vec![], archived: false, before_seq: None, limit: 0, news_after: None, sort: None, skip: 0, counts: false };
     let Some(ResponseData::Activity(page)) = ask(&eng, &person("ana"), list).data else { panic!("no Activity") };
     assert!(rows.iter().all(|ev| page.items.iter().any(|item| item.seq == ev.seq)));
 }
@@ -220,6 +220,13 @@ fn antigravity_changes_mode_on_its_own_word_and_says_why_it_did_not() {
     };
     say("1.6.1\n");
     eng.agy_auth.override_cli(cli, agy.clone());
+    let action = |params: Value| ask(&eng, &person("ana"), serde_json::from_value(json!({"method":"provider_accounts","params":params})).unwrap());
+    let preview = || action(json!({"action":"mode","revision":1,"cli":cli,"target":"account_pool"}));
+    if case == "refused" {
+        // The private Token Manager socket has no listener yet.
+        let reply = preview();
+        assert_eq!(reply.error_code.as_deref(), Some(r#"mode_refused {"reason":"token_manager"}"#));
+    }
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
     let (steps, received) = std::sync::mpsc::channel();
     let accounts = root.join("pool.accounts");
@@ -282,8 +289,6 @@ fn antigravity_changes_mode_on_its_own_word_and_says_why_it_did_not() {
             .unwrap();
         }
     });
-    let action = |params: Value| ask(&eng, &person("ana"), serde_json::from_value(json!({"method":"provider_accounts","params":params})).unwrap());
-    let preview = || action(json!({"action":"mode","revision":1,"cli":cli,"target":"account_pool"}));
     let confirm = |operation: &str| action(json!({"action":"confirm","revision":1,"cli":cli,"operation":operation,"consent":true}));
     let row = || {
         let reply = action(json!({"action":"list","revision":1}));
@@ -352,7 +357,7 @@ fn antigravity_changes_mode_on_its_own_word_and_says_why_it_did_not() {
     assert_eq!(failed["mode_failure"], json!({"at":eng.clock_ms(),"target":"account_pool","cause":{"reason":"older","needs":[1,5,30],"has":[1,5,21]}}));
     assert_eq!((&failed["mode"], &failed["phase"]), (&before["mode"], &before["phase"]));
     assert!(!eng.changing_mode(cli) && received.try_recv().is_err(), "a change that could not start began");
-    let request = Request::ActivityList { tree_id: "site".into(), kinds: vec![], archived: false, before_seq: None, limit: 0, news_after: None, sort: None, skip: 0 };
+    let request = Request::ActivityList { tree_id: "site".into(), kinds: vec![], archived: false, before_seq: None, limit: 0, news_after: None, sort: None, skip: 0, counts: false };
     let Some(ResponseData::Activity(page)) = ask(&eng, &person("ana"), request).data else { panic!("no Activity") };
     assert_eq!(page.items.iter().filter(|i| i.line.ends_with(older)).count(), 1, "Activity did not say why");
     // The next preview is a new attempt. Nobody confirms it, so the preview itself has to

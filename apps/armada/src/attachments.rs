@@ -37,6 +37,7 @@ use olo_kit::{ClickEvent, WindowCx};
 
 use super::*;
 use crate::message_row::MessageFrom;
+use crate::pins::PinOf;
 use crate::transfers::{Clipboard, Source};
 
 /// Whose files: the bar of a tab, or a pin's `attach` block.
@@ -46,14 +47,14 @@ pub enum AttachFor {
     Pin(PinSlot),
 }
 
-/// A pin's `attach` block: the host and project its pin is of (the app's keys for them),
-/// the pin, and the block's id.
+/// A pin's `attach` block: its pin (one made again by its name is another), and the block's
+/// id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PinSlot {
-    pub host: String,
-    pub tree: String,
-    pub pin: String,
+    pub of: PinOf,
     pub block: String,
+    /// Another agent can take this handle while the file panel is open.
+    pub agent_id: String,
 }
 
 /// A file attached: its name, its size when it was attached (or why it has none), and
@@ -114,7 +115,7 @@ impl Attached {
     /// Its size as the row says it.
     pub fn size_said(&self) -> String {
         match self.size {
-            Ok(size) => olo_armada_proto::files::size_said(size),
+            Ok(size) => olo_kit_base::files::format_size(size),
             Err(Unsized::Folder) => olo_kit::words::tr("a folder").to_owned(),
             Err(Unsized::NotAFile) => olo_kit::words::tr("not a file").to_owned(),
             Err(Unsized::Unreadable) => olo_kit::words::tr("can’t be read").to_owned(),
@@ -343,22 +344,21 @@ impl ArmadaApp {
         match msg {
             AttachMsg::Choose(of) => {
                 let Some((key, _)) = self.draft_owner_of(from) else { return };
+                self.coming(from, &key);
+                cx.invalidate();
                 let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
                 let to = cx.messenger();
                 olo_kit::file_panel::show("Attach Files", olo_kit::file_panel::FilePanel::open(home).multiple(), move |answer| {
                     let chosen = match answer.result {
                         olo_kit::file_panel::PanelResult::Chosen(path) => vec![path],
                         olo_kit::file_panel::PanelResult::Several(paths) => paths,
-                        olo_kit::file_panel::PanelResult::Cancelled => return,
+                        olo_kit::file_panel::PanelResult::Cancelled => Vec::new(),
                     };
                     to.send(Msg::Attach(AttachMsg::Chosen(of, key, chosen)));
                 });
             }
             // (To the draft it was chosen for: kept with it where another is in the bar.)
-            AttachMsg::Chosen(_, key, paths) => {
-                self.message_attach(from, &key, paths.into_iter().map(Attached::file).collect());
-                cx.invalidate();
-            }
+            AttachMsg::Chosen(_, key, paths) => self.files_came(from, &key, paths.into_iter().map(Attached::file).collect(), cx),
             // (Anywhere on the bar. What it takes none of now, or can't be sent, isn't
             // attached, and its line says why: a folder, as a pin's block says it.)
             AttachMsg::Dropped(_, paths) => {
@@ -379,6 +379,8 @@ impl ArmadaApp {
             }
             AttachMsg::Paste(of) => {
                 let Some((key, _)) = self.draft_owner_of(from) else { return };
+                self.coming(from, &key);
+                cx.invalidate();
                 let to = cx.messenger();
                 crate::transfers::read_files_or_picture(move |held| {
                     to.send(Msg::Attach(AttachMsg::Pasted(of, key, held)));
@@ -388,10 +390,9 @@ impl ArmadaApp {
                 let files = match held {
                     Clipboard::Files(paths) => paths.into_iter().map(Attached::file).collect(),
                     Clipboard::Picture { mime, bytes } => vec![Attached::picture(&mime, bytes)],
-                    Clipboard::Text(_) | Clipboard::TextTooLarge | Clipboard::Nothing => return,
+                    Clipboard::Text(_) | Clipboard::TextTooLarge | Clipboard::Nothing => Vec::new(),
                 };
-                self.message_attach(from, &key, files);
-                cx.invalidate();
+                self.files_came(from, &key, files, cx);
             }
             // (The bar's field has the keyboard's paste of its own.)
             AttachMsg::Keyboard(..) => {}
@@ -413,5 +414,54 @@ impl ArmadaApp {
                 cx.invalidate();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_short_attachment_names_fit_at_fractional_scales() {
+        let language = crate::projects::test_host::alone_in_each(&["de"], "attachments::tests::three_short_attachment_names_fit_at_fractional_scales");
+        struct Files([Attached; 3]);
+        impl View for Files {
+            type Message = ();
+
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                let mut column = div().size_full().flex().flex_col().gap(px(m::TIGHT));
+                for left in 0..4 {
+                    let row = attached_row(&self.0, 636., &format!("files-{left}"), |_| |_, _| {});
+                    column = column.child(div().pl(px(left as f32)).child(row));
+                }
+                column.into_element()
+            }
+        }
+        let _lint = olo_kit::lint::Lint::new();
+        let names = ["readme.txt", "cover.png", "release.pdf"];
+        let sizes = [1, 1536, 4];
+        let dir = crate::test_dir::TestDir::new("attached-files");
+        let files = std::array::from_fn(|i| {
+            let name = names[i];
+            let path = dir.join(name);
+            std::fs::File::create(&path).unwrap().set_len(sizes[i]).unwrap();
+            Attached::file(path)
+        });
+        let window = open_window(WindowOptions::new("Attachments", 640., 196.), move |_| Files(files));
+        let amounts = sizes.map(|size| format!("({})", olo_kit_base::files::format_size(size)));
+        if language.as_deref() == Some("de") {
+            assert_eq!(amounts, ["(1 Byte)", "(1,5 KB)", "(4 Byte)"]);
+        }
+        let mut missing = Vec::new();
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            window.with(move |cx| cx.set_headless_scale(scale));
+            olo_kit::lint::until_drawn(&window, "attachment scale", move |_, cx| cx.scale_factor() == scale);
+            let lines = olo_kit::lint::drawn(&window, olo_kit::review::drawn_lines);
+            if names.into_iter().chain(amounts.iter().map(String::as_str)).any(|text| lines.iter().filter(|(line, ..)| line == text).count() != 4) {
+                missing.push((scale, lines));
+            }
+        }
+        window.close();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 }

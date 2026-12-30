@@ -7,18 +7,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use olo_armada_proto::activity::{ActivityFind, ActivityKind, ActivitySort, ActivitySortBy, ActivityState};
 use olo_armada_proto::{
-    AgentManifest, AgentState, AgyLoginSession, AgyLoginState, AuthLevel, BoardSection, CallerContext, CliKind, DEFAULT_HOST_USER, ENV_AGENT, ENV_SESSION, ENV_TREE, Effort, MessageEnvelope, Request, ResponseData,
-    RpcEnvelope, RpcReply, ScreenFillDestination, TargetSelector, TreeManifest, UserIdentity, VaultFieldPayload, WaitState, new_id, now_ms,
+    AgentManifest, AgentState, AgyLoginSession, AgyLoginState, AuthLevel, BoardSection, CallerContext, CliKind, DEFAULT_HOST_USER, ENV_AGENT, ENV_SESSION, ENV_TREE, Effort, MessageEnvelope, Request,
+    ResponseData, RpcEnvelope, RpcReply, ScreenFillDestination, TargetSelector, TreeManifest, UserIdentity, VaultFieldPayload, WaitState, new_id, now_ms,
 };
-use olo_armada_proto::activity::{ActivityKind, ActivitySort, ActivitySortBy, ActivityState};
 use olo_screen_fill_wire::{Find as FillFind, REFUSED_EXIT as FILL_REFUSED, Refusal as FillRefusal, Report as FillReport};
 
 use crate::provision::{format_authorized_key, setup_host};
 use crate::quic_server::run_quic_bridge;
-use olo_armada_proto::{VaultKeyUse, VaultOptions, VaultShare, VaultSharing};
 use crate::server::{RpcFailure, default_socket_path, default_state_dir, run_daemon, unix_rpc, unix_rpc_tracked};
 use crate::stdio_bridge::run_stdio_bridge;
+use olo_armada_proto::{VaultKeyUse, VaultOptions, VaultShare, VaultSharing};
 
 const SCREEN_STOP_HELP: &str = "  oa screen stop SCREEN...
         For an agent, NAME means a screen in its current run. For a person, NAME means an account screen.
@@ -50,6 +50,10 @@ AN AGENT'S RULES (there is no sandbox):
   - Your temporary folder is $TMPDIR (your own, in ~/tmp): never /tmp or /var/tmp.
   - When your harness refuses something you need, tell your lead with `oa tell` (none: the
     person you work for, in words): exactly what was refused and why you need it; then wait.
+  - Answer a message with `oa reply ID TEXT`, using the id in its line. A person reads your
+    reply beside their message bar and may never open your terminal, so put the whole answer
+    in it. Reply when you have the answer or the work is done. If that will take a while,
+    first say in one line what you will do. A reply needs no reply, and neither does news.
   - Never look for another way round a refusal: no other command, script, tool or agent to
     do what was refused.
     A command a refusal or `oa --help` names for what you may do is yours to use: that is no way round.
@@ -89,15 +93,15 @@ DAEMON & IDENTITY:
 
 PROJECTS (every agent and terminal is in one; `oa` calls a project a tree, and TREE is its id):
   oa project list                                The host's projects: name, id, agents running, lead,
-                                                 accent colour (where one has one), folder.
+                                                 accent color (where one has one), folder.
                                                  To an agent its own; to a lead every one, with the lead
                                                  it may write to (oa tell TREE/LEAD), never another's folder
-  oa project create NAME --folder DIR [--make-folder] [--accent COLOUR]
+  oa project create NAME --folder DIR [--make-folder] [--accent COLOR]
                                                  Make a project (a person's alone): its id is made from
                                                  its name; --make-folder makes a folder that isn't there
   oa project rename TREE NAME                    Rename a project
   oa project folder TREE DIR [--make-folder]     Give a project another folder (what runs stays where it is)
-  oa project accent TREE COLOUR|none             Set or clear a project's accent colour (teal, purple, pink or none)
+  oa project accent TREE COLOR|none             Set or clear a project's accent color (teal, purple, pink or none)
 
 PERSISTENT AGENT TREE (a project by its manifest):
   The project's named lead can rename it, change its folder and apply its
@@ -232,13 +236,22 @@ INBOX, MESSAGING & APPROVALS:
   oa send TREE HANDLE [TEXT] --attach PATH…      A person's message with files: each put in the agent's
                                                  own folder first, then named to it (no words: by their
                                                  names). An agent sends files with `oa file send`
-  oa tell TREE/HANDLE TEXT|--file PATH [--reply-to SID] [--relayed-from PERSON]
-                                                 The daemon names the sender. People can write to any
+  oa tell TREE/HANDLE TEXT|--file PATH [--no-reply] [--to-session SID] [--relayed-from PERSON]
+                                                 The daemon names the sender. --no-reply: news, whose
+                                                 reader isn't asked to answer. People can write to any
                                                  agent. Only agents can use --relayed-from to pass on
                                                  a person's words within their own project.
                                                  To write outside its project, an agent must be the
                                                  lead and write as itself to the other project's lead.
+  oa reply ID TEXT|--file PATH                   Answer a message, by the id in its line (its beginning
+                                                 is enough where only one message matches). It goes to
+                                                 whoever sent that message: a person reads it beside
+                                                 their message bar in Olo Agent Armada, an agent in its
+                                                 conversation. An agent answers only what was given to
+                                                 it, and may answer one message more than once
+  oa thread ID                                   A message with everything linked to it, in order
   oa inbox TREE HANDLE [--pinned]                List agent durable inbox (--pinned: its reminders)
+  oa inbox TREE HANDLE --id ITEM_ID              Show the sender, delivery status and full message
   oa inbox unpin TREE HANDLE ITEM_ID             Remove a reminder (as oa reminder rm)
   oa reminder list TREE HANDLE                   An agent's reminders: given to it again, under the
                                                  line of who set each, each time it compacts
@@ -282,7 +295,7 @@ SLOTS, LOCKS AND JOBS (the skill says when to use which, with a worked line for 
                                                  Exits with CMD's code; 124 if not had in time
   oa lock exec NAME [--timeout S] -- CMD...      The same, one at a time (a landing, a live test run).
                                                  A lock's name is the host's, as a slot's is: name it
-                                                 for what it guards (`olo-main-landing`, `port-8443`)
+                                                 for what it guards (`invoice-import`, `port-8443`)
   oa slot list | oa lock list                    Who holds each, who waits
   oa slot set NAME PLACES                        A slot's size: how many may hold it at once, a place
                                                  being one heavy thing (one build, one test run, one
@@ -309,7 +322,7 @@ SLOTS, LOCKS AND JOBS (the skill says when to use which, with a worked line for 
                                                  where it failed and its log's last 4 KB say a model
                                                  provider had no room (503, overloaded)
   oa job wait JOB_ID... [--timeout S]            Exits with the job's code: 124 still running when the
-                                                 time is up, 125 cancelled, 1 couldn't start
+                                                 time is up, 125 canceled, 1 couldn't start
   oa job show JOB_ID | oa job cancel JOB_ID
   oa job rerun JOB_ID                            A person's: the job run again as it was asked (an
                                                  agent's in its sandbox, still its), once it has
@@ -436,7 +449,7 @@ AGENT PINS (small windows of an agent's own making, pinned in the app; the skill
 
 ACTIVITY (what concerns the people of a tree: files sent, pins, what an agent asks of them,
 an agent stopped or out of quota, a failed job, and what each person did; the app's Activity tab):
-  oa activity TREE [--kind file|pin|wants|agent|job|people]… [--archived] [--before SEQ] [--limit N]
+  oa activity TREE [--kind file|pin|wants|agent|job|message|people]… [--archived] [--before SEQ] [--limit N]
                                                  Newest first (the lead: the tree's; an agent: its own
         and its agents'); each item's SEQ, when, what, and answered (by whom) or removed where it
         is now. What people did is listed, never counted as new; --json says how the host knew each
@@ -444,8 +457,23 @@ an agent stopped or out of quota, a failed job, and what each person did; the ap
                                                  In the order of a column of the app's: oldest first,
         by name, or by kind (files, pins, wants, agents, jobs, people) then words; --down the
         other way; alike, newest first. Pages past the first N with --skip
+  oa activity TREE --find TEXT [--sort …] [--before SEQ] [--limit N]
+                                                 Search the whole history the tree keeps, past what
+        the list reaches: words and \"phrases\" anywhere in an item, -word to leave out,
+        kind:files|pins|wants-you|agents|messages|people|archived, by:HANDLE (or a person's name),
+        when:today|yesterday|week|month (this computer's clock), is:new|seen (a person's); at
+        most 32 words and filters. Finds the newest 5,000 at most. Pages and orders as the list.
+        A search that begins with -- is written with an =: --find='--force'
+  oa activity TREE show SEQ… [--json]            Items whole, however old: what, who, when (here and
+        in UTC), how each stands now, its file (name, size, SHA-256, item id, whether still on
+        the host), the whole words and the answer, and the files a person's message carried
+        (where they are, to the agent they were sent to). What a reference copied from
+        Activity ends with; an item gone or not yours to see is said not shown
   oa activity TREE mark SEQ… --seen|--unseen|--archive|--unarchive
-                                                 A person's own marks (an agent has none)
+                                                 A person's own marks (an agent has none): --unseen
+        keeps an item unread in the app till they mark it seen, open it or archive it
+        (--archive marks it seen too, so the two aren't given together, and an archived item
+        stays seen until it is unarchived)
 
 FILES BOTH WAYS (send a file to the person; a file the person pasted):
   oa file send PATH… [--note TEXT]               Send files to the people of your tree: kept on the
@@ -455,16 +483,18 @@ FILES BOTH WAYS (send a file to the person; a file the person pasted):
         A file the person pasted or dropped into your terminal is in your own folder, read-only,
         its path typed at your prompt (…/agents/ID/files/NAME): read it there, copy it to change it;
         it goes once older than the tree's retention_days, so copy what you need longer than that
-  oa file pasted TREE HANDLE [--rm NAME… | --all]
-                                                 A person's: what was pasted into an agent (name,
-        size, when), and removing it (the folder holds 4 GB)
+  oa file pasted TREE HANDLE [--rm [--] NAME… | --all]
+        List or remove files pasted into an agent’s folder (people only, 4 GB).
+        For names that start with --, put -- after --rm, as in --rm -- --draft
 
 REMOTE TOKEN MANAGER & AGENT SCREENS:
   oa pool status                                 Show accounts, quota and usage (people only)
   oa pool enable ID | oa pool disable ID | oa pool rm ID
   oa screen list [--tree TREE] | oa screen start NAME [--width W] [--height H] [--assign HANDLE] [-- CMD...]
         a real Olo screen on this host (Agent Screens, set up from the app); started by an
-        agent it is that agent's. Drive it with olo-screen (look, tree, click, type, run: olo-screen --help).
+        agent it is that agent's. See olo-screen --help for look, tree, click, type and run.
+        If setup came after this agent started, olo-screen may be missing from PATH.
+        Its usual location is ~/.local/share/olo/desktop/bin/olo-screen.
         The list shows screens you may act on. A person can limit it to one project with --tree.
 {SCREEN_STOP}
   oa screen assign NAME [HANDLE]
@@ -543,7 +573,7 @@ PROVIDERS, SKILLS, TOKEN MANAGER & DIRECT ACCOUNT SIGN-IN:
   oa skill list [--json]                         Olo's skills for each harness here: where it reads them, how they stand
   oa skill install [CLI...]                      Put them there now, as whoever runs this, no daemon (none named: each
                                                  harness on the host); an agent's own CLAUDE_CONFIG_DIR/CODEX_HOME too
-  oa skill show [NAME]                           Print one (olo-agent-armada, the default; olo-screens)
+  oa skill show [NAME]                           Print a bundled skill. The default is olo-agent-armada.
   oa agy status | oa agy login                   Shortcuts for Antigravity direct sign-in
 ";
 
@@ -577,7 +607,7 @@ fn verb_help(args: &[String]) -> Option<String> {
         let Some(forms) = line.strip_prefix("  oa ") else { continue };
         let matches_verb = forms.split(" | oa ").any(|form| {
             let mut words = form.split_whitespace();
-            verb.iter().all(|arg| words.next().is_some_and(|syntax| syntax.split('|').any(|name| name == *arg))) && matches!(words.next(), Some("TREE" | "TREE/HANDLE"))
+            verb.iter().all(|arg| words.next().is_some_and(|syntax| syntax.split('|').any(|name| name == *arg))) && matches!(words.next(), Some("TREE" | "TREE/HANDLE" | "ID"))
         });
         if matches_verb {
             for &line in std::iter::once(&line).chain(lines[at + 1..].iter().take_while(|line| line.starts_with("   "))) {
@@ -589,11 +619,22 @@ fn verb_help(args: &[String]) -> Option<String> {
     (!usage.is_empty()).then(|| format!("Usage\n{usage}"))
 }
 
+/// The RPC commands take text. Report the position of an invalid
+/// argument without printing a message or credential it might hold.
+pub fn text_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    args.enumerate().map(|(i, word)| word.into_string().map_err(|_| eprintln!("error: argument {} must be UTF-8", i + 1)).ok()).collect()
+}
+
 pub fn run_from_args(args: Vec<String>) -> i32 {
-    if let [verb, socket, revision] = args.as_slice() && verb == "mcp-pipe" {
+    if let [verb, socket, revision] = args.as_slice()
+        && verb == "mcp-pipe"
+    {
         return i32::from(integrations::pipe(socket, revision).is_err());
     }
-    if let [hook, status, program] = args.as_slice() && hook == "hook" && status == "quota-v1" {
+    if let [hook, status, program] = args.as_slice()
+        && hook == "hook"
+        && status == "quota-v1"
+    {
         return crate::status::run(program);
     }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -667,12 +708,14 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     }
     // (Olo's skills where this account's harnesses read them, as whoever runs it, with no
     // daemon: `run_skill`.)
-    if args[0] == "skill" && match args.get(1).map(String::as_str) {
-        Some("list") => args[2..].iter().all(|a| a == "--json"),
-        Some("show") => args.len() <= 3,
-        None | Some("install" | "--json") => true,
-        _ => false,
-    } {
+    if args[0] == "skill"
+        && match args.get(1).map(String::as_str) {
+            Some("list") => args[2..].iter().all(|a| a == "--json"),
+            Some("show") => args.len() <= 3,
+            None | Some("install" | "--json") => true,
+            _ => false,
+        }
+    {
         return run_skill(&args[1..]);
     }
     // (A harness's hook, given by the daemon as it started the agent: see `run_hook`.)
@@ -693,8 +736,10 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         let rest: Vec<String> = args[2..].iter().filter(|a| *a != "--json").cloned().collect();
         return crate::pin_file_cmd::run(&rest, json);
     }
-    // An MCP server can take its own --json after the separator.
-    let options = if args[0] == "mcp" { before_flags(&args).0.len() } else { args.len() };
+    // After the separator, --json can be a pasted filename or an MCP server's option.
+    let mut command = args.iter().map(String::as_str).filter(|arg| *arg != "--json");
+    let pasted = command.next() == Some("file") && command.next() == Some("pasted");
+    let options = if args[0] == "mcp" || pasted { before_flags(&args).0.len() } else { args.len() };
     let json_out = args[..options].iter().any(|a| a == "--json");
     let clean: Vec<String> = args.into_iter().enumerate().filter_map(|(i, a)| (i >= options || a != "--json").then_some(a)).collect();
     if clean.is_empty() {
@@ -770,7 +815,7 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
 
     // (`--allow-sudo` of `oa agent add`, `lead launch` and `assist`, before ARMADA-HOST-15
     // (2026-12-08): taken, and said to do nothing.)
-    if clean[0] != "daemon" && clean.iter().any(|w| w == "--allow-sudo") {
+    if clean[0] != "daemon" && !pasted && clean.iter().any(|w| w == "--allow-sudo") {
         eprintln!("note: --allow-sudo does nothing now: an agent may use sudo as the host account may");
     }
     let guarded_fill = clean[0] == "screen" && matches!(clean.get(1).map(String::as_str), Some("fill" | "paste-secret"));
@@ -810,35 +855,40 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
     // them: the message names them as the host answered. An agent's are named as given,
     // and the daemon refuses them in its words. A press's files, the same, put for the
     // pin's owner by the block each is for: `pin_cmd::put_for_press`.)
-    let (req, put) = match req {
-        Request::Send { selector, text, envelope, pin, place, about, files } if !files.is_empty() => {
+    let (req, put, put_in) = match req {
+        Request::Send { mut selector, text, envelope, pin, place, about, files, reply_to } if !files.is_empty() => {
             let as_agent = std::env::var(ENV_AGENT).is_ok_and(|a| !a.is_empty());
             let handle = selector.handles.first().cloned().unwrap_or_default();
-            let names = if as_agent {
-                files.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect()
+            let (names, put_in) = if as_agent {
+                (files.iter().map(|p| Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())).collect(), None)
             } else {
-                match crate::file_cmd::put_for_message(&sock, caller.user.as_ref(), &selector.tree_id, &handle, &files) {
-                    Ok(names) => names,
+                let put = crate::file_cmd::agent_id_of(&sock, caller.user.as_ref(), &selector.tree_id, &handle).and_then(|id| {
+                    let names = crate::file_cmd::put_for_message(&sock, caller.user.as_ref(), &selector.tree_id, &handle, id.as_deref(), &files);
+                    Ok((names.map_err(|e| e.said(&selector.tree_id, &handle))?, id))
+                });
+                match put {
+                    Ok(put) => put,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return 1;
                     }
                 }
             };
+            selector.agent_id.clone_from(&put_in);
             let put = if as_agent { Vec::new() } else { names.clone() };
-            ((Request::Send { selector, text, envelope, pin, place, about, files: names }), put)
+            ((Request::Send { selector, text, envelope, pin, place, about, files: names, reply_to }), put, put_in)
         }
-        Request::PinAction { tree_id, name, action, values, attached: Some(asked), grid, ticked } => match crate::pin_cmd::put_for_press(&sock, caller.user.as_ref(), &tree_id, &name, asked) {
-            Ok(put) => {
+        Request::PinAction { tree_id, name, action, values, attached: Some(asked), grid, ticked, .. } => match crate::pin_cmd::put_for_press(&sock, caller.user.as_ref(), &tree_id, &name, asked) {
+            Ok((put, put_in, created_at)) => {
                 let names = put.files.values().flatten().cloned().collect();
-                (Request::PinAction { tree_id, name, action, values, attached: Some(put), grid, ticked }, names)
+                (Request::PinAction { tree_id, name, owner_id: put_in.clone(), expected_created_at: Some(created_at), action, values, attached: Some(put), grid, ticked }, names, put_in)
             }
             Err(e) => {
                 eprintln!("error: {e}");
                 return 1;
             }
         },
-        req => (req, Vec::new()),
+        req => (req, Vec::new(), None),
     };
     // (Only these agents' events: sorted here too, for a daemon from before `--handle`.)
     let watched: Vec<String> = match &req {
@@ -853,9 +903,20 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         let wait = env.request.answered_within();
         unix_rpc_tracked(&sock, &env, olo_armada_proto::WIRE_LEVEL, wait)
     } else {
-        send_with_files(&sock, &env, put).map_err(RpcFailure::BeforeRequest)
+        send_with_files(&sock, &env, put, put_in.as_deref()).map_err(RpcFailure::BeforeRequest)
     };
     match reply.map(|mut reply| {
+        // (A host from before search and show doesn't know the request: said so.)
+        if matches!(env.request, Request::ActivitySearch { .. } | Request::ActivityShow { .. })
+            && reply.error_code.as_deref() == Some("invalid_json")
+            && reply.error.as_deref().is_some_and(|e| e.contains("unknown variant"))
+        {
+            reply = olo_armada_proto::RpcReply::err(
+                env.id,
+                "host_too_old",
+                "This host’s Armada is older than searching Activity and showing an item whole (oa activity --find, oa activity show). Update Olo Agent Armada on the host and try again.",
+            );
+        }
         if let Some(ResponseData::Events { standing_boxes, waiting_for_lead, events, .. }) = reply.data.as_mut().filter(|_| !watched.is_empty()) {
             standing_boxes.retain(|a| watched.contains(&a.handle));
             waiting_for_lead.retain(|a| watched.contains(&a.handle));
@@ -875,7 +936,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
             0
         }
         Ok(reply) => {
-            if reply.ok && let Some(target) = show {
+            if reply.ok
+                && let Some(target) = show
+            {
                 return show_agent(reply, target, json_out);
             }
             if let Some(ResponseData::ScreenFillReport(report)) = &reply.data {
@@ -990,7 +1053,7 @@ fn project_lines(data: Option<ResponseData>) -> Vec<String> {
     };
     if let Some(t) = made.as_ref().and_then(|id| trees.iter().find(|t| &t.tree_id == id)) {
         return vec![match &t.accent {
-            Some(colour) => format!("project “{}”: its id, for oa, is {}; its folder {}; its accent colour {colour}", t.name, t.tree_id, t.root_cwd),
+            Some(colour) => format!("project “{}”: its id, for oa, is {}; its folder {}; its accent color {colour}", t.name, t.tree_id, t.root_cwd),
             None => format!("project “{}”: its id, for oa, is {}; its folder {}", t.name, t.tree_id, t.root_cwd),
         }];
     }
@@ -1049,11 +1112,7 @@ impl<'a> ShowTarget<'a> {
     fn parse(words: &'a [String]) -> Result<Self, String> {
         const USAGE: &str = "usage: oa agent show TREE HANDLE, TREE/HANDLE or ID";
         match words {
-            [reference, ..] if reference.contains(char::is_whitespace)
-                || (reference.contains('/') && words.len() > 1) =>
-            {
-                Err("Give TREE/HANDLE or the ID by itself.".into())
-            }
+            [reference, ..] if reference.contains(char::is_whitespace) || (reference.contains('/') && words.len() > 1) => Err("Give TREE/HANDLE or the ID by itself.".into()),
             [reference] => match reference.split_once('/') {
                 Some((tree, handle)) if !tree.is_empty() && !handle.is_empty() && !handle.contains('/') => Ok(Self::Handle { tree, handle }),
                 None if olo_armada_proto::is_full_id(reference) => Ok(Self::Id(reference)),
@@ -1229,10 +1288,11 @@ fn show_agent(reply: RpcReply, target: ShowTarget<'_>, json_out: bool) -> i32 {
 }
 
 /// A request sent, a message (or a pin's press) whose files were `put` in its agent's own
-/// folder first: those taken away again where it is refused, and kept where no answer came,
-/// said so (it may have been taken all the same, and them with it: taken away, its agent
-/// was told of files that weren't there).
-fn send_with_files(sock: &Path, env: &RpcEnvelope, put: Vec<String>) -> Result<olo_armada_proto::RpcReply, String> {
+/// folder first, agent `put_in`'s by id: those taken away again where it is refused
+/// (`file_cmd::take_away`), and kept where no answer came, said so (it may have been taken
+/// all the same, and them with it: taken away, its agent was told of files that weren't
+/// there).
+fn send_with_files(sock: &Path, env: &RpcEnvelope, put: Vec<String>, put_in: Option<&str>) -> Result<olo_armada_proto::RpcReply, String> {
     // An older daemon rejects new enum values and silently ignores the
     // entire effort field of an assist. Check before it can apply half an edit.
     let new_level = |effort| matches!(effort, Some(Effort::Persistent | Effort::Ultra));
@@ -1265,7 +1325,7 @@ fn send_with_files(sock: &Path, env: &RpcEnvelope, put: Vec<String>) -> Result<o
                 return Ok(olo_armada_proto::RpcReply::err(env.id, "host_too_old", olo_armada_proto::ports::UPDATE));
             }
         } else if asks_accent && !host.project_accents {
-            return Ok(olo_armada_proto::RpcReply::err(env.id, "host_too_old", "This host’s Armada is older than accent colours. Update Olo Agent Armada on the host and try again."));
+            return Ok(olo_armada_proto::RpcReply::err(env.id, "host_too_old", "This host’s Armada is older than accent colors. Update Olo Agent Armada on the host and try again."));
         }
         if needs_update && host.wire < olo_armada_proto::ASTRA_EFFORTS_WIRE {
             return Ok(olo_armada_proto::RpcReply::err(
@@ -1288,9 +1348,9 @@ fn send_with_files(sock: &Path, env: &RpcEnvelope, put: Vec<String>) -> Result<o
         return reply;
     }
     match reply {
-        Ok(r) if !r.ok => {
-            let take = RpcEnvelope { id: 2, caller: env.caller.clone(), request: Request::PastedRemove { tree_id: tree, handle, names: put, all: false } };
-            let _ = unix_rpc(sock, &take);
+        Ok(mut r) if !r.ok => {
+            let left = crate::file_cmd::take_away(sock, &env.caller, &tree, &handle, put_in, put);
+            r.error.get_or_insert_default().push_str(&crate::file_cmd::left_said(&tree, &handle, &left));
             Ok(r)
         }
         Err(e) => Err(format!("{e}\nthe {what} may or may not have been taken: its files are in {handle}'s folder ({}); {shows} shows whether it was", put.join(", "))),
@@ -1444,19 +1504,23 @@ fn run_skill(args: &[String]) -> i32 {
         return 2;
     };
     let given = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let carried = skills::carried_for(&home);
+    // A request by name can show any bundled skill, even on a remote host.
+    let carried = if args.first().is_some_and(|a| a == "show") { skills::carried(true) } else { skills::carried_for(&home) };
     let on_host = |cli: CliKind| olo_armada_core::agy_auth::find_program(&home, cli).is_some();
     match args.first().map(String::as_str) {
         None | Some("list" | "--json") => {
+            let mut stands = BTreeMap::new();
             let rows: Vec<(CliKind, PathBuf, olo_armada_proto::SkillsStand, bool)> = HARNESSES
                 .iter()
                 .filter_map(|&cli| {
                     let folder = skills::folder(cli, &home, given("CLAUDE_CONFIG_DIR").as_deref())?;
-                    Some((cli, folder.clone(), skills::stand(&folder, &carried), on_host(cli)))
+                    let stand = *stands.entry(folder.clone()).or_insert_with(|| skills::stand(&folder, &carried));
+                    Some((cli, folder, stand, on_host(cli)))
                 })
                 .collect();
             if args.iter().any(|a| a == "--json") {
-                let json: Vec<serde_json::Value> = rows.iter().map(|(cli, folder, stand, program)| serde_json::json!({ "cli": cli, "folder": folder, "skills": stand, "program_on_host": program })).collect();
+                let json: Vec<serde_json::Value> =
+                    rows.iter().map(|(cli, folder, stand, program)| serde_json::json!({ "cli": cli, "folder": folder, "skills": stand, "program_on_host": program })).collect();
                 println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
             } else {
                 for (cli, folder, stand, program) in rows {
@@ -1505,8 +1569,8 @@ fn run_skill(args: &[String]) -> i32 {
             }
             for (folder, who) in folders {
                 let who = who.join(", ");
-                match skills::install(&folder, &carried) {
-                    Ok(written) if !written.is_empty() => println!("{who}: {} put in {}", written.join(" and "), folder.display()),
+                match skills::install_selected(&folder, &carried) {
+                    Ok((written, _)) if !written.is_empty() => println!("{who}: {} put in {}", written.join(" and "), folder.display()),
                     Ok(_) if skills::stand(&folder, &carried) == olo_armada_proto::SkillsStand::Own => println!("{who}: your own in {}, left alone", folder.display()),
                     Ok(_) => println!("{who}: up to date in {}", folder.display()),
                     Err(why) => {
@@ -1519,13 +1583,14 @@ fn run_skill(args: &[String]) -> i32 {
         }
         Some("show") => {
             let name = args.get(1).map_or(skills::ARMADA.name, String::as_str);
-            match [skills::ARMADA, skills::SCREENS].into_iter().find(|s| s.name == name) {
+            match carried.iter().find(|s| s.name == name) {
                 Some(skill) => {
                     print!("{}", skill.text);
                     0
                 }
                 None => {
-                    eprintln!("oa skill show: Olo has no skill `{name}` (olo-agent-armada, olo-screens)");
+                    let names = skills::selected(&home, true).iter().map(|s| s.name).collect::<Vec<_>>().join(", ");
+                    eprintln!("oa skill show: Olo has no skill `{name}` ({names})");
                     2
                 }
             }
@@ -1621,6 +1686,9 @@ pub fn run_hook(harness: &str, sock: &std::path::Path) -> i32 {
 /// from ben, sent from the oa command]").
 const OA_PLACE: &str = "the oa command";
 
+/// The kinds `oa activity TREE --kind` takes, as a refusal names them.
+const ACTIVITY_KINDS: &str = "file, pin, wants, agent, job, message or people";
+
 /// Claude Code's waiting hook (`oa hook claude-wait`), run by it async with `asyncRewake`
 /// at its session's start and each turn's end: asks the daemon on the agent's own socket
 /// ([`Request::AgentHookWait`]) and waits, as long as it takes, for its answer. Messages:
@@ -1652,7 +1720,13 @@ pub fn run_hook_wait(sock: &std::path::Path) -> i32 {
     // Code to go: whether it went. (A kernel with no pidfds, before 5.3: its parent is looked
     // for every 30 s.)
     let went = |on: Option<RawFd>, ms: i32| -> bool {
-        let ms = if parent_fd.is_some() { ms } else if !(0..=30_000).contains(&ms) { 30_000 } else { ms };
+        let ms = if parent_fd.is_some() {
+            ms
+        } else if !(0..=30_000).contains(&ms) {
+            30_000
+        } else {
+            ms
+        };
         let mut fds: Vec<libc::pollfd> = on.into_iter().chain(parent_fd.as_ref().map(|p| p.as_raw_fd())).map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         // SAFETY: `fds` is a live array of `fds.len()` pollfds.
         while unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
@@ -1801,7 +1875,9 @@ fn run_setup_host_cmd(args: &[String]) -> i32 {
     let bin = flag_val(args, "--bin").unwrap_or_else(|| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "/usr/local/bin/olo-armadad".into()));
     // (Its account's passwordless sudo, given before Ben's E5: refused, and why.)
     if args.iter().any(|a| a == "--allow-sudo") {
-        eprintln!("oa daemon setup-host: --allow-sudo is no more: with no sandbox, every agent the account runs would be root. For containers, Set Up's \"Let agents here run containers\" in Olo Agent Armada; to take back what an earlier setup gave, Set Up Again there, with \"Take back olo-agent-armada\u{2019}s passwordless sudo\" ticked.");
+        eprintln!(
+            "oa daemon setup-host: --allow-sudo is no more: with no sandbox, every agent the account runs would be root. For containers, Set Up's \"Let agents here run containers\" in Olo Agent Armada; to take back what an earlier setup gave, Set Up Again there, with \"Take back olo-agent-armada\u{2019}s passwordless sudo\" ticked."
+        );
         return 2;
     }
     let dry_run = args.iter().any(|a| a == "--dry-run");
@@ -1920,9 +1996,10 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
         Some("temp") => match a(1) {
             None => Ok(Request::TempUsage),
             Some("clean") => {
-                let given = options_of(&args[2..], &["--days"], &[])?;
+                let given = options_of(&args[2..], &["--days"], &["--if-unset"])?;
                 let days = given.get("--days").ok_or("usage: oa temp clean --days N (0 keeps everything)")?;
-                Ok(Request::TempClean { days: days.parse().map_err(|_| format!("--days needs a whole number of days, not `{days}`"))? })
+                let days = days.parse().map_err(|_| format!("--days needs a whole number of days, not `{days}`"))?;
+                Ok(if given.contains_key("--if-unset") { Request::TempCleanIfUnset { days } } else { Request::TempClean { days } })
             }
             _ => Err("usage: oa temp, or oa temp clean --days N".into()),
         },
@@ -1945,7 +2022,7 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
             _ => Err("usage: oa daemon start|status|hold|unhold|scrollback|setup-host".into()),
         },
         Some("project") => {
-            const USAGE: &str = "usage: oa project list | create NAME --folder DIR [--make-folder] [--accent COLOUR] | rename TREE NAME | folder TREE DIR [--make-folder] | accent TREE COLOUR|none";
+            const USAGE: &str = "usage: oa project list | create NAME --folder DIR [--make-folder] [--accent COLOR] | rename TREE NAME | folder TREE DIR [--make-folder] | accent TREE COLOR|none";
             let named = |i: usize| a(i).filter(|w| !w.starts_with("--")).map(str::to_owned).ok_or(USAGE);
             // (The words after a command's own, read in order: each option of `takes` once,
             // with its value where it takes one. Anything else is refused here, before
@@ -1967,9 +2044,9 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 }
                 let accent = match accents.as_slice() {
                     [] => None,
-                    _ if accents.contains(&None) => return Err("--accent takes a colour: teal, purple, pink or none".to_owned()),
+                    _ if accents.contains(&None) => return Err("--accent takes a color: teal, purple, pink or none".to_owned()),
                     [Some(one)] => Some((*one).to_owned()),
-                    many => return Err(format!("--accent was given more than once ({}). Give one colour.", many.iter().flatten().map(|g| format!("`{g}`")).collect::<Vec<_>>().join(" and "))),
+                    many => return Err(format!("--accent was given more than once ({}). Give one color.", many.iter().flatten().map(|g| format!("`{g}`")).collect::<Vec<_>>().join(" and "))),
                 };
                 Ok((folder, make_folder, accent))
             };
@@ -2023,8 +2100,7 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
             let tree_id = a(2).ok_or("missing TREE")?;
             let handle = flag_val(args, "--handle").unwrap_or_else(|| "lead".into());
             let cli = flag_val(args, "--cli").and_then(|s| CliKind::parse(&s)).unwrap_or(CliKind::Claude);
-            let cwd = flag_val(args, "--cwd").unwrap_or_else(|| ".".into());
-            let mut m = AgentManifest::minimal(tree_id, &handle, cli, &cwd);
+            let mut m = AgentManifest::minimal(tree_id, &handle, cli, agent_cwd(flag_val(args, "--cwd"))?);
             m.role = Some("lead".into());
             m.model = flag_val(args, "--model");
             if args.last().is_some_and(|a| a == "--effort") {
@@ -2114,11 +2190,11 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
         }
         Some("status-note") => Ok(Request::AgentSetStatusNote { tree_id: a(1).ok_or("missing TREE")?.into(), handle: a(2).ok_or("missing HANDLE")?.into(), note: a(3).map(str::to_owned) }),
         Some("session") if a(1) == Some("use") => {
-            let fresh = args.iter().any(|x| x == "--fresh");
-            let chosen = a(4).filter(|w| !w.starts_with("--")).map(str::to_owned);
-            if fresh == chosen.is_some() {
-                return Err("give the conversation's ID, or --fresh for none: one of them".into());
-            }
+            let chosen = match args.get(4..) {
+                Some([id]) if id == "--fresh" => None,
+                Some([id]) if !id.is_empty() && !id.starts_with("--") => Some(id.clone()),
+                _ => return Err("give one conversation ID or --fresh".into()),
+            };
             Ok(Request::SessionUse { tree_id: a(2).ok_or("missing TREE")?.into(), handle: a(3).ok_or("missing HANDLE")?.into(), conversation_id: chosen, conversation_cli: None })
         }
         Some("session") if a(1) == Some("list") => Ok(Request::SessionList { tree_id: a(2).ok_or("missing TREE")?.into(), handle: a(3).ok_or("missing HANDLE")?.into() }),
@@ -2188,9 +2264,10 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 };
                 let uid = unsafe { libc::getuid() };
                 let user_h = std::env::var("USER").unwrap_or_else(|_| "operator".into());
-                let envelope = MessageEnvelope::Human { user: UserIdentity { handle: user_h.clone(), email: String::new(), display_name: user_h, auth_level: AuthLevel::LocalPeer { uid } }, place: None };
+                let envelope =
+                    MessageEnvelope::Human { user: UserIdentity { handle: user_h.clone(), email: String::new(), display_name: user_h, auth_level: AuthLevel::LocalPeer { uid } }, place: None };
                 let selector = TargetSelector { tree_id, handles: vec![positionals[0].clone()], ..Default::default() };
-                return Ok(Request::Send { selector, text, envelope, pin: false, place: Some(OA_PLACE.into()), about: None, files: attach });
+                return Ok(Request::Send { selector, text, envelope, pin: false, place: Some(OA_PLACE.into()), about: None, files: attach, reply_to: None });
             }
             let text = match file {
                 Some(path) => words_of_file(&path)?,
@@ -2201,29 +2278,52 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
             let user_h = std::env::var("USER").unwrap_or_else(|_| "operator".into());
             let envelope = MessageEnvelope::Human { user: UserIdentity { handle: user_h.clone(), email: String::new(), display_name: user_h, auth_level: AuthLevel::LocalPeer { uid } }, place: None };
             // (A person's said to the agent as sent from here; an agent's is its own.)
-            Ok(Request::Send { selector: TargetSelector { tree_id, handles, tag, ..Default::default() }, text, envelope, pin, place: Some(OA_PLACE.into()), about: None, files: Vec::new() })
+            Ok(Request::Send {
+                selector: TargetSelector { tree_id, handles, tag, ..Default::default() },
+                text,
+                envelope,
+                pin,
+                place: Some(OA_PLACE.into()),
+                about: None,
+                files: Vec::new(),
+                reply_to: None,
+            })
         }
         Some("tell") => {
             let target = a(1).ok_or("usage: oa tell TREE/HANDLE TEXT")?;
             let (target_tree, target_handle) = target.split_once('/').ok_or("target must be TREE/HANDLE")?;
-            let text = if let Some(fp) = flag_val(args, "--file") { words_of_file(&fp)? } else { a(2).filter(|t| !t.starts_with("--")).ok_or("missing TEXT or --file PATH")?.to_owned() };
+            let no_reply = args.iter().any(|x| x == "--no-reply");
+            let text = match flag_val(args, "--file") {
+                Some(path) => words_of_file(&path)?,
+                // (The words after the target, `--no-reply` before them or after.)
+                None => args.iter().skip(2).find(|x| *x != "--no-reply").filter(|t| !t.starts_with("--")).ok_or("missing TEXT or --file PATH")?.to_owned(),
+            };
+            let session = to_session(args)?;
             let sender_agent = std::env::var(ENV_AGENT).unwrap_or_else(|_| "cli".into());
             let sender_tree = std::env::var(ENV_TREE).unwrap_or_else(|_| target_tree.to_owned());
             let sender_session_id = std::env::var(ENV_SESSION).unwrap_or_default();
             let envelope = if let Some(person) = flag_val(args, "--relayed-from") {
                 MessageEnvelope::Relayed { original_person: person, via_agent: sender_agent, via_session_id: sender_session_id }
             } else {
-                MessageEnvelope::Peer { sender_agent, sender_tree, sender_session_id, msg_id: new_id(), reply_to: flag_val(args, "--reply-to") }
+                MessageEnvelope::Peer { sender_agent, sender_tree, sender_session_id, msg_id: new_id(), reply_to: session.clone() }
             };
-            Ok(Request::Tell {
-                target_tree: target_tree.to_owned(),
-                target_handle: target_handle.to_owned(),
-                target_session_id: flag_val(args, "--reply-to"),
-                text,
-                envelope,
-                place: Some(OA_PLACE.into()),
-            })
+            Ok(Request::Tell { target_tree: target_tree.to_owned(), target_handle: target_handle.to_owned(), target_session_id: session, text, envelope, place: Some(OA_PLACE.into()), no_reply })
         }
+        Some("reply") => {
+            const USAGE: &str = "usage: oa reply ID TEXT|--file PATH (ID: the id in the message’s line)";
+            let message = a(1).filter(|id| !id.starts_with("--")).ok_or(USAGE)?.to_owned();
+            let text = match args.get(2..).unwrap_or_default() {
+                [flag, path] if flag == "--file" => words_of_file(path)?,
+                [text] if !text.starts_with("--") => text.clone(),
+                [text, ..] if !text.starts_with("--") => return Err(format!("one TEXT: quote words with spaces in them. {USAGE}")),
+                _ => return Err(USAGE.into()),
+            };
+            Ok(Request::Reply { message, text, place: Some(OA_PLACE.into()) })
+        }
+        Some("thread") => match &args[1..] {
+            [id] if !id.starts_with("--") => Ok(Request::Thread { message: id.clone() }),
+            _ => Err("usage: oa thread ID (the id in a message’s line)".into()),
+        },
         Some("inbox") => {
             if let Some(at) = args.iter().position(|x| x == "--id") {
                 Ok(Request::InboxGet { tree_id: a(1).ok_or("missing TREE")?.into(), handle: a(2).ok_or("missing HANDLE")?.into(), item_id: args.get(at + 1).ok_or("--id needs an ID")?.clone() })
@@ -2369,24 +2469,41 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 Some("rm") if args.len() > 3 => Ok(Request::DeliveryRemove { tree_id, item_ids: args[3..].to_vec() }),
                 Some("pasted") => {
                     let handle = a(3).filter(|h| !h.starts_with("--")).map(str::to_owned).ok_or("missing HANDLE")?;
-                    let all = args.iter().any(|x| x == "--all");
-                    let names: Vec<String> = args.iter().skip_while(|x| *x != "--rm").skip(1).take_while(|x| !x.starts_with("--")).cloned().collect();
-                    let rm = args.iter().any(|x| x == "--rm");
-                    match (rm, all) {
-                        (false, false) => Ok(Request::PastedList { tree_id, handle }),
-                        (true, false) if !names.is_empty() => Ok(Request::PastedRemove { tree_id, handle, names, all: false }),
-                        (false, true) => Ok(Request::PastedRemove { tree_id, handle, names: Vec::new(), all: true }),
-                        _ => Err("usage: oa file pasted TREE HANDLE [--rm NAME… | --all]".into()),
-                    }
+                    let (names, all) = match &args[4..] {
+                        [] => return Ok(Request::PastedList { tree_id, handle }),
+                        [all] if all == "--all" => (Vec::new(), true),
+                        [rm, sep, names @ ..] if rm == "--rm" && sep == "--" && !names.is_empty() => (names.to_vec(), false),
+                        [rm, names @ ..] if rm == "--rm" && !names.is_empty() && names.iter().all(|name| !name.starts_with("--")) => (names.to_vec(), false),
+                        _ => return Err("usage: oa file pasted TREE HANDLE [--rm [--] NAME… | --all]".into()),
+                    };
+                    Ok(Request::PastedRemove { tree_id, handle, agent_id: None, names, all })
                 }
-                _ => Err("usage: oa file send PATH… [--note TEXT] | oa file list TREE | oa file rm TREE ITEM… | oa file pasted TREE HANDLE [--rm NAME… | --all]".into()),
+                _ => Err("usage: oa file send PATH… [--note TEXT] | oa file list TREE | oa file rm TREE ITEM… | oa file pasted TREE HANDLE [--rm [--] NAME… | --all]".into()),
             }
         }
         Some("activity") => {
-            let tree_id = a(1).ok_or("usage: oa activity TREE [--kind K]… [--archived] | oa activity TREE mark SEQ… --seen|--unseen|--archive|--unarchive")?.to_owned();
-            let has = |flag: &str| args.iter().any(|x| x == flag);
+            let tree_id = a(1)
+                .ok_or("usage: oa activity TREE [--find TEXT] [--kind K]… [--archived] | oa activity TREE show SEQ… | oa activity TREE mark SEQ… --seen|--unseen|--archive|--unarchive")?
+                .to_owned();
+            // (Items' SEQs, and options which take no value.)
+            let named = |bare: &[&str]| -> Result<(Vec<u64>, Given), String> {
+                let (options, seqs): (Vec<String>, Vec<String>) = args[3..].iter().cloned().partition(|x| x.starts_with("--"));
+                let seqs = seqs.iter().map(|x| x.parse::<u64>().map_err(|_| format!("`{x}` isn't an item's SEQ"))).collect::<Result<Vec<_>, _>>()?;
+                Ok((seqs, options_given(&options, &[], &[], bare)?))
+            };
+            if a(2) == Some("show") {
+                let (seqs, _) = named(&[])?;
+                if seqs.is_empty() {
+                    return Err("usage: oa activity TREE show SEQ… (each item's SEQ, as oa activity TREE lists it)".into());
+                }
+                if seqs.len() > olo_armada_proto::activity::SHOW_MOST {
+                    return Err(format!("at most {} items are shown at once", olo_armada_proto::activity::SHOW_MOST));
+                }
+                return Ok(Request::ActivityShow { tree_id, seqs });
+            }
             if a(2) == Some("mark") {
-                let seqs = args[3..].iter().filter(|x| !x.starts_with("--")).map(|x| x.parse::<u64>().map_err(|_| format!("`{x}` isn't an item's SEQ"))).collect::<Result<Vec<_>, _>>()?;
+                let (seqs, given) = named(&["--seen", "--unseen", "--archive", "--unarchive"])?;
+                let has = |flag: &str| given.once.contains_key(flag);
                 let either = |yes: &str, no: &str| match (has(yes), has(no)) {
                     (true, true) => Err(format!("{yes} or {no}, not both")),
                     (y, n) => Ok((y || n).then_some(y)),
@@ -2396,50 +2513,65 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 if seqs.is_empty() || (seen.is_none() && archived.is_none()) {
                     return Err("usage: oa activity TREE mark SEQ… --seen|--unseen|--archive|--unarchive".into());
                 }
-                return Ok(Request::ActivityMark { tree_id, seqs, seen, archived, counted_to: None });
+                if archived == Some(true) && seen == Some(false) {
+                    return Err("--archive or --unseen, not both: an item archived is seen".into());
+                }
+                // (A person's own word: read clears what they keep unread, unseen keeps it so.)
+                return Ok(Request::ActivityMark { tree_id, seqs, seen, archived, counted_to: None, unread: seen.map(|seen| !seen) });
             }
-            let kinds = args
-                .iter()
-                .enumerate()
-                .filter(|(_, x)| *x == "--kind")
-                .map(|(i, _)| match args.get(i + 1).map(String::as_str) {
-                    Some("file") => Ok(ActivityKind::File),
-                    Some("pin") => Ok(ActivityKind::Pin),
-                    Some("wants") => Ok(ActivityKind::WantsYou),
-                    Some("agent") => Ok(ActivityKind::Agent),
-                    Some("job") => Ok(ActivityKind::Job),
-                    Some("people") => Ok(ActivityKind::People),
-                    Some(other) => Err(format!("no kind `{other}`: file, pin, wants, agent, job or people")),
-                    None => Err("--kind takes a kind: file, pin, wants, agent, job or people".to_owned()),
+            // (Each option and its value read once: what is searched for is never an option.)
+            let given = options_given(&args[2..], &["--find", "--sort", "--before", "--skip", "--limit"], &["--kind"], &["--archived", "--down"]).map_err(|why| match why.as_str() {
+                "--find needs a value" => {
+                    "--find takes what to search for: words, \"a phrase\", who:HANDLE, when:today|yesterday|week|month, is:new|seen. For text that begins with --, write --find='--TEXT'".to_owned()
+                }
+                "--find is given twice" => "--find is given once: put every word and filter in it (\"--find 'deploy who:b-api'\")".into(),
+                "--sort needs a value" => "--sort takes an order: when, who or what".into(),
+                "--kind needs a value" => format!("--kind takes a kind: {ACTIVITY_KINDS}"),
+                _ => why,
+            })?;
+            let (has, value) = (|flag: &str| given.once.contains_key(flag), |flag: &str| given.once.get(flag).map(String::as_str));
+            let kinds = given
+                .many
+                .get("--kind")
+                .into_iter()
+                .flatten()
+                .map(|kind| match kind.as_str() {
+                    "file" => Ok(ActivityKind::File),
+                    "pin" => Ok(ActivityKind::Pin),
+                    "wants" => Ok(ActivityKind::WantsYou),
+                    "agent" => Ok(ActivityKind::Agent),
+                    "job" => Ok(ActivityKind::Job),
+                    "message" => Ok(ActivityKind::Message),
+                    "people" => Ok(ActivityKind::People),
+                    other => Err(format!("no kind `{other}`: {ACTIVITY_KINDS}")),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             // (In an order of the app's columns: oldest first and A to Z, or --down the
             // other way; its pages by --skip, the newest-first list's by --before.)
-            let by = match args.windows(2).find(|w| w[0] == "--sort").map(|w| w[1].as_str()) {
+            let by = match value("--sort") {
                 Some("when") => Some(ActivitySortBy::When),
                 Some("who") => Some(ActivitySortBy::Who),
                 Some("what") => Some(ActivitySortBy::What),
                 Some(other) => return Err(format!("no order `{other}`: when, who or what")),
-                None if args.last().is_some_and(|x| x == "--sort") => return Err("--sort takes an order: when, who or what".into()),
                 None => None,
             };
             let sort = by.map(|by| ActivitySort { by, up: !has("--down") });
-            let (before_seq, skip) = (number(args, "--before")?, number::<u32>(args, "--skip")?);
+            let (before_seq, skip) = (whole("--before", value("--before").as_slice())?, whole::<u32>("--skip", value("--skip").as_slice())?);
             match (sort.is_some(), before_seq.is_some(), skip.is_some(), has("--down")) {
                 (true, true, _, _) => return Err("--before pages the newest-first list; a sorted one's pages go by --skip N".into()),
                 (false, _, true, _) => return Err("--skip pages a sorted list: give --sort when|who|what".into()),
                 (false, _, _, true) => return Err("--down turns a sorted list: give --sort when|who|what".into()),
                 _ => {}
             }
-            Ok(Request::ActivityList {
-                tree_id,
-                kinds,
-                archived: has("--archived"),
-                before_seq,
-                limit: number::<u64>(args, "--limit")?.map_or(0, |n| n.min(u64::from(u32::MAX)) as u32),
-                news_after: None,
-                sort,
-                skip: skip.unwrap_or(0),
+            let limit = whole::<u64>("--limit", value("--limit").as_slice())?.map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
+            let archived = has("--archived");
+            let skip = skip.unwrap_or(0);
+            // (A search of the whole history, in the app's words; `when:` by this computer's
+            // clock and time zone.)
+            let find = value("--find").map(|text| ActivityFind::parse_given(text, now_ms(), local_offset_secs)).transpose()?;
+            Ok(match find {
+                Some(find) => Request::ActivitySearch { tree_id, find, kinds, archived, before_seq, limit, news_after: None, sort, skip, counts: false, fresh: Vec::new() },
+                None => Request::ActivityList { tree_id, kinds, archived, before_seq, limit, news_after: None, sort, skip, counts: false },
             })
         }
         Some("pin") => {
@@ -2539,6 +2671,8 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 Some("press") => Ok(Request::PinAction {
                     tree_id: tree_id()?,
                     name: name()?,
+                    owner_id: None,
+                    expected_created_at: None,
                     action: a(4).filter(|a| !a.starts_with("--")).ok_or("missing ACTION (what the button says it does)")?.to_owned(),
                     values: json("fields", flag_val(args, "--fields"))?.unwrap_or_default(),
                     // (Local paths by block, "" where none is named: put in the owner's folder
@@ -2581,6 +2715,8 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, String> {
                 Some("attention") => Ok(Request::PinAttention {
                     tree_id: tree_id()?,
                     name: name()?,
+                    expected_created_at: None,
+                    expected_ask_id: None,
                     why: match a(4).ok_or("missing WHY (why the person should look now, in a line), or off")? {
                         "off" => None,
                         why => Some(why.to_owned()),
@@ -2819,6 +2955,209 @@ fn showing_said(s: &olo_armada_proto::presence::Showing) -> String {
     }
 }
 
+/// What became of a message: by which road it was given, or why it is kept. (Kept is never
+/// lost, and never to be sent again.)
+fn receipt_said(r: &olo_armada_proto::SendReceipt) -> String {
+    let how = match (r.via, r.kept_because) {
+        (Some(via), _) => format!(": given, {}", via.said()),
+        (None, Some(why)) => format!(": kept, {}; it comes in the order sent, don't send it again", why.said()),
+        (None, None) => String::new(),
+    };
+    let command = if r.as_command { " given as its own command" } else { "" };
+    format!("{:<18} {:?} ({}){command}{how}", r.handle, r.status, r.msg_id)
+}
+
+/// Messages in order (`oa thread`): whose each is, when, what it answers and where it stands,
+/// then its words, each line set in so that none reads as another message's first.
+fn print_thread(messages: &[olo_armada_proto::replies::ThreadMessage]) {
+    use olo_armada_proto::pin_board::ReceiptState;
+    for (n, m) in messages.iter().enumerate() {
+        if n > 0 {
+            println!();
+        }
+        let mut head = vec![format!("{}  {} to {}", m.id, m.from.said(), m.to.said()), ago(m.at)];
+        if let Some(person) = &m.relayed_from {
+            head.push(format!("relayed from {person}"));
+        }
+        if m.last_words {
+            head.push("last words in its terminal, not a reply".into());
+        } else if let Some(to) = &m.reply_to {
+            head.push(format!("reply to {to}"));
+        }
+        head.extend(m.state.map(|state| {
+            match state {
+                ReceiptState::Delivered => "given",
+                ReceiptState::Waiting => "waits for its step to end",
+                ReceiptState::Kept => "kept until it runs again",
+                ReceiptState::NotDelivered => "not given: it has left the project",
+            }
+            .to_owned()
+        }));
+        println!("{}", head.join(" · "));
+        for line in m.text.lines() {
+            println!("    {line}");
+        }
+        if !m.files.is_empty() {
+            println!("    files: {}", m.files.join(", "));
+        }
+    }
+}
+
+/// An Activity item's detail ([`olo_armada_proto::activity::ActivityDetail`]): its whole
+/// words, a pin's press, an unknown screen's, the command and the answer, with who gave it.
+fn print_activity_detail(detail: &olo_armada_proto::activity::ActivityDetail) {
+    use olo_armada_proto::activity::{DetailAnswer, DetailAnsweredBy};
+    if let Some(press) = &detail.pin_press {
+        println!("pressed “{}” on pin “{}”", press.action, press.title);
+        for (k, v) in &press.fields {
+            println!("{k}: {v}");
+        }
+    }
+    if let Some(stalled) = &detail.unknown_screen {
+        println!("{} kept behind an unknown screen", if stalled.kept == 1 { "1 message".into() } else { format!("{} messages", stalled.kept) });
+        if !stalled.first_words.is_empty() {
+            println!("first kept message: {}", stalled.first_words);
+        }
+        if !stalled.screen_tail.is_empty() {
+            println!("screen:\n{}", stalled.screen_tail);
+        } else if stalled.screen_blank {
+            println!("screen: (blank)");
+        }
+    }
+    if !detail.body.is_empty() {
+        println!("{}", detail.body);
+    }
+    if let [first, _, ..] = detail.thread.as_slice() {
+        println!("{} messages in this thread: oa thread {}", detail.thread.len(), first.id);
+    }
+    match &detail.tool {
+        Some(olo_armada_proto::activity::DetailTool::Named { name }) => println!("tool: {name}"),
+        Some(olo_armada_proto::activity::DetailTool::FolderTrust) => println!("tool: trust this folder"),
+        _ => {}
+    }
+    if let Some(cmd) = &detail.command {
+        println!("command: {cmd}");
+    }
+    for choice in &detail.choices {
+        println!("offered: {choice}");
+    }
+    if let Some(ans) = &detail.answer {
+        let said = match ans {
+            DetailAnswer::Text { text } => text.clone(),
+            DetailAnswer::Yes => "yes".into(),
+            DetailAnswer::No => "no".into(),
+            DetailAnswer::Choice { index } => format!("choice {index}"),
+            DetailAnswer::Dismissed => "dismissed".into(),
+            DetailAnswer::MovedTo { section } => format!("moved to {}", section.label()),
+            DetailAnswer::PinPressed { action } => format!("pressed “{action}”"),
+            DetailAnswer::GotIt => "got it".into(),
+            DetailAnswer::ResumedConversation { conversation } => format!("resumed {conversation}"),
+            DetailAnswer::NewConversation => "started a new conversation".into(),
+            DetailAnswer::Unknown => "answered".into(),
+        };
+        match &detail.answered_by {
+            Some(DetailAnsweredBy::Person { name, .. }) => println!("answer: {said} (by {name})"),
+            Some(DetailAnsweredBy::Agent { handle }) => println!("answer: {said} (by {handle})"),
+            Some(DetailAnsweredBy::AutoApprove) => println!("answer: {said} (by Auto Approve)"),
+            Some(DetailAnsweredBy::AllowRule) => println!("answer: {said} (by Allow rule)"),
+            _ => println!("answer: {said}"),
+        }
+    }
+}
+
+/// Items of a tree's Activity whole (`oa activity TREE show SEQ…`): each item's row, where
+/// its file is, its detail, and where the files a person's message carried are, for the
+/// agent whose own folder holds them; then those it can't show.
+fn print_activity_shown(showing: &olo_armada_proto::activity::ActivityShowing) {
+    use olo_armada_proto::activity::{ActivityTarget, DetailNote};
+    for (n, shown) in showing.items.iter().enumerate() {
+        let i = &shown.item;
+        if n > 0 {
+            println!();
+        }
+        let kind = match i.kind {
+            ActivityKind::File => "file",
+            ActivityKind::Pin => "pin",
+            ActivityKind::WantsYou => "wants",
+            ActivityKind::Agent => "agent",
+            ActivityKind::Job => "job",
+            ActivityKind::Message => "message",
+            ActivityKind::People => "people",
+            ActivityKind::Unknown => "?",
+        };
+        println!("{}  {kind}: {}", i.seq, i.line);
+        if let Some(who) = i.by.as_deref().or(i.person.as_deref()).filter(|w| !w.is_empty()) {
+            println!("who: {who}");
+        }
+        println!("when: {} ({}, {})", local_said(i.at_ms), olo_armada_proto::activity::utc_said(i.at_ms), ago(i.at_ms));
+        if i.count > 1 {
+            println!("changes: {} since {}", i.count, local_said(i.since_ms));
+        }
+        let state = match (i.state, i.answered_by.as_ref()) {
+            (ActivityState::Answered, Some(by)) => Some(format!("answered by {}", by.name)),
+            (ActivityState::Answered, None) => Some("answered".to_owned()),
+            (ActivityState::Removed, _) => Some("removed".to_owned()),
+            (ActivityState::RunningAgain, _) => Some("running again".to_owned()),
+            (ActivityState::AsItStood, _) => Some("as it stood when it happened".to_owned()),
+            _ => None,
+        };
+        if let Some(state) = state {
+            println!("now: {state}");
+        }
+        if i.archived {
+            println!("archived");
+        }
+        match (&i.file, &i.target) {
+            (Some(d), _) => {
+                println!("file: {} ({}), item {}, on the host", d.name, olo_armada_proto::files::size_said(d.size), d.item_id);
+                println!("sha256: {}", d.sha256);
+                if !d.note.is_empty() {
+                    println!("note: {}", d.note);
+                }
+            }
+            (None, ActivityTarget::File { item_id }) => println!("file: item {item_id}, no longer on the host"),
+            _ => {}
+        }
+        if let Some(detail) = &shown.detail {
+            print_activity_detail(detail);
+            for note in &detail.notes {
+                match note {
+                    DetailNote::AttachedFiles { files } => {
+                        for f in files {
+                            match &shown.files_in {
+                                Some(dir) => println!("attached: {dir}/{} ({})", f.name, olo_armada_proto::files::size_said(f.size)),
+                                None => println!("attached: {} ({})", f.name, olo_armada_proto::files::size_said(f.size)),
+                            }
+                        }
+                    }
+                    DetailNote::FilesAttached { count } => println!("{count} attached"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !showing.missing.is_empty() {
+        let seqs: Vec<String> = showing.missing.iter().map(u64::to_string).collect();
+        println!("{}not shown (gone, or not yours to see): {}", if showing.items.is_empty() { "" } else { "\n" }, seqs.join(", "));
+    }
+}
+
+/// How far this computer's time zone is ahead of UTC at `at_ms`, in seconds (`localtime_r`'s
+/// `tm_gmtoff`), which its clocks' changes move: what an item's time is said by, and a search's
+/// `when:today` begins by. 0 where it can't be told.
+pub(crate) fn local_offset_secs(at_ms: i64) -> i64 {
+    let at = at_ms.div_euclid(1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `at` and `tm` are valid for the call, which writes `tm` alone.
+    if unsafe { libc::localtime_r(&at, &mut tm) }.is_null() { 0 } else { tm.tm_gmtoff as i64 }
+}
+
+/// `at_ms` in this computer's time zone, to the minute: "2026-12-21 06:02".
+fn local_said(at_ms: i64) -> String {
+    let said = olo_armada_proto::activity::utc_said(at_ms + local_offset_secs(at_ms) * 1000);
+    said.trim_end_matches(" UTC").to_owned()
+}
+
 pub(crate) fn ago(at_ms: i64) -> String {
     match now_ms().saturating_sub(at_ms).max(0) / 1000 {
         s if s < 60 => "just now".to_owned(),
@@ -2830,6 +3169,20 @@ pub(crate) fn ago(at_ms: i64) -> String {
 
 pub(crate) fn flag_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+/// The one session of the agent `oa tell` goes to, by its id: `--to-session`, which was
+/// `--reply-to` till there was `oa reply`, and is taken as that still.
+fn to_session(args: &[String]) -> Result<Option<String>, String> {
+    let given: Vec<usize> = (0..args.len()).filter(|i| matches!(args[*i].as_str(), "--to-session" | "--reply-to")).collect();
+    match given[..] {
+        [] => Ok(None),
+        [at] => match args.get(at + 1).filter(|id| !id.is_empty() && !id.starts_with("--")) {
+            Some(id) => Ok(Some(id.clone())),
+            None => Err(format!("{} takes a session’s id, and none is given", args[at])),
+        },
+        _ => Err("oa tell goes to one session: give `--to-session SID` once".into()),
+    }
 }
 
 /// `flag`'s whole number, or none where it isn't given: refused where it is given and is
@@ -2909,7 +3262,10 @@ fn options_given(words: &[String], valued: &[&str], repeated: &[&str], bare: &[&
             }
         } else {
             let all: Vec<&str> = valued.iter().chain(repeated).chain(bare).copied().collect();
-            return Err(format!("`{word}` isn’t one of this command’s options ({})", all.join(", ")));
+            return Err(match all[..] {
+                [] => format!("`{word}`: this command takes no options"),
+                _ => format!("`{word}` isn’t one of this command’s options ({})", all.join(", ")),
+            });
         };
         if repeated.contains(&name) {
             given.many.entry(name.to_owned()).or_default().push(value);
@@ -2972,6 +3328,15 @@ fn token_manager_switch(options: &[String]) -> Result<Option<bool>, String> {
     Ok(setting)
 }
 
+/// Resolve the folder where `oa` runs. The daemon can have a different working folder.
+fn agent_cwd(given: Option<String>) -> Result<String, String> {
+    std::path::absolute(given.as_deref().unwrap_or("."))
+        .map_err(|e| format!("cannot resolve the agent’s working folder: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The agent’s working folder needs a UTF-8 path.".into())
+}
+
 /// `oa agent add TREE HANDLE [OPTION…] [-- FLAG…]` (`args` from TREE on): an agent's whole
 /// entry. Each `--tag`, `--env` and `--deny-tool` is kept (a second `--tag` was dropped
 /// without a word), an option it doesn't take is refused by name, and what follows `--` is
@@ -2995,7 +3360,7 @@ fn agent_add(args: &[String]) -> Result<Request, String> {
         Some(cli) => CliKind::parse(&cli).ok_or_else(|| format!("--cli takes claude, codex, agy, pi or command, not `{cli}`"))?,
         None => CliKind::Claude,
     };
-    let mut m = AgentManifest::minimal(tree_id, handle, cli, once("--cwd").unwrap_or_else(|| ".".into()));
+    let mut m = AgentManifest::minimal(tree_id, handle, cli, agent_cwd(once("--cwd"))?);
     m.model = once("--model");
     m.effort = once("--effort").as_deref().map(parse_effort).transpose()?;
     m.parent_handle = once("--parent");
@@ -3129,16 +3494,8 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
                 None => println!("  Token Manager: this daemon did not report its switches"),
             }
             if let Some(hp) = &st.host_pieces {
-                let sc = if hp.screens.installed {
-                    hp.screens.release.as_deref().unwrap_or("installed")
-                } else {
-                    "not installed"
-                };
-                let pool = if hp.pool.installed {
-                    hp.pool.release.as_deref().unwrap_or("installed")
-                } else {
-                    "not installed"
-                };
+                let sc = if hp.screens.installed { hp.screens.release.as_deref().unwrap_or("installed") } else { "not installed" };
+                let pool = if hp.pool.installed { hp.pool.release.as_deref().unwrap_or("installed") } else { "not installed" };
                 println!("  agent screens: {sc}, olo-pool-host: {pool}");
                 for p in &hp.pending_updates {
                     let span = match (&p.from, &p.to) {
@@ -3204,7 +3561,10 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
             // (Whether its agents can run containers, and how: an agent reads it here.)
             if let Some(c) = &st.containers {
                 if c.on {
-                    println!("  containers: the account's podman service, at {}: each agent's run, job and terminal is given it as CONTAINER_HOST (except an agent under a sandbox a person set), so its podman is that service's client; a container started outlives its agent's stop", c.host);
+                    println!(
+                        "  containers: the account's podman service, at {}: each agent's run, job and terminal is given it as CONTAINER_HOST (except an agent under a sandbox a person set), so its podman is that service's client; a container started outlives its agent's stop",
+                        c.host
+                    );
                 } else {
                     println!("  containers: none for agents here: the account's podman service isn't on (Set Up's \u{201c}Let agents here run containers\u{201d} in Olo Agent Armada turns it on)");
                 }
@@ -3234,7 +3594,14 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
                 let ago = now_ms().saturating_sub(r.at_ms) / 60_000;
                 let when = if ago < 1 { "just now".to_owned() } else { format!("{ago} min ago") };
                 let cut = if r.cut_short { " (stopped at its time limit: the rest at the next)" } else { "" };
-                println!("  last cleaned {when}: {} file{} ({}) and {} empty folder{} removed{cut}", r.files, if r.files == 1 { "" } else { "s" }, shown_bytes(r.bytes), r.folders, if r.folders == 1 { "" } else { "s" });
+                println!(
+                    "  last cleaned {when}: {} file{} ({}) and {} empty folder{} removed{cut}",
+                    r.files,
+                    if r.files == 1 { "" } else { "s" },
+                    shown_bytes(r.bytes),
+                    r.folders,
+                    if r.folders == 1 { "" } else { "s" }
+                );
             }
         }
         ResponseData::PathLimitsRemoved { named } if named.is_empty() => println!("no manifest or kind names folders to keep from or to"),
@@ -3251,12 +3618,14 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
                 // (A person's to read: how the host knows them, since when, and how they came.)
                 let mut how = Vec::new();
                 if let Some(level) = &p.known_by {
-                    how.push(match level {
-                        olo_armada_proto::AuthLevel::VerifiedKey { .. } => "known by their own SSH key",
-                        olo_armada_proto::AuthLevel::ClaimedHandle { .. } => "by a shared SSH key (the name is their own word)",
-                        olo_armada_proto::AuthLevel::LocalPeer { .. } => "by this computer's account (the name is their own word)",
-                    }
-                    .to_owned());
+                    how.push(
+                        match level {
+                            olo_armada_proto::AuthLevel::VerifiedKey { .. } => "known by their own SSH key",
+                            olo_armada_proto::AuthLevel::ClaimedHandle { .. } => "by a shared SSH key (the name is their own word)",
+                            olo_armada_proto::AuthLevel::LocalPeer { .. } => "by this computer's account (the name is their own word)",
+                        }
+                        .to_owned(),
+                    );
                 }
                 if let Some(at) = p.connected_at {
                     how.push(format!("connected {}", ago(at)));
@@ -3381,15 +3750,7 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
         ResponseData::ReadOutput { text, .. } => println!("{text}"),
         ResponseData::Receipts(rs) => {
             for r in rs {
-                // (By which road, or why it is kept: kept is never lost, and never to be sent
-                // again.)
-                let how = match (r.via, r.kept_because) {
-                    (Some(via), _) => format!(": given, {}", via.said()),
-                    (None, Some(why)) => format!(": kept, {}; it comes in the order sent, don't send it again", why.said()),
-                    (None, None) => String::new(),
-                };
-                let command = if r.as_command { " given as its own command" } else { "" };
-                println!("{:<18} {:?} ({}){command}{how}", r.handle, r.status, r.msg_id);
+                println!("{}", receipt_said(r));
             }
         }
         ResponseData::Inbox(items) => {
@@ -3429,6 +3790,14 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
             println!();
             println!("{}", it.body);
         }
+        ResponseData::Replied { to, msg_id, receipt } => {
+            println!("replied to {} ({msg_id})", to.said());
+            if let Some(receipt) = receipt {
+                println!("{}", receipt_said(receipt));
+            }
+        }
+        ResponseData::Thread(messages) => print_thread(messages),
+        ResponseData::AgentMessages(found) => print_thread(&found.messages),
         ResponseData::Reminder { item, given } => {
             println!("reminder {} for {}: {}", item.id, item.agent_handle, item.body.lines().next().unwrap_or(""));
             if let Some(r) = given {
@@ -3504,12 +3873,7 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
         }
         ResponseData::Activity(page) => {
             if let Some(reading) = page.reading {
-                println!(
-                    "the host reads its history once after an update, to list it here: {}% read ({} of {} events); ask again in a moment",
-                    reading.percent(),
-                    reading.read,
-                    reading.of
-                );
+                println!("the host reads its history once after an update, to list it here: {}% read ({} of {} events); ask again in a moment", reading.percent(), reading.read, reading.of);
                 return;
             }
             if page.items.is_empty() {
@@ -3522,6 +3886,7 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
                     ActivityKind::WantsYou => "wants",
                     ActivityKind::Agent => "agent",
                     ActivityKind::Job => "job",
+                    ActivityKind::Message => "message",
                     ActivityKind::People => "people",
                     ActivityKind::Unknown => "?",
                 };
@@ -3543,56 +3908,19 @@ fn print_human(data: &ResponseData, prefer_toml: bool, show_full: bool, sorted_p
                 None => format!(" (older ones: --before {})", page.items.last().map_or(0, |i| i.seq)),
             };
             let unseen = if page.marked { format!(", {} not seen", page.unseen_here) } else { String::new() };
-            println!("{} listed of {}{unseen}{more}", page.items.len(), page.total);
-        }
-        ResponseData::ActivityDetail(detail) => {
-            use olo_armada_proto::activity::{DetailAnswer, DetailAnsweredBy};
-            if let Some(press) = &detail.pin_press {
-                println!("pressed “{}” on pin “{}”", press.action, press.title);
-                for (k, v) in &press.fields {
-                    println!("{k}: {v}");
-                }
-            }
-            if let Some(stalled) = &detail.unknown_screen {
-                println!("{} kept behind an unknown screen", if stalled.kept == 1 { "1 message".into() } else { format!("{} messages", stalled.kept) });
-                if !stalled.first_words.is_empty() {
-                    println!("first kept message: {}", stalled.first_words);
-                }
-                if !stalled.screen_tail.is_empty() {
-                    println!("screen:\n{}", stalled.screen_tail);
-                } else if stalled.screen_blank {
-                    println!("screen: (blank)");
-                }
-            }
-            if !detail.body.is_empty() {
-                println!("{}", detail.body);
-            }
-            if let Some(cmd) = &detail.command {
-                println!("command: {cmd}");
-            }
-            if let Some(ans) = &detail.answer {
-                let said = match ans {
-                    DetailAnswer::Text { text } => text.clone(),
-                    DetailAnswer::Yes => "yes".into(),
-                    DetailAnswer::No => "no".into(),
-                    DetailAnswer::Choice { index } => format!("choice {index}"),
-                    DetailAnswer::Dismissed => "dismissed".into(),
-                    DetailAnswer::MovedTo { section } => format!("moved to {}", section.label()),
-                    DetailAnswer::PinPressed { action } => format!("pressed “{action}”"),
-                    DetailAnswer::GotIt => "got it".into(),
-                    DetailAnswer::ResumedConversation { conversation } => format!("resumed {conversation}"),
-                    DetailAnswer::NewConversation => "started a new conversation".into(),
-                    DetailAnswer::Unknown => "answered".into(),
-                };
-                match &detail.answered_by {
-                    Some(DetailAnsweredBy::Person { name, .. }) => println!("answer: {said} (by {name})"),
-                    Some(DetailAnsweredBy::Agent { handle }) => println!("answer: {said} (by {handle})"),
-                    Some(DetailAnsweredBy::AutoApprove) => println!("answer: {said} (by Auto Approve)"),
-                    Some(DetailAnsweredBy::AllowRule) => println!("answer: {said} (by Allow rule)"),
-                    _ => println!("answer: {said}"),
+            match &page.found {
+                None => println!("{} listed of {}{unseen}{more}", page.items.len(), page.total),
+                Some(found) => {
+                    let most = if found.capped { " (the newest found: add words or filters to reach older ones)" } else { "" };
+                    println!("{} listed of {} found{most}{unseen}{more}", page.items.len(), page.total);
+                    if let Some(reading) = found.reading {
+                        println!("the host is still storing older events' words for searching, once after an update: {}% done; older items may be missing", reading.percent());
+                    }
                 }
             }
         }
+        ResponseData::ActivityShown(showing) => print_activity_shown(showing),
+        ResponseData::ActivityDetail(detail) => print_activity_detail(detail),
         ResponseData::Deliveries(items) => {
             if items.is_empty() {
                 println!("nothing sent (an agent sends a file to the person with: oa file send PATH --note TEXT)");
@@ -3748,7 +4076,7 @@ fn vault_options(verb: &str, flags: &[String]) -> Result<VaultOptions, String> {
                 options.key_use = Some(match value()?.as_str() {
                     "inactive" => VaultKeyUse::Inactive,
                     "ssh" => VaultKeyUse::Ssh,
-                    name => VaultKeyUse::Signing(release_role(name)?),
+                    name => VaultKeyUse::Signing(release_role(name).map_err(|_| "For --use, choose inactive, ssh, crx, ed25519 or ml-dsa-87.")?),
                 });
             }
             "--private" if verb != "edit" => options.sharing = Some(VaultSharing::Off),
@@ -3759,7 +4087,9 @@ fn vault_options(verb: &str, flags: &[String]) -> Result<VaultOptions, String> {
             }
             "--ask" | "--no-ask" if verb == "edit" && options.ask_before_signing.is_none() => options.ask_before_signing = Some(flag == "--ask"),
             "--password-stdin" if verb == "add" => {}
-            "--username" | "--password" | "--url" | "--category" | "--notes" if verb == "add" => { args.next().ok_or("Missing item field value.")?; }
+            "--username" | "--password" | "--url" | "--category" | "--notes" if verb == "add" => {
+                args.next().ok_or("Missing item field value.")?;
+            }
             _ => return Err(format!("Check the options for oa vault {verb}.")),
         }
     }
@@ -3799,8 +4129,7 @@ fn parse_vault_share(args: &[String], at: i64) -> Result<Request, String> {
                 "d" => 86_400_000,
                 _ => return Err(usage.into()),
             };
-            let end = number.parse::<i64>().ok().filter(|n| *n > 0)
-                .and_then(|n| n.checked_mul(unit)).and_then(|ms| at.checked_add(ms)).ok_or(usage)?;
+            let end = number.parse::<i64>().ok().filter(|n| *n > 0).and_then(|n| n.checked_mul(unit)).and_then(|ms| at.checked_add(ms)).ok_or(usage)?;
             VaultShare::Until(end)
         }
         _ => return Err(usage.into()),
@@ -3822,8 +4151,14 @@ fn parse_vault_share(args: &[String], at: i64) -> Result<Request, String> {
 fn print_vault(v: &olo_armada_proto::VaultSnapshot) {
     use olo_armada_proto::VaultStorage;
     match v.storage {
-        VaultStorage::Moving => { println!("Armada is moving this host’s Vault."); return; }
-        VaultStorage::Unavailable => { println!("The Vault service is unavailable."); return; }
+        VaultStorage::Moving => {
+            println!("Armada is moving this host’s Vault.");
+            return;
+        }
+        VaultStorage::Unavailable => {
+            println!("The Vault service is unavailable.");
+            return;
+        }
         _ => {}
     }
     if let Some(became) = v.became_shared.as_ref().filter(|b| !b.shell_told) {
@@ -3841,24 +4176,38 @@ fn print_vault(v: &olo_armada_proto::VaultSnapshot) {
         println!("  Request {} from {} (run {}) for {} {} with {} ({}, {})", q.id, q.handle, q.spawn, q.repo, q.tag, q.item_id, q.role.name(), q.fingerprint);
         println!("  SHA256 {}   Expires {} UTC", q.digest, clock_of(q.expires));
     }
-    let rows: Vec<[String; 10]> = v.items.iter().map(|it| {
-        let or_dash = |s: &Option<String>| s.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("–").to_owned();
-        let shared = match it.share {
-            _ if !v.shared_with_project => "Lead only".into(),
-            VaultShare::On => "On".into(),
-            VaultShare::Until(end) if end > at => format!("Until {} {}", day_of(end), clock_of(end)),
-            _ => "Off".into(),
-        };
-        let key = match it.key_use {
-            None => "",
-            Some(VaultKeyUse::Inactive) => "Inactive",
-            Some(VaultKeyUse::Ssh) => "SSH",
-            Some(VaultKeyUse::Signing(role)) => role.name(),
-        };
-        let ask = it.ask_before_signing.map_or("", |ask| if ask { "On" } else { "Off" });
-        [it.item_id.clone(), it.title.clone(), shared, key.into(), ask.into(), it.tags.join(", "), or_dash(&it.username), or_dash(&it.url),
-         if it.added_by_agent { format!("agent {}", it.created_by) } else { it.created_by.clone() }, day_of(it.created_at)]
-    }).collect();
+    let rows: Vec<[String; 10]> = v
+        .items
+        .iter()
+        .map(|it| {
+            let or_dash = |s: &Option<String>| s.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("–").to_owned();
+            let shared = match it.share {
+                _ if !v.shared_with_project => "Lead only".into(),
+                VaultShare::On => "On".into(),
+                VaultShare::Until(end) if end > at => format!("Until {} {}", day_of(end), clock_of(end)),
+                _ => "Off".into(),
+            };
+            let key = match it.key_use {
+                None => "",
+                Some(VaultKeyUse::Inactive) => "Inactive",
+                Some(VaultKeyUse::Ssh) => "SSH",
+                Some(VaultKeyUse::Signing(role)) => role.name(),
+            };
+            let ask = it.ask_before_signing.map_or("", |ask| if ask { "On" } else { "Off" });
+            [
+                it.item_id.clone(),
+                it.title.clone(),
+                shared,
+                key.into(),
+                ask.into(),
+                it.tags.join(", "),
+                or_dash(&it.username),
+                or_dash(&it.url),
+                if it.added_by_agent { format!("agent {}", it.created_by) } else { it.created_by.clone() },
+                day_of(it.created_at),
+            ]
+        })
+        .collect();
     let heads = ["ID", "TITLE", "SHARED (UTC)", "KEY USE", "ASK", "TAGS", "USERNAME", "FOR", "ADDED BY", "ADDED (UTC)"];
     let caps = [usize::MAX, 32, usize::MAX, 10, 3, 32, 28, 36, 20, usize::MAX];
     let cut = |text: &str, cap: usize| if text.chars().count() > cap { format!("{}…", text.chars().take(cap - 1).collect::<String>()) } else { text.to_owned() };
@@ -3903,7 +4252,6 @@ fn parse_on_off(raw: &str) -> Option<bool> {
 }
 
 fn run_interactive_provider_login(cli: CliKind) -> i32 {
-    use std::io::{self, Write};
     let sock = match crate::server::client_socket_path() {
         Ok(sock) => sock,
         Err(why) => {
@@ -3918,147 +4266,201 @@ fn run_interactive_provider_login(cli: CliKind) -> i32 {
         pid: Some(std::process::id()),
         ..Default::default()
     };
-    let rpc = |id: u64, request: Request| unix_rpc(&sock, &RpcEnvelope { id, caller: caller.clone(), request });
-
-    let sess = match rpc(1, Request::ProviderLoginStart { cli }) {
-        Ok(r) if r.ok => match r.data {
-            Some(ResponseData::AgyLoginSession(s)) => s,
-            _ => {
-                eprintln!("error: unexpected response from olo-armadad");
-                return 1;
-            }
-        },
-        Ok(r) => {
-            eprintln!("error: {}", r.error.unwrap_or_else(|| "failed to start sign-in".into()));
-            return 1;
-        }
+    let _interrupt = match LoginInterrupt::install() {
+        Ok(guard) => guard,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: cannot handle Ctrl-C during sign-in: {e}");
             return 1;
         }
     };
-
-    let mut seq = 1u64;
-    // (On until the daemon has the link, and for Codex its device code too, or the sign-in
-    // has ended.)
-    let starting = |s: &AgyLoginSession| s.error.is_none() && (s.state == AgyLoginState::Starting || (cli == CliKind::Codex && s.state == AgyLoginState::AwaitingCode && s.device_code.is_none()));
-    let sess = match follow_login(&rpc, &mut seq, sess, starting, LOGIN_ASK_EVERY) {
-        Ok(sess) => sess,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    // (A sign-in that has already ended, or has an error, asks nothing more of the person.)
-    if matches!(sess.state, AgyLoginState::Completed | AgyLoginState::Failed | AgyLoginState::Cancelled) || sess.error.is_some() {
-        return signed_in(cli, sess);
-    }
-
-    let Some(ref url) = sess.auth_url else {
-        eprintln!("error: {}", sess.error.unwrap_or_else(|| "did not receive OAuth URL".into()));
-        return 1;
-    };
-
-    println!("\nOpen this URL in your browser to sign in to {}:\n\n  {url}\n", cli.as_str());
-    if let Some(ref dc) = sess.device_code {
-        println!("Enter this one-time code in your browser:  {dc}\nWaiting for approval…");
-        let approving = |s: &AgyLoginSession| !matches!(s.state, AgyLoginState::Completed | AgyLoginState::Failed | AgyLoginState::Cancelled) && s.error.is_none();
-        return match follow_login(&rpc, &mut seq, sess, approving, Duration::from_secs(1)) {
-            Ok(s) => signed_in(cli, s),
-            Err(e) => {
-                eprintln!("error: {e}");
-                1
-            }
-        };
-    }
-
-    print!("Paste the authorization code and press Enter (empty to cancel): ");
-    let _ = io::stdout().flush();
-    let mut code = String::new();
-    seq += 1;
-    if io::stdin().read_line(&mut code).is_err() || code.trim().is_empty() {
-        // (The provider can finish while the prompt waits, so the cancel's answer says how the
-        // sign-in ended. Only a cancelled one left the account as it was.)
-        return match rpc(seq, Request::AgyLoginCancel { login_id: sess.login_id }) {
-            Ok(r) if r.ok => match r.data {
-                Some(ResponseData::AgyLoginSession(s)) if s.state == AgyLoginState::Cancelled => {
-                    println!("Cancelled. Existing account unchanged.");
-                    1
-                }
-                Some(ResponseData::AgyLoginSession(s)) => signed_in(cli, s),
-                _ => {
-                    eprintln!("error: unexpected response from olo-armadad");
-                    1
-                }
-            },
-            Ok(r) => {
-                eprintln!("error: {}", r.error.unwrap_or_else(|| "unexpected response from olo-armadad".into()));
-                1
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                1
-            }
-        };
-    }
-
-    match rpc(seq, Request::AgyLoginSubmitCode { login_id: sess.login_id.clone(), code: code.trim().to_owned() }) {
-        Ok(r) if r.ok => {
-            if let Some(ResponseData::AgyLoginSession(s)) = r.data {
-                // (Exchanging: on until the daemon has installed the sign-in or it has ended.)
-                return match follow_login(&rpc, &mut seq, s, |s| s.state == AgyLoginState::Exchanging && s.error.is_none(), LOGIN_ASK_EVERY) {
-                    Ok(s) => signed_in(cli, s),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        1
-                    }
-                };
-            }
-            1
-        }
-        Ok(r) => {
-            eprintln!("error: {}", r.error.unwrap_or_else(|| "code submission failed".into()));
-            1
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
-}
-
-/// How often `oa agy login` and `oa provider login` ask the daemon how a sign-in stands
-/// while they wait.
-const LOGIN_ASK_EVERY: Duration = Duration::from_millis(500);
-
-/// Asks the daemon how sign-in `sess` stands every `every` while `keep_on` holds, and gives
-/// its last answer. It keeps no count of its own: the daemon ends a sign-in it has waited on
-/// for ten minutes.
-fn follow_login(
-    rpc: &impl Fn(u64, Request) -> Result<RpcReply, String>,
-    seq: &mut u64,
-    mut sess: AgyLoginSession,
-    keep_on: impl Fn(&AgyLoginSession) -> bool,
-    every: Duration,
-) -> Result<AgyLoginSession, String> {
-    while keep_on(&sess) {
-        std::thread::sleep(every);
-        *seq += 1;
-        let reply = rpc(*seq, Request::AgyLoginPoll { login_id: sess.login_id.clone() })?;
+    let mut id = 0;
+    let mut ask = |request| {
+        id += 1;
+        let reply = unix_rpc(&sock, &RpcEnvelope { id, caller: caller.clone(), request })?;
         match reply.data {
-            Some(ResponseData::AgyLoginSession(next)) if reply.ok => sess = next,
-            _ => return Err(reply.error.unwrap_or_else(|| "unexpected response from olo-armadad".into())),
+            Some(ResponseData::AgyLoginSession(s)) if reply.ok => Ok(s),
+            _ => Err(reply.error.unwrap_or_else(|| "unexpected response from olo-armadad".into())),
         }
+    };
+    let session = match ask(Request::ProviderLoginStart { cli }) {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+
+    let login_id = session.login_id.clone();
+    let reason = match follow_login(cli, session, &mut ask) {
+        Ok(Some(done)) => return signed_in(done),
+        Ok(None) => None,
+        Err(why) => Some(why),
+    };
+    // A local refusal or Ctrl-C must not leave a sign-in running on the host.
+    // The browser might already have finished, so ask how it ended.
+    match ask(Request::AgyLoginCancel { login_id: login_id.clone() }) {
+        Ok(s) if s.login_id == login_id && matches!(s.state, AgyLoginState::Completed | AgyLoginState::Failed) => return signed_in(s),
+        Ok(s) if s.login_id == login_id && s.state == AgyLoginState::Cancelled => {
+            println!("Canceled. Existing account unchanged.");
+        }
+        Ok(_) => eprintln!("error: the host didn’t confirm cancellation. Check the account in Providers."),
+        Err(e) => eprintln!("error: {e}"),
     }
-    Ok(sess)
+    if let Some(why) = reason {
+        eprintln!("error: {why}");
+    }
+    1
 }
 
-/// What `oa agy login` and `oa provider login` say of a sign-in that has ended, and their
-/// exit code.
-fn signed_in(cli: CliKind, s: AgyLoginSession) -> i32 {
+// Only the interactive login command installs this handler. The signal sets a
+// flag, leaving the RPC and all output to the ordinary command thread.
+static LOGIN_INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct LoginInterrupt(libc::sigaction);
+
+impl LoginInterrupt {
+    fn install() -> std::io::Result<Self> {
+        extern "C" fn interrupt(_: libc::c_int) {
+            LOGIN_INTERRUPTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        LOGIN_INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both structures live through sigaction, and the handler only
+        // stores one lock-free flag. Restart I/O so an in-flight Start returns its ID.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut previous = std::mem::zeroed();
+            if libc::sigaction(libc::SIGINT, &action, &mut previous) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self(previous))
+        }
+    }
+
+    fn requested() -> bool {
+        LOGIN_INTERRUPTED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for LoginInterrupt {
+    fn drop(&mut self) {
+        // SAFETY: restore the disposition sigaction supplied to install.
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Follow one sign-in until the host ends it. None means the person wants
+/// to cancel. Both cancellation and errors go through the host before exit.
+fn follow_login(cli: CliKind, mut session: AgyLoginSession, ask: &mut impl FnMut(Request) -> Result<AgyLoginSession, String>) -> Result<Option<AgyLoginSession>, String> {
+    use std::io::{self, Write};
+    let mut shown = false;
+    let mut submitted = false;
+    let mut input = zeroize::Zeroizing::new(Vec::new());
+    loop {
+        if matches!(session.state, AgyLoginState::Completed | AgyLoginState::Failed | AgyLoginState::Cancelled) {
+            return Ok(Some(session));
+        }
+        if LoginInterrupt::requested() {
+            return Ok(None);
+        }
+        if let Some(why) = session.error.take() {
+            return Err(why);
+        }
+
+        let login_id = session.login_id.clone();
+        let awaiting = session.state == AgyLoginState::AwaitingCode && (cli != CliKind::Codex || session.device_code.is_some());
+        let mut request = Request::AgyLoginPoll { login_id: login_id.clone() };
+        if awaiting {
+            if submitted {
+                return Err("The provider didn’t accept that code. Start a new sign-in.".into());
+            }
+            if !shown {
+                let url = session.auth_url.as_deref().ok_or("the host didn’t send a sign-in link")?;
+                println!("\nOpen this URL in your browser to sign in to {}:\n\n  {url}\n", cli.as_str());
+                if let Some(dc) = &session.device_code {
+                    println!("Enter this one-time code in your browser:  {dc}\nWaiting for approval…");
+                } else {
+                    print!("Paste the authorization code and press Enter (empty to cancel): ");
+                    io::stdout().flush().map_err(|e| e.to_string())?;
+                }
+                shown = true;
+            }
+        }
+        if awaiting && session.device_code.is_none() {
+            if let Some(code) = read_login_code(&mut input)? {
+                if code.is_empty() {
+                    return Ok(None);
+                }
+                request = Request::AgyLoginSubmitCode { login_id, code };
+                submitted = true;
+            }
+        } else {
+            std::thread::sleep(if awaiting { Duration::from_secs(1) } else { Duration::from_millis(500) });
+        }
+        if LoginInterrupt::requested() {
+            return Ok(None);
+        }
+        let next = ask(request)?;
+        if next.login_id != session.login_id {
+            return Err("the host answered for a different sign-in".into());
+        }
+        session = next;
+    }
+}
+
+/// A partial code can wait for the next poll. Even while the prompt is
+/// open the browser can complete sign-in without a code.
+fn read_login_code(input: &mut Vec<u8>) -> Result<Option<String>, String> {
+    use std::io;
+    let mut stdin = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // SAFETY: poll receives a single writable descriptor entry.
+    let ready = unsafe { libc::poll(&mut stdin, 1, 1000) };
+    if ready == 0 || LoginInterrupt::requested() {
+        return Ok(None);
+    }
+    if ready < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    // The provider terminal accepts 4,095 code bytes plus Enter. Allow a
+    // CRLF from the caller, but never submit a prefix of a longer line.
+    let mut bytes = zeroize::Zeroizing::new([0u8; 4097]);
+    // SAFETY: read receives the full writable buffer and oa owns stdin.
+    let n = unsafe { libc::read(stdin.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let part = &bytes[..n as usize];
+    let end = part.iter().position(|&b| b == b'\n');
+    input.extend_from_slice(&part[..end.unwrap_or(part.len())]);
+    let invalid = "Paste only the authorization code on one line, up to 4,095 bytes.";
+    if input.len() > 4096 {
+        return Err(invalid.into());
+    }
+    if n != 0 && end.is_none() {
+        return Ok(None);
+    }
+    let code = std::str::from_utf8(input).map_err(|_| invalid)?.trim();
+    if code.len() > 4095 || code.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    Ok(Some(code.to_owned()))
+}
+
+fn signed_in(s: AgyLoginSession) -> i32 {
     if s.state == AgyLoginState::Completed {
-        println!("Signed in as {} (live {} agents restarting with verified resume).", s.email.as_deref().unwrap_or("authenticated"), cli.as_str());
-        // (Signed in all the same: a later step failed, and the person has something to do.)
+        match s.email {
+            Some(email) => println!("Signed in as {email}."),
+            None => println!("Signed in."),
+        }
+        match s.restarting_agents {
+            Some(0) => println!("No agents are scheduled to restart."),
+            Some(1) => println!("1 agent is scheduled to restart."),
+            Some(n) => println!("{n} agents are scheduled to restart."),
+            None => {}
+        }
         if let Some(warning) = s.warning {
             eprintln!("warning: {warning}");
         }
@@ -4160,15 +4562,27 @@ mod tests {
     }
 
     #[test]
+    fn vault_edit_lists_every_key_use_without_offering_ssh_for_release_signing() {
+        let edit = |key_use: &str| parse(&["vault", "edit", "web", "key", "--use", key_use]);
+        let why = edit("other").unwrap_err();
+        for key_use in ["inactive", "ssh", "crx", "ed25519", "ml-dsa-87"] {
+            assert!(edit(key_use).is_ok() && why.contains(key_use), "{key_use}: {why}");
+        }
+        for key_use in ["inactive", "ssh"] {
+            let why = parse(&["vault", "reserve", "web", "key", key_use]).unwrap_err();
+            assert!(!why.contains(key_use), "{why}");
+        }
+    }
+
+    #[test]
     fn vault_share_accepts_minutes_hours_days_and_off_and_refuses_ambiguous_deadlines() {
         let parse = |options: &str| {
             let args: Vec<_> = format!("vault share web one two {options}").split_whitespace().map(str::to_owned).collect();
             parse_vault_share(&args, 42)
         };
-        for (options, expected) in [
-            ("", VaultShare::On), ("--off", VaultShare::Off), ("--for 15m", VaultShare::Until(900_042)),
-            ("--for 60m", VaultShare::Until(3_600_042)), ("--for 2d", VaultShare::Until(172_800_042)),
-        ] {
+        for (options, expected) in
+            [("", VaultShare::On), ("--off", VaultShare::Off), ("--for 15m", VaultShare::Until(900_042)), ("--for 60m", VaultShare::Until(3_600_042)), ("--for 2d", VaultShare::Until(172_800_042))]
+        {
             let Request::VaultShare { tree_id, item_ids, share } = parse(options).unwrap() else { panic!() };
             assert_eq!(tree_id, "web");
             assert_eq!(item_ids, ["one", "two"]);
@@ -4186,8 +4600,7 @@ mod tests {
 
     #[test]
     fn managed_integration_lead_can_prepare_sign_in_without_a_token() {
-        let add = ["mcp", "add", "website", "linear", "--url", "https://issues.example/mcp",
-                   "--auth", "oauth", "--harnesses", "claude,codex"];
+        let add = ["mcp", "add", "website", "linear", "--url", "https://issues.example/mcp", "--auth", "oauth", "--harnesses", "claude,codex"];
         let request = serde_json::to_value(parse(&add).unwrap()).unwrap();
         assert_eq!(request["params"]["scope"], "project");
         assert_eq!(request["params"]["tree_id"], "website");
@@ -4197,17 +4610,38 @@ mod tests {
     #[test]
     fn managed_integration_scope_survives_the_wire_and_server_arguments() {
         use olo_armada_proto::integrations::{Change, Mcp, Scope, Selection, Skill, Transport};
-        let args = ["mcp", "add", "notes", "--project", "website", "--project", "shop", "--command", "notes",
-            "--env", "KEY=website=a:token,shop=b:secret", "--harnesses", "codex", "--", "--project", "other"];
+        let args = [
+            "mcp",
+            "add",
+            "notes",
+            "--project",
+            "website",
+            "--project",
+            "shop",
+            "--command",
+            "notes",
+            "--env",
+            "KEY=website=a:token,shop=b:secret",
+            "--harnesses",
+            "codex",
+            "--",
+            "--project",
+            "other",
+        ];
         let wire = serde_json::to_vec(&parse(&args).unwrap()).unwrap();
-        let Request::Manage { tree_id, selection: Selection::Projects(ids), change: Change::Server(Mcp::Add {
-            transport: Transport::Stdio { args, env_bindings, .. }, .. }), .. } = serde_json::from_slice(&wire).unwrap() else { panic!() };
+        let Request::Manage { tree_id, selection: Selection::Projects(ids), change: Change::Server(Mcp::Add { transport: Transport::Stdio { args, env_bindings, .. }, .. }), .. } =
+            serde_json::from_slice(&wire).unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(tree_id, "website");
         assert_eq!(ids, ["website", "shop"]);
         assert_eq!(env_bindings["KEY"].by_project["shop"].0, "b");
         assert_eq!(args, ["--project", "other"]);
-        assert!(matches!(parse(&["skill", "assign", "shop", "notes", "--global", "--harnesses", "pi"]),
-            Ok(Request::Manage { scope: Scope::Project, selection: Selection::Global, change: Change::Skill(Skill::Assign { .. }), .. })));
+        assert!(matches!(
+            parse(&["skill", "assign", "shop", "notes", "--global", "--harnesses", "pi"]),
+            Ok(Request::Manage { scope: Scope::Project, selection: Selection::Global, change: Change::Skill(Skill::Assign { .. }), .. })
+        ));
         assert!(parse(&["skill", "remove", "notes", "--global", "--project", "shop"]).is_err());
         assert!(parse(&["mcp", "list", "--global", "--global"]).is_err());
     }
@@ -4228,8 +4662,7 @@ mod tests {
                 assert_eq!(serde_json::to_value(parse(&words).unwrap()).unwrap()["params"]["scope"], "host");
             }
         }
-        assert!(matches!(parse(&["skill", "import", "demo", "--host", "--from", "source", "--harnesses", "codex"]),
-            Ok(Request::Skill { scope: Scope::Host, change: Skill::Import { .. }, .. })));
+        assert!(matches!(parse(&["skill", "import", "demo", "--host", "--from", "source", "--harnesses", "codex"]), Ok(Request::Skill { scope: Scope::Host, change: Skill::Import { .. }, .. })));
         let args = ["mcp", "add", "demo", "--host", "--command", "server", "--harnesses", "codex", "--", "--host", "localhost"];
         let Request::Mcp { scope: Scope::Host, change: Mcp::Add { transport: Transport::Stdio { args, .. }, .. }, .. } = parse(&args).unwrap() else { panic!() };
         assert_eq!(args, ["--host", "localhost"]);
@@ -4242,6 +4675,18 @@ mod tests {
     }
 
     #[test]
+    fn session_use_sends_only_one_unambiguous_choice() {
+        let choose = |tail: &[&str]| parse(&[&["session", "use", "site", "b-1"], tail].concat());
+        for (arg, selected) in [("abc-123", Some("abc-123")), ("--fresh", None)] {
+            let Ok(Request::SessionUse { tree_id, handle, conversation_id, conversation_cli: None }) = choose(&[arg]) else { panic!("{arg}") };
+            assert_eq!((tree_id.as_str(), handle.as_str(), conversation_id.as_deref()), ("site", "b-1", selected));
+        }
+        for invalid in [&["--fresh", "abc-123"][..], &["abc-123", "--fresh"], &["--fresh", "--fresh"], &["--freh", "--fresh"], &["abc", "def"], &["abc", "--typo"], &[""], &[]] {
+            assert!(choose(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
     fn native_goal_keeps_the_objective_out_of_mail() {
         use olo_armada_proto::GoalAction;
         assert!(matches!(parse(&["goal", "update", "orchard", "picker", "Count pears"]), Ok(Request::VerbGoal {
@@ -4250,6 +4695,28 @@ mod tests {
         assert!(matches!(parse(&["goal", "show", "orchard", "picker"]), Ok(Request::VerbGoal { action: GoalAction::Show, .. })));
         assert!(parse(&["goal", "clear", "orchard", "picker", "Count pears"]).is_err());
         assert!(parse(&["goal", "set", "orchard", "picker", "clear"]).is_err());
+    }
+
+    /// `oa tell` to one session of an agent goes to that session or nowhere. (Fault: with its
+    /// id left out, or two given, the message went to whichever session runs, and nothing was
+    /// said of it.)
+    #[test]
+    fn oa_tell_takes_one_session_and_its_id() {
+        let session = |rest: &[&str]| match parse(&[&["tell", "site/b-1", "Stop"], rest].concat()) {
+            Ok(Request::Tell { target_session_id, .. }) => Ok(target_session_id),
+            Err(why) => Err(why),
+            other => panic!("{rest:?}: {other:?}"),
+        };
+        assert_eq!(session(&[]), Ok(None));
+        for flag in ["--to-session", "--reply-to"] {
+            assert_eq!(session(&[flag, "s-1"]), Ok(Some("s-1".into())));
+            for no_id in [&[flag][..], &[flag, "--no-reply"], &[flag, ""]] {
+                assert!(session(no_id).is_err(), "{no_id:?}");
+            }
+        }
+        for two in [["--to-session", "s-1", "--to-session", "s-1"], ["--to-session", "s-1", "--reply-to", "s-2"]] {
+            assert!(session(&two).is_err(), "{two:?}");
+        }
     }
 
     /// `oa pin answer` takes an answer whose words begin with "--" as the answer, and
@@ -4286,6 +4753,21 @@ mod tests {
         assert!(parse(&["assist", "site", "b", "--token-manager"]).is_err());
     }
 
+    #[test]
+    fn oa_resolves_agent_and_lead_folders_before_sending_the_manifest() {
+        let here = std::env::current_dir().unwrap();
+        for command in [&["agent", "add", "site", "builder"][..], &["lead", "launch", "site"][..]] {
+            for cwd in [None, Some("."), Some("sub folder "), Some("link/../work"), Some("/srv/project")] {
+                let mut words = command.to_vec();
+                if let Some(cwd) = cwd {
+                    words.extend(["--cwd", cwd]);
+                }
+                let Request::AgentUpsert { manifest, .. } = parse(&words).unwrap() else { panic!() };
+                assert_eq!(Path::new(&manifest.cwd), here.join(cwd.unwrap_or(".")), "{words:?}");
+            }
+        }
+    }
+
     /// `oa agent add` keeps each `--tag` given: the second was dropped without a word.
     #[test]
     fn oa_agent_add_keeps_each_tag() {
@@ -4303,8 +4785,30 @@ mod tests {
     #[test]
     fn oa_agent_add_and_set_take_an_entry_whole_and_refuse_what_they_dont_take() {
         let words = [
-            "agent", "add", "website", "b-1", "--cli", "codex", "--cwd", "/srv/site", "--env", "API_TOKEN=a=b", "--env", "REGION=eu", "--deny-tool", "Agent",
-            "--deny-tool", "Workflow", "--token-pool", "off", "--start", "--", "--model", "x", "--tools", "Read",
+            "agent",
+            "add",
+            "website",
+            "b-1",
+            "--cli",
+            "codex",
+            "--cwd",
+            "/srv/site",
+            "--env",
+            "API_TOKEN=a=b",
+            "--env",
+            "REGION=eu",
+            "--deny-tool",
+            "Agent",
+            "--deny-tool",
+            "Workflow",
+            "--token-pool",
+            "off",
+            "--start",
+            "--",
+            "--model",
+            "x",
+            "--tools",
+            "Read",
         ];
         match parse(&words) {
             Ok(Request::AgentUpsert { manifest: m, start_now }) => {
@@ -4443,7 +4947,7 @@ mod tests {
             });
             let request = parse_request(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
             let envelope = RpcEnvelope { id: 1, caller: CallerContext::default(), request };
-            let answer = send_with_files(&sock, &envelope, Vec::new()).unwrap();
+            let answer = send_with_files(&sock, &envelope, Vec::new(), None).unwrap();
             assert!(matches!(server.join().unwrap(), Request::DaemonStatus));
             assert_eq!(answer.error_code.as_deref(), Some("host_too_old"));
             let message = answer.error.unwrap();
@@ -4495,27 +4999,35 @@ mod tests {
                         asked.push(rpc.request);
                     }
                 });
-                let answer = send_with_files(&sock, &RpcEnvelope { id: 1, caller: CallerContext::default(), request }, Vec::new()).unwrap();
+                let answer = send_with_files(&sock, &RpcEnvelope { id: 1, caller: CallerContext::default(), request }, Vec::new(), None).unwrap();
                 drop(std::os::unix::net::UnixStream::connect(&sock).unwrap());
                 let _ = done.send((answer, server.join().unwrap()));
             });
             finished.recv_timeout(std::time::Duration::from_secs(60)).expect("oa and the fake host still at it after 60 s, or one of them failed (above)")
         };
         let line = |line: &str| parse_request(&line.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap();
-        let manifest = |accent: Option<&str>| Request::TreeCreate { manifest: serde_json::from_value(serde_json::json!({ "tree_id": "shop", "name": "Shop", "root_cwd": "/srv/shop", "accent": accent })).unwrap() };
+        let manifest = |accent: Option<&str>| Request::TreeCreate {
+            manifest: serde_json::from_value(serde_json::json!({ "tree_id": "shop", "name": "Shop", "root_cwd": "/srv/shop", "accent": accent })).unwrap(),
+        };
         for request in [line("project accent shop teal"), line("project accent shop none"), line("project create Shop --folder /srv/shop --make-folder --accent pink"), manifest(Some("teal"))] {
             let (answer, asked) = ask(false, request);
-            assert_eq!((answer.error_code.as_deref(), answer.error.as_deref()), (Some("host_too_old"), Some("This host’s Armada is older than accent colours. Update Olo Agent Armada on the host and try again.")));
+            assert_eq!(
+                (answer.error_code.as_deref(), answer.error.as_deref()),
+                (Some("host_too_old"), Some("This host’s Armada is older than accent colors. Update Olo Agent Armada on the host and try again."))
+            );
             assert!(matches!(asked[..], [Request::DaemonStatus]), "sent to an older host: {asked:?}");
         }
         let (_, asked) = ask(false, manifest(Some("None")));
         assert!(matches!(&asked[..], [Request::TreeCreate { manifest }] if manifest.accent.as_deref() == Some("None")), "a manifest's none, held back: {asked:?}");
         let (_, asked) = ask(false, manifest(None));
-        assert!(matches!(&asked[..], [Request::TreeCreate { manifest }] if manifest.accent.is_none()), "a manifest with no colour, held back: {asked:?}");
+        assert!(matches!(&asked[..], [Request::TreeCreate { manifest }] if manifest.accent.is_none()), "a manifest with no color, held back: {asked:?}");
         let (_, asked) = ask(false, line("project create Shop --folder /srv/shop --make-folder"));
-        assert!(matches!(&asked[..], [Request::ProjectCreate { make_folder: true, accent: None, .. }]), "a project with no colour, held back: {asked:?}");
+        assert!(matches!(&asked[..], [Request::ProjectCreate { make_folder: true, accent: None, .. }]), "a project with no color, held back: {asked:?}");
         let (_, asked) = ask(true, line("project accent shop teal"));
-        assert!(matches!(&asked[..], [Request::DaemonStatus, Request::ProjectEdit { tree_id, name: None, root_cwd: None, accent: Some(accent), .. }] if tree_id == "shop" && accent == "teal"), "{asked:?}");
+        assert!(
+            matches!(&asked[..], [Request::DaemonStatus, Request::ProjectEdit { tree_id, name: None, root_cwd: None, accent: Some(accent), .. }] if tree_id == "shop" && accent == "teal"),
+            "{asked:?}"
+        );
     }
 
     /// `oa project create`, `rename`, `folder` and `accent` take each of their options once,
@@ -4542,9 +5054,9 @@ mod tests {
             assert!(parse(line).is_err(), "{line} was taken");
         }
         for (line, said) in [
-            ("project create Shop --folder /srv/shop --make-folder --accent", "--accent takes a colour: teal, purple, pink or none"),
-            ("project create Shop --accent --folder /srv/shop", "--accent takes a colour: teal, purple, pink or none"),
-            ("project create Shop --folder /srv/shop --accent teal --accent mauve", "--accent was given more than once (`teal` and `mauve`). Give one colour."),
+            ("project create Shop --folder /srv/shop --make-folder --accent", "--accent takes a color: teal, purple, pink or none"),
+            ("project create Shop --accent --folder /srv/shop", "--accent takes a color: teal, purple, pink or none"),
+            ("project create Shop --folder /srv/shop --accent teal --accent mauve", "--accent was given more than once (`teal` and `mauve`). Give one color."),
         ] {
             assert_eq!(parse(line).err().as_deref(), Some(said), "{line}");
         }
@@ -4580,7 +5092,7 @@ mod tests {
             ]
         );
         let changed = |id: &str| project_lines(Some(ResponseData::Project { tree_id: id.into(), trees: coloured.clone() }));
-        assert_eq!(changed("shop"), ["project “Shop”: its id, for oa, is shop; its folder /srv/shop; its accent colour teal"]);
+        assert_eq!(changed("shop"), ["project “Shop”: its id, for oa, is shop; its folder /srv/shop; its accent color teal"]);
         assert_eq!(changed("docs-site"), ["project “Docs”: its id, for oa, is docs-site; its folder /srv/docs-site"]);
     }
 
@@ -4606,6 +5118,7 @@ mod tests {
                 place: None,
                 about: None,
                 files: vec!["plan.txt".into()],
+                reply_to: None,
             },
         };
         // (The daemon: each request read, answered with `answer` where there is one, the
@@ -4628,7 +5141,7 @@ mod tests {
             })
         };
         let asked = serve(vec![None]);
-        let said = send_with_files(&sock, &send, vec!["plan.txt".into()]).expect_err("no answer, taken for one");
+        let said = send_with_files(&sock, &send, vec!["plan.txt".into()], Some("id-b-1")).expect_err("no answer, taken for one");
         assert!(said.contains("may or may not have been taken") && said.contains("b-1's folder (plan.txt)"), "{said}");
         assert_eq!(asked.join().unwrap().len(), 1);
         daemon.set_nonblocking(true).unwrap();
@@ -4636,11 +5149,20 @@ mod tests {
         daemon.set_nonblocking(false).unwrap();
 
         let asked = serve(vec![Some(r#"{"id":1,"ok":false,"error":"no","error_code":"refused"}"#), Some(r#"{"id":2,"ok":true}"#)]);
-        assert!(!send_with_files(&sock, &send, vec!["plan.txt".into()]).unwrap().ok);
+        assert!(!send_with_files(&sock, &send, vec!["plan.txt".into()], Some("id-b-1")).unwrap().ok);
         match asked.join().unwrap().as_slice() {
-            [Request::Send { .. }, Request::PastedRemove { tree_id, handle, names, all: false }] => assert_eq!((tree_id.as_str(), handle.as_str(), names.as_slice()), ("site", "b-1", &["plan.txt".to_owned()][..])),
+            [Request::Send { .. }, Request::PastedRemove { tree_id, handle, agent_id, names, all: false }] => {
+                assert_eq!((tree_id.as_str(), handle.as_str(), agent_id.as_deref(), names.as_slice()), ("site", "b-1", Some("id-b-1"), &["plan.txt".to_owned()][..]))
+            }
             other => panic!("{other:?}"),
         }
+        // (By an older daemon, which would take them from whoever has the name: left there.)
+        let asked = serve(vec![Some(r#"{"id":1,"ok":false,"error":"no","error_code":"refused"}"#)]);
+        assert!(!send_with_files(&sock, &send, vec!["plan.txt".into()], None).unwrap().ok);
+        assert_eq!(asked.join().unwrap().len(), 1);
+        daemon.set_nonblocking(true).unwrap();
+        assert!(daemon.accept().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "taken away by the name alone");
+        daemon.set_nonblocking(false).unwrap();
 
         // (A pin's press with files, `oa pin press --attach`: taken away from its owner's
         // folder where it is refused, as a message's are; and where no answer came, said.)
@@ -4648,26 +5170,45 @@ mod tests {
         let press = RpcEnvelope {
             id: 1,
             caller: CallerContext::default(),
-            request: Request::PinAction { tree_id: "site".into(), name: "bug".into(), action: "send".into(), values: serde_json::Value::Null, attached: Some(attached), grid: None, ticked: None },
+            request: Request::PinAction {
+                owner_id: None,
+                expected_created_at: None,
+                tree_id: "site".into(),
+                name: "bug".into(),
+                action: "send".into(),
+                values: serde_json::Value::Null,
+                attached: Some(attached),
+                grid: None,
+                ticked: None,
+            },
         };
         let asked = serve(vec![Some(r#"{"id":1,"ok":false,"error":"no","error_code":"pin_owner_changed"}"#), Some(r#"{"id":2,"ok":true}"#)]);
-        assert!(!send_with_files(&sock, &press, vec!["shot.png".into()]).unwrap().ok);
+        assert!(!send_with_files(&sock, &press, vec!["shot.png".into()], Some("id-b-2")).unwrap().ok);
         match asked.join().unwrap().as_slice() {
-            [Request::PinAction { .. }, Request::PastedRemove { tree_id, handle, names, all: false }] => assert_eq!((tree_id.as_str(), handle.as_str(), names.as_slice()), ("site", "b-2", &["shot.png".to_owned()][..])),
+            [Request::PinAction { .. }, Request::PastedRemove { tree_id, handle, agent_id, names, all: false }] => {
+                assert_eq!((tree_id.as_str(), handle.as_str(), agent_id.as_deref(), names.as_slice()), ("site", "b-2", Some("id-b-2"), &["shot.png".to_owned()][..]))
+            }
             other => panic!("{other:?}"),
         }
         let asked = serve(vec![None]);
-        let said = send_with_files(&sock, &press, vec!["shot.png".into()]).expect_err("no answer, taken for one");
+        let said = send_with_files(&sock, &press, vec!["shot.png".into()], Some("id-b-2")).expect_err("no answer, taken for one");
         assert!(said.contains("the press may or may not have been taken") && said.contains("b-2's folder (shot.png)") && said.contains("`oa pin list site`"), "{said}");
         assert_eq!(asked.join().unwrap().len(), 1);
     }
 
     /// `oa activity TREE --kind` with no kind is refused: it listed every kind, as if no
-    /// `--kind` had been given.
+    /// `--kind` had been given. One it doesn't know is refused with those there are, each of
+    /// which it takes.
     #[test]
     fn activity_kind_with_no_kind_is_refused() {
         let args = |rest: &[&str]| ["activity", "site"].iter().chain(rest).map(|s| (*s).to_owned()).collect::<Vec<String>>();
         assert!(parse_request(&args(&["--archived", "--kind"])).is_err_and(|e| e.contains("--kind takes a kind")));
+        let refused = parse_request(&args(&["--kind", "messages"])).unwrap_err();
+        let named: Vec<&str> = refused.split_once(": ").unwrap().1.split([',', ' ']).filter(|w| !matches!(*w, "" | "or")).collect();
+        assert!(named.contains(&"message"), "{refused}");
+        for kind in named {
+            assert!(parse_request(&args(&["--kind", kind])).is_ok(), "{kind}");
+        }
         match parse_request(&args(&["--kind", "pin", "--archived"])) {
             Ok(Request::ActivityList { kinds, archived, .. }) => assert_eq!((kinds, archived), (vec![ActivityKind::Pin], true)),
             other => panic!("{other:?}"),
@@ -4691,5 +5232,101 @@ mod tests {
         for refused in [&["--sort", "size"][..], &["--sort"], &["--sort", "who", "--before", "9"], &["--skip", "5"], &["--down"]] {
             assert!(parse_request(&args(refused)).is_err(), "{refused:?}");
         }
+    }
+
+    /// `oa activity TREE --find TEXT` asks the host to search the whole history, its words
+    /// and filters as the app's search field takes them, beside the list's own flags; a
+    /// filter's value the host doesn't know is refused here, before anything is asked.
+    #[test]
+    fn activity_find_is_asked_as_a_search() {
+        let args = |rest: &[&str]| ["activity", "site"].iter().chain(rest).map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        match parse_request(&args(&["--find", "Deploy \"release notes\" -draft who:b-api,b-web when:week", "--kind", "file", "--sort", "who"])) {
+            Ok(Request::ActivitySearch { find, kinds, sort, .. }) => {
+                let said: Vec<(Option<&str>, Vec<&str>, bool)> = find.terms.iter().map(|t| (t.key.as_deref(), t.any.iter().map(String::as_str).collect(), t.not)).collect();
+                assert_eq!(said, vec![(None, vec!["deploy"], false), (None, vec!["release notes"], false), (None, vec!["draft"], true), (Some("by"), vec!["b-api", "b-web"], false)]);
+                assert!(find.since_ms.is_some_and(|s| s < now_ms()) && find.until_ms.is_none(), "{find:?}");
+                assert_eq!((kinds, sort), (vec![ActivityKind::File], Some(ActivitySort { by: ActivitySortBy::Who, up: true })));
+            }
+            other => panic!("{other:?}"),
+        }
+        for refused in [&["--find"][..], &["--find", "-when:today"], &["--find", "when:soon"], &["--find", "is:old"], &["--find", "a", "--find", "b"]] {
+            assert!(parse_request(&args(refused)).is_err(), "{refused:?}");
+        }
+        // (What is searched for may read as an option. Written apart from it, it may be one
+        // whose value was forgotten: refused, saying how it is written. Its quotes are of it.)
+        for text in ["--sort", "--archived", "--find", "--sort=\"when\"", "--\"sort\""] {
+            let refused = parse_request(&args(&["--find", text])).expect_err(text);
+            assert!(refused.contains("--find='--TEXT'"), "{text}: {refused}");
+            for find in [format!("--find={text}"), format!("--find= {text}")] {
+                match parse_request(&args(&[&find, "--down", "--sort=when"])) {
+                    Ok(Request::ActivitySearch { find: asked, archived, sort, .. }) => {
+                        let said: Vec<(Option<&str>, &[String], bool)> = asked.terms.iter().map(|t| (t.key.as_deref(), t.any.as_slice(), t.not)).collect();
+                        assert_eq!((said, archived, sort), (vec![(None, &[text.to_owned()][..], false)], false, Some(ActivitySort { by: ActivitySortBy::When, up: false })), "{find}");
+                    }
+                    other => panic!("{find}: {other:?}"),
+                }
+            }
+        }
+        // (No search, the list as before.)
+        assert!(matches!(parse_request(&args(&[])), Ok(Request::ActivityList { .. })));
+    }
+
+    /// `oa activity TREE mark SEQ --archive --unseen` is refused in words, an archived item
+    /// being seen; each alone is asked. (Fault: the item was archived and kept unread, and
+    /// came back from the archive as new.)
+    #[test]
+    fn activity_archived_and_unseen_at_once_is_refused() {
+        let args = |rest: &[&str]| ["activity", "site", "mark", "7"].iter().chain(rest).map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        assert!(parse_request(&args(&["--archive", "--unseen"])).is_err_and(|e| e.contains("--archive") && e.contains("--unseen")));
+        for (rest, wants) in [(&["--archive"][..], (None, Some(true), None)), (&["--unseen"], (Some(false), None, Some(true))), (&["--unarchive", "--unseen"], (Some(false), Some(false), Some(true)))]
+        {
+            match parse_request(&args(rest)) {
+                Ok(Request::ActivityMark { seen, archived, unread, .. }) => assert_eq!((seen, archived, unread), wants, "{rest:?}"),
+                other => panic!("{rest:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// What Copy Reference puts on the clipboard for an Activity item ends with a command an
+    /// agent runs as it is: it asks for that item whole.
+    #[test]
+    fn an_activity_reference_ends_with_the_command_that_shows_it() {
+        let item = olo_armada_proto::activity::ActivityItem {
+            seq: 4127,
+            seqs: vec![4127],
+            at_ms: 1_766_325_720_000,
+            since_ms: 1_766_325_720_000,
+            kind: ActivityKind::File,
+            by: Some("b-api".into()),
+            person: None,
+            known_by: None,
+            answered_by: None,
+            line: "b-api sent “notes.md”".into(),
+            wording: None,
+            target: olo_armada_proto::activity::ActivityTarget::File { item_id: "f-1".into() },
+            state: ActivityState::Open,
+            count: 1,
+            seen: false,
+            archived: false,
+            counted_to: None,
+            kept_unread: false,
+            uncounted: false,
+            message: None,
+            between_agents: false,
+            file: None,
+        };
+        let said = olo_armada_proto::activity::reference("site", "Site “2”", &item, Some("build-1"));
+        assert_eq!(said, "site/activity/4127 (project “Site “2””, file by b-api, 2025-12-21 14:02 UTC, host “build-1”). oa activity site show 4127");
+        let command: Vec<String> = said.rsplit_once(". oa ").unwrap().1.split_whitespace().map(str::to_owned).collect();
+        match parse_request(&command) {
+            Ok(Request::ActivityShow { tree_id, seqs }) => assert_eq!((tree_id.as_str(), seqs), ("site", vec![4127])),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_request(&args_of(&["activity", "site", "show"])).is_err());
+        assert!(parse_request(&args_of(&["activity", "site", "show", "x1"])).is_err());
+    }
+
+    fn args_of(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| (*s).to_owned()).collect()
     }
 }

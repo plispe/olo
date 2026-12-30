@@ -143,6 +143,13 @@ pub fn key_word(key: u32) -> String {
 /// evdev codes of the modifier keys (never a chord's key).
 pub const MODIFIER_KEYS: &[u32] = &[29, 97, 42, 54, 56, 100, 125, 126, 58];
 
+/// evdev codes of the keys for the computer's own hardware (mute, volume,
+/// power, brightness, the keyboard's light, the microphone, the radios, the
+/// cameras, sleep) and of the playback keys. app_server acts on them before
+/// it looks for a shortcut, while an app has captured the keyboard too, so
+/// a shortcut on one would never work.
+pub const HARDWARE_KEYS: &[u32] = &[113, 114, 115, 116, 142, 163, 164, 165, 166, 200, 201, 224, 225, 228, 229, 230, 247, 248, 589];
+
 impl Chord {
     pub fn new(key: u32) -> Chord {
         Chord { ctrl: false, alt: false, shift: false, cmd: false, key }
@@ -162,18 +169,27 @@ impl Chord {
         KEYS.iter().any(|(k, ..)| *k == key) || letters::current().has(key)
     }
 
+    fn key_label(&self) -> (Option<char>, bool) {
+        #[cfg(test)]
+        LABEL_LOOKUPS.set(LABEL_LOOKUPS.get() + 1);
+        letters::current().label(*self)
+    }
+
     /// As `platform` writes it: on a Mac "⌃⌥⇧⌘←"; on Windows
     /// "Win+Ctrl+Alt+Shift+←" (the Super key is the Windows key); on BeOS
     /// "Ctrl+Alt+Opt+Shift+←" (Haiku's names; the Super key is Option).
     /// The key is the one to press on the keyboard's layout: ⌘[ is "⌘Ö"
     /// on a German keyboard, and ⌘/ is "⇧⌘7".
     pub fn label(&self, platform: Platform) -> String {
+        self.plain_label(platform, self.key_label())
+    }
+
+    fn plain_label(&self, platform: Platform, (typed, shift): (Option<char>, bool)) -> String {
         let mods: &[(bool, &str)] = match platform {
-            Platform::Mac => return self.symbols(),
+            Platform::Mac => return self.mac_label(typed, shift),
             Platform::Windows => &[(self.cmd, "Win"), (self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift")],
             Platform::Beos => &[(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.cmd, "Opt"), (self.shift, "Shift")],
         };
-        let (typed, shift) = letters::current().label(*self);
         let mut s = String::new();
         for (on, name) in mods {
             if *on || (*name == "Shift" && shift) {
@@ -188,9 +204,38 @@ impl Chord {
         s
     }
 
+    /// As `profile` writes it: as its platform does ([`Chord::label`]),
+    /// with the Hyper key's modifiers as ✦ when it has one: "✦H", "✦⇧H"
+    /// with Shift not among them; "✦+H", "✦+Shift+H" on Windows and BeOS.
+    /// The key and its Shift are the layout's, as they are there: ⌃⌥⌘/ on a
+    /// German keyboard is "✦⇧7", and "✦7" where Shift is among them.
+    pub fn label_in(&self, profile: &KeyboardProfile) -> String {
+        let hyper = profile.hyper;
+        let (typed, shift) = self.key_label();
+        if hyper.key == HyperKey::Off || !(self.ctrl && self.alt && self.cmd) || (hyper.shift && !shift) {
+            return self.plain_label(profile.platform, (typed, shift));
+        }
+        let shift = shift && !hyper.shift;
+        let mac = profile.platform == Platform::Mac;
+        let key = match typed {
+            Some(c) => c.to_string(),
+            None if mac => KEYS.iter().find(|(k, ..)| *k == self.key).map_or("?", |(_, _, sym)| sym).to_owned(),
+            None => key_word(self.key),
+        };
+        if !mac {
+            return format!("{HYPER_MARK}+{}{key}", if shift { "Shift+" } else { "" });
+        }
+        // ("✦ Print Screen", as `symbols` has room before a word.)
+        let room = if key.chars().count() > 1 { " " } else { "" };
+        format!("{HYPER_MARK}{}{room}{key}", if shift { "⇧" } else { "" })
+    }
+
     /// As on a Mac menu: "⌃⌥⇧⌘←".
     pub fn symbols(&self) -> String {
-        let (typed, shift) = letters::current().label(*self);
+        self.label(Platform::Mac)
+    }
+
+    fn mac_label(&self, typed: Option<char>, shift: bool) -> String {
         let mut s = String::new();
         for (on, sym) in [(self.ctrl, "⌃"), (self.alt, "⌥"), (shift, "⇧"), (self.cmd, "⌘")] {
             if on {
@@ -285,11 +330,29 @@ impl Keys {
         keys.iter().map(|k| k.label(platform)).collect::<Vec<_>>().join(",   ")
     }
 
-    /// Two shortcuts can't both have these: they're the same keys, or
-    /// one is the other's first part alone (a chord that is a shortcut
-    /// by itself can't start another).
+    /// As `profile` writes it, the Hyper key's modifiers as ✦
+    /// ([`Chord::label_in`]): "✦Z  V".
+    pub fn label_in(&self, profile: &KeyboardProfile) -> String {
+        match self.then {
+            Some(then) => format!("{}  {}", self.first.label_in(profile), then.label_in(profile)),
+            None => self.first.label_in(profile),
+        }
+    }
+
+    /// Several keys for one thing as `profile` writes them ([`Keys::labels`]).
+    pub fn labels_in(keys: &[Keys], profile: &KeyboardProfile) -> String {
+        keys.iter().map(|k| k.label_in(profile)).collect::<Vec<_>>().join(",   ")
+    }
+
+    /// A chord that is a shortcut by itself can't start another. In a
+    /// group, two shortcuts clash if keeping the first chord's modifiers
+    /// down picks both of them (see [`Keys::picked_by`]).
     pub fn clashes(&self, other: &Keys) -> bool {
-        self.first == other.first && (self.then.is_none() || other.then.is_none() || self.then == other.then)
+        self.first == other.first
+            && match (self.seconds(), other.seconds()) {
+                (Some((_, held)), Some((_, other_held))) => held == other_held,
+                _ => true,
+            }
     }
 
     /// The second chord as it's pressed after `self.first`: `pressed`
@@ -535,6 +598,8 @@ pub enum Shortcut {
     AppOverview,
     /// The command palette (apps/palette).
     Palette,
+    /// Show or hide Quick Terminal in the desktop’s OTalk Rex profile.
+    QuickTerminal,
     /// The emoji picker (apps/emoji-picker): the emoji chosen goes into
     /// the field that had the keyboard.
     EmojiPicker,
@@ -545,6 +610,9 @@ pub enum Shortcut {
     /// own button does: `deskbar.folded`, every display's; Ben,
     /// 2026-11-18: "ctrl+cmd+d by default (but customizable)").
     ToggleDeskbar,
+    /// Take the keyboard back from a program that captured it
+    /// ([`crate::keyboard_capture`]). See [`release_keys`].
+    ReleaseKeyboardCapture,
     ScreenshotScreen,
     ScreenshotRegion,
     ScreenshotWindow,
@@ -578,6 +646,10 @@ pub enum Shortcut {
     /// ([`CommandShortcut`]), as Cinnamon's and GNOME's custom shortcuts do.
     Command(u16),
 }
+
+/// A SetCommands refusal followed by the file path alone. Preferences
+/// can explain the failure without displaying a program's arguments.
+pub const UNREADABLE_COMMANDS: &str = "Cannot read command shortcuts from ";
 
 /// A program of the person's own started by keys, whatever the keyboard profile (kept in
 /// app_server's `commands.json`, apart from the settings): a
@@ -983,6 +1055,154 @@ impl CommandKey {
     }
 }
 
+/// The key that is the Hyper key ([`Hyper`]), by the part it plays once a
+/// PC keyboard's Alt and Windows keys have changed places
+/// (`KeyboardSettings::swap_alt_super`): `RightSuper` is a Mac keyboard's
+/// right ⌘ and a PC keyboard's right Windows key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HyperKey {
+    #[default]
+    Off,
+    CapsLock,
+    RightSuper,
+    RightAlt,
+    RightCtrl,
+    Menu,
+}
+
+impl HyperKey {
+    pub const ALL: [HyperKey; 6] = [HyperKey::Off, HyperKey::CapsLock, HyperKey::RightSuper, HyperKey::RightAlt, HyperKey::RightCtrl, HyperKey::Menu];
+
+    /// Its evdev code; None for no Hyper key.
+    pub fn code(self) -> Option<u32> {
+        match self {
+            HyperKey::Off => None,
+            HyperKey::CapsLock => Some(58),
+            HyperKey::RightSuper => Some(126),
+            HyperKey::RightAlt => Some(100),
+            HyperKey::RightCtrl => Some(97),
+            HyperKey::Menu => Some(127),
+        }
+    }
+
+    /// Whether a tap of it alone can do something ([`HyperTap`]): Caps
+    /// Lock and the Menu key can, a modifier keeps no tap of its own.
+    pub fn tappable(self) -> bool {
+        matches!(self, HyperKey::CapsLock | HyperKey::Menu)
+    }
+
+    /// As Preferences offers it with `platform`'s keys. (Each said whole,
+    /// as the palette's tap is: a key's name put into a sentence stays
+    /// English in every language.)
+    pub fn title(self, platform: Platform) -> &'static str {
+        match (self, platform) {
+            (HyperKey::Off, _) => "None",
+            (HyperKey::CapsLock, _) => "Caps Lock",
+            (HyperKey::RightSuper, Platform::Mac) => "Right ⌘ Command",
+            (HyperKey::RightSuper, Platform::Windows) => "Right Windows key",
+            (HyperKey::RightSuper, Platform::Beos) => "Right Option (the Super key)",
+            (HyperKey::RightAlt, Platform::Mac) => "Right ⌥ Option",
+            (HyperKey::RightAlt, _) => "Right Alt",
+            (HyperKey::RightCtrl, Platform::Mac) => "Right ⌃ Control",
+            (HyperKey::RightCtrl, Platform::Windows) => "Right Ctrl",
+            (HyperKey::RightCtrl, Platform::Beos) => "Right Control",
+            (HyperKey::Menu, _) => "Menu key",
+        }
+    }
+}
+
+/// What a tap of the Hyper key alone types, when it is a key that can
+/// have one ([`HyperKey::tappable`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HyperTap {
+    /// Nothing, as a tap of Caps Lock does while it is a Control key.
+    #[default]
+    Nothing,
+    Escape,
+    /// The key's own: Caps Lock toggles Caps Lock.
+    Key,
+}
+
+impl HyperTap {
+    pub const ALL: [HyperTap; 3] = [HyperTap::Nothing, HyperTap::Escape, HyperTap::Key];
+
+    /// As Preferences offers it for `key`.
+    pub fn title(self, key: HyperKey) -> &'static str {
+        match self {
+            HyperTap::Nothing => "Does nothing",
+            HyperTap::Escape => "Escape",
+            HyperTap::Key if key == HyperKey::Menu => "Menu key",
+            HyperTap::Key => "Caps Lock",
+        }
+    }
+}
+
+/// The Hyper key (Preferences ▸ Keyboard ▸ Shortcuts): one key that, held,
+/// is ⌃⌥⌘ pressed together, or ⌃⌥⇧⌘ with `shift`, as Raycast's and
+/// Karabiner's are. Olo's tiling shortcuts come in pairs, ⌃⌥⌘ and the same
+/// key with ⇧ (focus a window, swap with it), so Shift is left out to begin
+/// with: ✦H focuses and ✦⇧H swaps. Shortcuts are kept as the keys
+/// themselves either way, so turning it off loses none. Nor does it lose
+/// `shift` and `tap`, which are there again with the next key chosen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hyper {
+    pub key: HyperKey,
+    /// Shift is one of its modifiers too.
+    pub shift: bool,
+    pub tap: HyperTap,
+    /// The settings read said nothing of a Hyper key: an older client's,
+    /// or a file from before it
+    /// ([`crate::KeyboardSettings::keep_omitted_hyper`]).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub omitted: crate::OmittedFlag,
+}
+
+/// How a label writes the Hyper key's modifiers.
+pub const HYPER_MARK: &str = "✦";
+
+impl Hyper {
+    fn deserialized_omitted() -> Hyper {
+        Hyper { omitted: crate::OmittedFlag(true), ..Hyper::default() }
+    }
+
+    /// The key a tap of it alone types, if any.
+    pub fn tap_code(&self) -> Option<u32> {
+        if !self.key.tappable() {
+            return None;
+        }
+        match self.tap {
+            HyperTap::Nothing => None,
+            HyperTap::Escape => Some(1),
+            HyperTap::Key => self.key.code(),
+        }
+    }
+
+    /// The modifier keys it holds down, as evdev codes: the left Control,
+    /// Alt, Shift and Super, as [`Chord::physical`] presses them.
+    pub fn modifiers(&self) -> &'static [u32] {
+        if self.shift { &[29, 56, 42, 125] } else { &[29, 56, 125] }
+    }
+}
+
+/// `label`, as `profile` writes keys ([`Keys::label_in`]), with the Hyper
+/// key's ✦ written out as its modifiers ([`Keys::label`]); None where it
+/// has no ✦. For a search: nobody types ✦, and an app's menus tell only
+/// their labels.
+pub fn spelled_out(label: &str, profile: &KeyboardProfile) -> Option<String> {
+    let shift = profile.hyper.shift;
+    label.contains(HYPER_MARK).then(|| match profile.platform {
+        Platform::Mac if shift => label.replace(HYPER_MARK, "⌃⌥⇧⌘"),
+        // (Shift has its place among them.)
+        Platform::Mac => label.replace("✦⇧", "⌃⌥⇧⌘").replace(HYPER_MARK, "⌃⌥⌘"),
+        Platform::Windows => label.replace(HYPER_MARK, if shift { "Win+Ctrl+Alt+Shift" } else { "Win+Ctrl+Alt" }),
+        Platform::Beos => label.replace(HYPER_MARK, if shift { "Ctrl+Alt+Opt+Shift" } else { "Ctrl+Alt+Opt" }),
+    })
+}
+
 /// A keyboard profile: how keys behave and what every shortcut is, as on
 /// one platform (Preferences ▸ Keyboard). Mac, Windows and BeOS come as
 /// they are on those; a profile changed by hand is "Mac (Customized)"
@@ -1003,6 +1223,11 @@ pub struct KeyboardProfile {
     /// [`SHORTCUTS`], and apps', in [`crate::app_keys::APP_KEYS`]); an empty
     /// list turns one off.
     pub shortcuts: ShortcutSettings,
+    /// The Hyper key, if any. It is written with none chosen too: a client
+    /// that says nothing of it is from before it, and app_server keeps the
+    /// one there is.
+    #[serde(default = "Hyper::deserialized_omitted")]
+    pub hyper: Hyper,
 }
 
 impl Default for KeyboardProfile {
@@ -1019,12 +1244,22 @@ impl KeyboardProfile {
             Platform::Windows => (CommandKey::Control, false, true),
             Platform::Beos => (CommandKey::Alt, false, false),
         };
-        KeyboardProfile { name: platform.name().into(), platform, command_key, caps_lock_control, palette_on_tap, shortcuts: ShortcutSettings::new() }
+        KeyboardProfile { name: platform.name().into(), platform, command_key, caps_lock_control, palette_on_tap, shortcuts: ShortcutSettings::new(), hyper: Hyper::default() }
+    }
+
+    /// Caps Lock is another Ctrl now: chosen, and not the Hyper key.
+    pub fn caps_lock_is_control(&self) -> bool {
+        self.caps_lock_control && self.hyper.key != HyperKey::CapsLock
     }
 
     /// Its platform's, just as it comes (whatever its name).
     pub fn is_builtin(&self) -> bool {
         KeyboardProfile { name: self.platform.name().into(), ..self.clone() } == KeyboardProfile::builtin(self.platform)
+    }
+
+    /// As its platform's comes, but for its name and its shortcuts.
+    pub(crate) fn as_it_comes(&self) -> KeyboardProfile {
+        KeyboardProfile { name: self.name.clone(), shortcuts: self.shortcuts.clone(), ..KeyboardProfile::builtin(self.platform) }
     }
 
     /// The name a platform's profile has once changed: "Mac (Customized)".
@@ -1062,6 +1297,11 @@ pub struct ShortcutInfo {
 }
 
 impl ShortcutInfo {
+    /// Keep a saved binding in its profile while the feature is off.
+    pub fn available(&self) -> bool {
+        self.action != Shortcut::QuickTerminal || olo_xdg::experimental::otalk_enabled()
+    }
+
     /// With no focused window, use the display where the Palette opened.
     pub fn uses_opening_output(&self) -> bool {
         matches!(self.action, Shortcut::Focus(_) | Shortcut::FocusInOrder(_) | Shortcut::SwapMain)
@@ -1113,6 +1353,7 @@ pub const ARRANGE: &str = "Arranging";
 pub const WORKSPACES: &str = "Workspaces";
 pub const TO_WORKSPACES: &str = "Windows to Workspaces";
 pub const SWITCHING: &str = "Switching";
+pub const QUICK_TERMINAL: &str = "otalk-rex-quick-terminal";
 pub const DESKTOP: &str = "Desktop";
 pub const SCREENSHOTS: &str = "Screenshots";
 
@@ -1190,10 +1431,10 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::Swap(Dir::Down), "swap-down", FOCUS, "Swap with the tile below", &["Ctrl+Alt+Shift+Cmd+J"], &["Ctrl+Alt+Shift+Cmd+J"], &["Ctrl+Alt+Shift+Cmd+J"]),
     s(Shortcut::Swap(Dir::Up), "swap-up", FOCUS, "Swap with the tile above", &["Ctrl+Alt+Shift+Cmd+K"], &["Ctrl+Alt+Shift+Cmd+K"], &["Ctrl+Alt+Shift+Cmd+K"]),
     s(Shortcut::Swap(Dir::Right), "swap-right", FOCUS, "Swap with the tile to the right", &["Ctrl+Alt+Shift+Cmd+L"], &["Ctrl+Alt+Shift+Cmd+L"], &["Ctrl+Alt+Shift+Cmd+L"]),
-    s(Shortcut::Resize(Dir::Left), "resize-left", EDGES, "Move the tile's edge left", &["Ctrl+Alt+Shift+Cmd+Left"], &["Ctrl+Alt+Shift+Cmd+Left"], &["Ctrl+Alt+Shift+Cmd+Left"]),
-    s(Shortcut::Resize(Dir::Right), "resize-right", EDGES, "Move the tile's edge right", &["Ctrl+Alt+Shift+Cmd+Right"], &["Ctrl+Alt+Shift+Cmd+Right"], &["Ctrl+Alt+Shift+Cmd+Right"]),
-    s(Shortcut::Resize(Dir::Up), "resize-up", EDGES, "Move the tile's edge up", &["Ctrl+Alt+Shift+Cmd+Up"], &["Ctrl+Alt+Shift+Cmd+Up"], &["Ctrl+Alt+Shift+Cmd+Up"]),
-    s(Shortcut::Resize(Dir::Down), "resize-down", EDGES, "Move the tile's edge down", &["Ctrl+Alt+Shift+Cmd+Down"], &["Ctrl+Alt+Shift+Cmd+Down"], &["Ctrl+Alt+Shift+Cmd+Down"]),
+    s(Shortcut::Resize(Dir::Left), "resize-left", EDGES, "Move the tile’s edge left", &["Ctrl+Alt+Shift+Cmd+Left"], &["Ctrl+Alt+Shift+Cmd+Left"], &["Ctrl+Alt+Shift+Cmd+Left"]),
+    s(Shortcut::Resize(Dir::Right), "resize-right", EDGES, "Move the tile’s edge right", &["Ctrl+Alt+Shift+Cmd+Right"], &["Ctrl+Alt+Shift+Cmd+Right"], &["Ctrl+Alt+Shift+Cmd+Right"]),
+    s(Shortcut::Resize(Dir::Up), "resize-up", EDGES, "Move the tile’s edge up", &["Ctrl+Alt+Shift+Cmd+Up"], &["Ctrl+Alt+Shift+Cmd+Up"], &["Ctrl+Alt+Shift+Cmd+Up"]),
+    s(Shortcut::Resize(Dir::Down), "resize-down", EDGES, "Move the tile’s edge down", &["Ctrl+Alt+Shift+Cmd+Down"], &["Ctrl+Alt+Shift+Cmd+Down"], &["Ctrl+Alt+Shift+Cmd+Down"]),
     s(Shortcut::NextLayout, "next-layout", AUTO_TILING, "Next auto-tiling layout", &["Ctrl+Alt+Cmd+Space"], &["Ctrl+Alt+Cmd+Space"], &["Ctrl+Alt+Cmd+Space"]),
     s(Shortcut::PreviousLayout, "previous-layout", AUTO_TILING, "Previous auto-tiling layout", &["Ctrl+Alt+Shift+Cmd+Space"], &["Ctrl+Alt+Shift+Cmd+Space"], &["Ctrl+Alt+Shift+Cmd+Space"]),
     s(Shortcut::RotateTiles(true), "rotate-tiles", REARRANGE, "Rotate the tiles", &["Ctrl+Alt+Cmd+R"], &["Ctrl+Alt+Cmd+R"], &["Ctrl+Alt+Cmd+R"]),
@@ -1201,7 +1442,7 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::FlipTiles(true), "flip-tiles-across", REARRANGE, "Flip the tiles left and right", &["Ctrl+Alt+Cmd+X"], &["Ctrl+Alt+Cmd+X"], &["Ctrl+Alt+Cmd+X"]),
     s(Shortcut::FlipTiles(false), "flip-tiles-up-down", REARRANGE, "Flip the tiles top and bottom", &["Ctrl+Alt+Cmd+Y"], &["Ctrl+Alt+Cmd+Y"], &["Ctrl+Alt+Cmd+Y"]),
     s(Shortcut::EvenOutTiles, "even-out-tiles", REARRANGE, "Even out the tiles", &["Ctrl+Alt+Cmd+Equal"], &["Ctrl+Alt+Cmd+Equal"], &["Ctrl+Alt+Cmd+Equal"]),
-    s(Shortcut::ToggleSplit, "toggle-split", EDGES, "Turn the tile's split", &["Ctrl+Alt+Cmd+S"], &["Ctrl+Alt+Cmd+S"], &["Ctrl+Alt+Cmd+S"]),
+    s(Shortcut::ToggleSplit, "toggle-split", EDGES, "Turn the tile’s split", &["Ctrl+Alt+Cmd+S"], &["Ctrl+Alt+Cmd+S"], &["Ctrl+Alt+Cmd+S"]),
     s(Shortcut::MoreGap, "more-gap", AUTO_TILING, "More space between windows", &["Ctrl+Alt+Cmd+BracketRight"], &["Ctrl+Alt+Cmd+BracketRight"], &["Ctrl+Alt+Cmd+BracketRight"]),
     s(Shortcut::LessGap, "less-gap", AUTO_TILING, "Less space between windows", &["Ctrl+Alt+Cmd+BracketLeft"], &["Ctrl+Alt+Cmd+BracketLeft"], &["Ctrl+Alt+Cmd+BracketLeft"]),
     s(Shortcut::MoreMains, "more-main-windows", AUTO_TILING, "More main windows", &["Ctrl+Alt+Cmd+I"], &["Ctrl+Alt+Cmd+I"], &["Ctrl+Alt+Cmd+I"]),
@@ -1209,17 +1450,25 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::BiggerMain, "bigger-main", AUTO_TILING, "Make the main windows bigger", &["Ctrl+Alt+Cmd+Period"], &["Ctrl+Alt+Cmd+Period"], &["Ctrl+Alt+Cmd+Period"]),
     s(Shortcut::SmallerMain, "smaller-main", AUTO_TILING, "Make the main windows smaller", &["Ctrl+Alt+Cmd+Comma"], &["Ctrl+Alt+Cmd+Comma"], &["Ctrl+Alt+Cmd+Comma"]),
     s(Shortcut::AllWorkspaces, "all-workspaces", WORKSPACES, "Show on all workspaces", &["Ctrl+Alt+Cmd+A"], &["Ctrl+Alt+Cmd+A"], &["Ctrl+Alt+Cmd+A"]),
-    s(Shortcut::Preselect(Dir::Left), "preselect-left", EDGES, "Next window to the tile's left", &["Ctrl+Shift+Cmd+H"], &["Ctrl+Shift+Cmd+H"], &["Ctrl+Shift+Cmd+H"]),
+    s(Shortcut::Preselect(Dir::Left), "preselect-left", EDGES, "Next window to the tile’s left", &["Ctrl+Shift+Cmd+H"], &["Ctrl+Shift+Cmd+H"], &["Ctrl+Shift+Cmd+H"]),
     s(Shortcut::Preselect(Dir::Down), "preselect-down", EDGES, "Next window below the tile", &["Ctrl+Shift+Cmd+J"], &["Ctrl+Shift+Cmd+J"], &["Ctrl+Shift+Cmd+J"]),
     s(Shortcut::Preselect(Dir::Up), "preselect-up", EDGES, "Next window above the tile", &["Ctrl+Shift+Cmd+K"], &["Ctrl+Shift+Cmd+K"], &["Ctrl+Shift+Cmd+K"]),
-    s(Shortcut::Preselect(Dir::Right), "preselect-right", EDGES, "Next window to the tile's right", &["Ctrl+Shift+Cmd+L"], &["Ctrl+Shift+Cmd+L"], &["Ctrl+Shift+Cmd+L"]),
+    s(Shortcut::Preselect(Dir::Right), "preselect-right", EDGES, "Next window to the tile’s right", &["Ctrl+Shift+Cmd+L"], &["Ctrl+Shift+Cmd+L"], &["Ctrl+Shift+Cmd+L"]),
     s(Shortcut::FocusInOrder(true), "focus-next-tile", FOCUS, "Focus the next tile", &["Ctrl+Alt+Cmd+N"], &["Ctrl+Alt+Cmd+N"], &["Ctrl+Alt+Cmd+N"]),
     s(Shortcut::FocusInOrder(false), "focus-previous-tile", FOCUS, "Focus the previous tile", &["Ctrl+Alt+Cmd+P"], &["Ctrl+Alt+Cmd+P"], &["Ctrl+Alt+Cmd+P"]),
     s(Shortcut::SwapInOrder(true), "swap-next-tile", FOCUS, "Swap with the next tile", &["Ctrl+Alt+Shift+Cmd+N"], &["Ctrl+Alt+Shift+Cmd+N"], &["Ctrl+Alt+Shift+Cmd+N"]),
     s(Shortcut::SwapInOrder(false), "swap-previous-tile", FOCUS, "Swap with the previous tile", &["Ctrl+Alt+Shift+Cmd+P"], &["Ctrl+Alt+Shift+Cmd+P"], &["Ctrl+Alt+Shift+Cmd+P"]),
     s(Shortcut::ColumnWidth, "column-width", EDGES, "Next column width (Scrolling)", &["Ctrl+Alt+Cmd+W"], &["Ctrl+Alt+Cmd+W"], &["Ctrl+Alt+Cmd+W"]),
-    s(Shortcut::RotateWindows(true), "rotate-windows", REARRANGE, "Move every tile's window on one", &["Ctrl+Alt+Shift+Cmd+Period"], &["Ctrl+Alt+Shift+Cmd+Period"], &["Ctrl+Alt+Shift+Cmd+Period"]),
-    s(Shortcut::RotateWindows(false), "rotate-windows-back", REARRANGE, "Move every tile's window back one", &["Ctrl+Alt+Shift+Cmd+Comma"], &["Ctrl+Alt+Shift+Cmd+Comma"], &["Ctrl+Alt+Shift+Cmd+Comma"]),
+    s(Shortcut::RotateWindows(true), "rotate-windows", REARRANGE, "Move every tile’s window on one", &["Ctrl+Alt+Shift+Cmd+Period"], &["Ctrl+Alt+Shift+Cmd+Period"], &["Ctrl+Alt+Shift+Cmd+Period"]),
+    s(
+        Shortcut::RotateWindows(false),
+        "rotate-windows-back",
+        REARRANGE,
+        "Move every tile’s window back one",
+        &["Ctrl+Alt+Shift+Cmd+Comma"],
+        &["Ctrl+Alt+Shift+Cmd+Comma"],
+        &["Ctrl+Alt+Shift+Cmd+Comma"],
+    ),
     s(Shortcut::ToScratchpad, "to-scratchpad", FLOATING, "Move to the scratchpad", &["Ctrl+Alt+Shift+Cmd+Minus"], &["Ctrl+Alt+Shift+Cmd+Minus"], &["Ctrl+Alt+Shift+Cmd+Minus"]),
     s(Shortcut::Scratchpad, "scratchpad", ARRANGE, "Show or hide the scratchpad", &["Ctrl+Alt+Cmd+Minus"], &["Ctrl+Alt+Cmd+Minus"], &["Ctrl+Alt+Cmd+Minus"]),
     s(Shortcut::Hide, "hide-window", WINDOWS, "Hide window", &["Cmd+M"], &[], &["Ctrl+Alt+M"]),
@@ -1372,9 +1621,10 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::SwitchAppsHere, "switch-apps-here", SWITCHING, "Switch applications on the workspaces showing", &["Alt+Tab"], &[], &[]),
     s(Shortcut::SwitchWindows, "switch-windows", SWITCHING, "Switch windows of the application", &["Cmd+Grave"], &["Alt+Grave"], &["Ctrl+Grave"]),
     s(Shortcut::Overview, "overview", SWITCHING, "Overview of every window", &["Ctrl+Up"], &["Cmd+Tab"], &["Cmd+Space"]),
-    s(Shortcut::AppOverview, "app-overview", SWITCHING, "Overview of the application's windows", &["Ctrl+Down"], &["Ctrl+Down"], &["Ctrl+Down"]),
+    s(Shortcut::AppOverview, "app-overview", SWITCHING, "Overview of the application’s windows", &["Ctrl+Down"], &["Ctrl+Down"], &["Ctrl+Down"]),
     s(Shortcut::Palette, "palette", DESKTOP, "Command palette", &["Cmd+Space"], &["Cmd+S"], &["Alt+Space"]),
     s(Shortcut::Find, "find", DESKTOP, "Find", &["Alt+Cmd+Space"], &["Cmd+F"], &["Ctrl+Alt+F"]),
+    s(Shortcut::QuickTerminal, QUICK_TERMINAL, DESKTOP, "Show or Hide Quick Terminal", &[], &[], &[]),
     s(Shortcut::EmojiPicker, "emoji-picker", DESKTOP, "Emoji & symbols", &["Ctrl+Cmd+Space"], &["Cmd+Period"], &["Ctrl+Cmd+Space"]),
     s(Shortcut::ShortcutHelp, "shortcut-help", DESKTOP, "Keyboard shortcuts", &["Shift+Cmd+Slash"], &["Shift+Cmd+Slash"], &["Alt+Shift+Slash"]),
     s(Shortcut::ActivityMonitor, "activity-monitor", DESKTOP, "Activity Monitor", &["Alt+Cmd+Escape"], &["Ctrl+Shift+Escape"], &["Ctrl+Alt+Delete"]),
@@ -1382,6 +1632,9 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::Caffeinate, "caffeinate", DESKTOP, "Stay awake, or not", &["Ctrl+Cmd+A"], &["Alt+Cmd+A"], &["Ctrl+Alt+A"]),
     // (BeOS's ⌃⌘D is its left third: ⌥⌘D there.)
     s(Shortcut::ToggleDeskbar, "toggle-deskbar", DESKTOP, "Hide or show Deskbar", &["Ctrl+Cmd+D"], &["Ctrl+Cmd+D"], &["Alt+Cmd+D"]),
+    // (Never without keys: `release_keys`. Olo Rescue comes after it:
+    // `FIXED`.)
+    s(Shortcut::ReleaseKeyboardCapture, RELEASE, DESKTOP, "Release keyboard capture", &["Ctrl+Alt+Cmd+Escape"], &["Ctrl+Alt+Cmd+Escape"], &["Ctrl+Alt+Cmd+Escape"]),
     s(Shortcut::ScreenshotScreen, "screenshot-screen", SCREENSHOTS, "Screenshot of the screen", &["Shift+Cmd+3", "Print"], &["Cmd+Print"], &["Shift+Print"]),
     s(Shortcut::ScreenshotRegion, "screenshot-region", SCREENSHOTS, "Screenshot of an area", &["Shift+Cmd+4"], &["Shift+Cmd+S", "Print"], &["Ctrl+Print"]),
     s(Shortcut::ScreenshotWindow, "screenshot-window", SCREENSHOTS, "Screenshot of the window", &["Alt+Print"], &["Alt+Print"], &["Alt+Print"]),
@@ -1389,9 +1642,23 @@ pub const SHORTCUTS: &[ShortcutInfo] = &[
     s(Shortcut::ScreenRecording, "screen-recording", SCREENSHOTS, "Record the screen, or stop", &["Shift+Cmd+6"], &["Ctrl+Alt+Print"], &["Ctrl+Alt+Print"]),
 ];
 
+/// The id of [`Shortcut::ReleaseKeyboardCapture`].
+pub const RELEASE: &str = "release-keyboard-capture";
+
+/// Keys that are the same whatever the settings, listed after their
+/// group's shortcuts to be found there. They can't be changed.
+pub struct Fixed {
+    pub id: &'static str,
+    pub group: &'static str,
+    pub title: &'static str,
+    pub keys: fn(Platform) -> Chord,
+}
+
+pub const FIXED: &[Fixed] = &[Fixed { id: "olo-rescue", group: DESKTOP, title: "Olo Rescue", keys: crate::rescue::chord }];
+
 /// The shortcut with this id.
 pub fn by_id(id: &str) -> Option<&'static ShortcutInfo> {
-    SHORTCUTS.iter().find(|i| i.id == id)
+    SHORTCUTS.iter().find(|i| i.id == id && i.available())
 }
 
 /// The groups, in order.
@@ -1403,10 +1670,43 @@ pub type ShortcutSettings = BTreeMap<String, Vec<String>>;
 
 /// The keys of a shortcut in `profile`.
 pub fn keys_for(info: &ShortcutInfo, profile: &KeyboardProfile) -> Vec<Keys> {
+    if !info.available() {
+        return Vec::new();
+    }
+    if info.id == RELEASE {
+        return release_keys(profile);
+    }
     match profile.shortcuts.get(info.id) {
         Some(keys) => keys.iter().filter_map(|k| k.parse().ok()).collect(),
         None => info.default_keys(profile.platform),
     }
+}
+
+/// The keys that take the keyboard back from a program that captured it.
+/// There are always some, since the person has little else to get it back
+/// with: the profile's, or the platform's where the profile has none that
+/// a key of the layout types, a group of two, keys that would be missed
+/// while the keyboard is captured, or one of [`HARDWARE_KEYS`]. Keys with
+/// the key that is the Hyper key now work again once it isn't.
+pub fn release_keys(profile: &KeyboardProfile) -> Vec<Keys> {
+    let letters = letters::current();
+    // (Settled first: a key named by its place, as `Key4211` is the volume
+    // key, is that key.)
+    let works = |keys: &Keys| {
+        let dead = |key: u32| MODIFIER_KEYS.contains(&key) || HARDWARE_KEYS.contains(&key) || profile.hyper.key.code() == Some(key);
+        let chord = letters.settled(*keys).and_then(|k| k.single()).filter(|c| !dead(c.key) && *c != Chord::new(ESCAPE));
+        chord.is_some_and(|c| reserved(RELEASE, c, true, profile).is_none())
+    };
+    let theirs = profile.shortcuts.get(RELEASE).into_iter().flatten().filter_map(|k| k.parse().ok()).filter(works);
+    let theirs: Vec<Keys> = theirs.collect();
+    if theirs.is_empty() { by_id(RELEASE).map(|i| i.default_keys(profile.platform)).unwrap_or_default() } else { theirs }
+}
+
+/// [`release_keys`] by the one name each has on the keyboard's layout
+/// ([`Letters::settled`]), as the keymap knows a press.
+pub fn release_chords(profile: &KeyboardProfile) -> Vec<Chord> {
+    let letters = letters::current();
+    release_keys(profile).into_iter().filter_map(|keys| letters.settled(keys)).map(|keys| keys.first).collect()
 }
 
 /// Every shortcut's keys and what they do in `profile` (the first
@@ -1417,7 +1717,7 @@ pub fn bindings(profile: &KeyboardProfile) -> Vec<(Keys, Shortcut)> {
 
 /// The shortcuts a command shortcut can never take: what gets the person
 /// out of trouble or into the desktop's own tools.
-pub const KEPT_FROM_COMMANDS: [Shortcut; 3] = [Shortcut::Lock, Shortcut::Palette, Shortcut::ActivityMonitor];
+pub const KEPT_FROM_COMMANDS: [Shortcut; 4] = [Shortcut::Lock, Shortcut::Palette, Shortcut::ActivityMonitor, Shortcut::ReleaseKeyboardCapture];
 
 fn kept_from_commands(id: &str) -> bool {
     SHORTCUTS.iter().any(|i| i.id == id && KEPT_FROM_COMMANDS.contains(&i.action))
@@ -1426,10 +1726,10 @@ fn kept_from_commands(id: &str) -> bool {
 /// Why a command shortcut can't have `keys` in `profile`, or `None` when
 /// it can. Kept are: the keys of [`KEPT_FROM_COMMANDS`] in this profile,
 /// Olo Rescue (Ctrl+Shift+Cmd+Delete or Backspace), the emergency quit
-/// (Ctrl+Alt+Backspace), switching to a text console (Ctrl+Alt+F1 to
-/// F12), Escape, a modifier alone, and keys that type: a first part needs
-/// Ctrl, Alt or Cmd unless it's a key meant for shortcuts (F1 to F24,
-/// Print, the spare launch keys). A second part is checked both as
+/// (Ctrl+Alt+Backspace) and switching to a text console (Ctrl+Alt+F1 to
+/// F12), both without Cmd, Escape, a modifier alone, and keys that type: a
+/// first part needs Ctrl, Alt or Cmd unless it's a key meant for shortcuts
+/// (F1 to F24, Print, the spare launch keys). A second part is checked both as
 /// written and as pressed with the first's modifiers still held. Keys are
 /// the same when they are pressed on the same keys of the keyboard's
 /// layout: ⇧⌘7 is Lock's on a German keyboard where that is on ⌘/. One of
@@ -1437,30 +1737,58 @@ fn kept_from_commands(id: &str) -> bool {
 /// nothing. The reason is for the person and never names the program.
 pub fn refuse_command_keys(keys: &Keys, profile: &KeyboardProfile) -> Option<String> {
     let letters = letters::current();
-    refused(keys, &kept_keys(profile, &letters), &letters)
+    let settled = |keys: Keys| letters.settled(keys).unwrap_or(keys);
+    // (First, or its Escape was only "kept for cancelling".)
+    let mut kept: Vec<(Shortcut, Keys)> = release_keys(profile).into_iter().map(|keys| (Shortcut::ReleaseKeyboardCapture, settled(keys))).collect();
+    if let Some(why) = kept_for(&settled(*keys), &kept) {
+        return Some(why);
+    }
+    kept.extend(kept_keys(profile, &letters));
+    refused(keys, &kept, &letters)
 }
 
-/// The keys that [`KEPT_FROM_COMMANDS`] work on, by their settled names.
+/// The keys that [`KEPT_FROM_COMMANDS`] work on, by their settled names,
+/// but for Release's ([`RELEASE`]): a command that had them before there
+/// was a Release keeps them.
 fn kept_keys(profile: &KeyboardProfile, letters: &Letters) -> Vec<(Shortcut, Keys)> {
-    let mut rows: Vec<Row> = SHORTCUTS.iter().filter(|i| KEPT_FROM_COMMANDS.contains(&i.action)).filter_map(|i| entry(i.id)).flat_map(|e| Row::of_entry(&e, profile, letters)).collect();
+    let mut rows: Vec<Row> =
+        SHORTCUTS.iter().filter(|i| KEPT_FROM_COMMANDS.contains(&i.action) && i.id != RELEASE).filter_map(|i| entry(i.id)).flat_map(|e| Row::of_entry(&e, profile, letters)).collect();
     settle(&mut rows, |_| true);
     let kept = |row: Row| if let Whose::Entry(id) = row.whose { Some((by_id(id)?.action, letters.settled(row.keys)?)) } else { None };
     rows.into_iter().filter(|row| row.works).filter_map(kept).collect()
+}
+
+/// Every chord `keys` are pressed as: the first, and a second part both as
+/// written and with the first's modifiers still held (the keymap takes
+/// either: [`Keys::picked_by`]).
+fn pressed_as(keys: &Keys) -> Vec<(bool, Chord)> {
+    let mut pressed = vec![(true, keys.first)];
+    if let Some((then, held)) = keys.seconds() {
+        pressed.push((false, then));
+        pressed.push((false, held));
+    }
+    pressed
+}
+
+/// Why `keys` can't start a command where shortcuts no command may take
+/// have the `kept` ones.
+fn kept_for(keys: &Keys, kept: &[(Shortcut, Keys)]) -> Option<String> {
+    let has = |(first, chord): (bool, Chord)| kept.iter().find(|(_, k)| if first { k.clashes(keys) } else { k.first == chord });
+    let (action, _) = pressed_as(keys).into_iter().find_map(has)?;
+    let what = match action {
+        Shortcut::Lock => "locking the screen",
+        Shortcut::Palette => "the Palette",
+        Shortcut::ReleaseKeyboardCapture => "releasing keyboard capture",
+        _ => "Activity Monitor",
+    };
+    Some(format!("These keys are kept for {what} in this keyboard profile."))
 }
 
 /// [`refuse_command_keys`], where those that no command may take have the
 /// `kept` keys.
 fn refused(keys: &Keys, kept: &[(Shortcut, Keys)], letters: &Letters) -> Option<String> {
     let keys = &letters.settled(*keys).unwrap_or(*keys);
-    // Every chord the keys are pressed as: the first, and a second part
-    // both as written and with the first's modifiers still held (the
-    // keymap takes either: `Keys::picked_by`).
-    let mut pressed = vec![(true, keys.first)];
-    if let Some((then, held)) = keys.seconds() {
-        pressed.push((false, then));
-        pressed.push((false, held));
-    }
-    for (first, chord) in pressed {
+    for (first, chord) in pressed_as(keys) {
         if let Some(why) = kept_chord(chord) {
             return Some(why.into());
         }
@@ -1469,16 +1797,8 @@ fn refused(keys: &Keys, kept: &[(Shortcut, Keys)], letters: &Letters) -> Option<
         if first && plain && !assignable_alone(chord.key) {
             return Some("Keys that type are kept for typing. Add Ctrl, Alt or Cmd.".into());
         }
-        if let Some((action, _)) = kept.iter().find(|(_, k)| if first { k.clashes(keys) } else { k.first == chord }) {
-            let what = match action {
-                Shortcut::Lock => "locking the screen",
-                Shortcut::Palette => "the Palette",
-                _ => "Activity Monitor",
-            };
-            return Some(format!("These keys are kept for {what} in this keyboard profile."));
-        }
     }
-    None
+    kept_for(keys, kept)
 }
 
 /// A key that types nothing and is meant for shortcuts, so it may start
@@ -1490,34 +1810,116 @@ pub fn assignable_alone(key: u32) -> bool {
     matches!(key, 59..=68 | 87 | 88 | 183..=194 | PRINT | 148 | 149 | 202 | 203)
 }
 
-/// Why `chord` is kept whatever the profile, if it is: a modifier alone,
-/// Escape, Olo Rescue, the emergency quit, a switch to a text console.
-fn kept_chord(chord: Chord) -> Option<&'static str> {
-    const ESC: u32 = 1;
-    const BACKSPACE: u32 = 14;
-    const DELETE: u32 = 111;
-    let f1_to_f12 = (59..=68).contains(&chord.key) || chord.key == 87 || chord.key == 88;
-    if MODIFIER_KEYS.contains(&chord.key) {
-        Some("A modifier key alone can't start a command.")
-    } else if chord.key == ESC {
-        Some("Escape is kept for cancelling.")
-    } else if chord.ctrl && chord.shift && chord.cmd && matches!(chord.key, DELETE | BACKSPACE) {
-        Some("These keys are kept for Olo Rescue.")
-    } else if chord.ctrl && chord.alt && chord.key == BACKSPACE {
-        Some("Ctrl+Alt+Backspace is kept for quitting Olo in an emergency.")
-    } else if chord.ctrl && chord.alt && f1_to_f12 {
-        Some("Ctrl+Alt and a function key are kept for switching to a text console.")
-    } else {
-        None
+const ESCAPE: u32 = 1;
+
+/// What Olo keeps a chord for, whatever the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserved {
+    /// Olo Rescue.
+    Rescue,
+    /// The emergency quit (Ctrl+Alt+Backspace, without Cmd).
+    Quit,
+    /// A switch to a text console (Ctrl+Alt+F1 to F12, without Cmd).
+    Console,
+}
+
+impl Reserved {
+    fn of(chord: Chord) -> Option<Reserved> {
+        let f1_to_f12 = (59..=68).contains(&chord.key) || chord.key == 87 || chord.key == 88;
+        // (With Cmd they are no exit: app_server's
+        // `process_keyboard_shortcut`.)
+        let exit = chord.ctrl && chord.alt && !chord.cmd;
+        if crate::rescue::opens(chord) {
+            Some(Reserved::Rescue)
+        } else if exit && chord.key == crate::rescue::BACKSPACE {
+            Some(Reserved::Quit)
+        } else {
+            (exit && f1_to_f12).then_some(Reserved::Console)
+        }
     }
+}
+
+/// Why `chord` can't start a command whatever the profile, if it can't: a
+/// modifier alone, Escape, or a chord of [`Reserved`].
+fn kept_chord(chord: Chord) -> Option<&'static str> {
+    if MODIFIER_KEYS.contains(&chord.key) {
+        return Some("A modifier key alone can't start a command.");
+    } else if chord.key == ESCAPE {
+        return Some("Escape is kept for canceling.");
+    }
+    Reserved::of(chord).map(|kept| match kept {
+        Reserved::Rescue => "These keys are kept for Olo Rescue.",
+        Reserved::Quit => "Ctrl+Alt+Backspace is kept for quitting Olo in an emergency.",
+        Reserved::Console => "Ctrl+Alt and a function key are kept for switching to a text console.",
+    })
+}
+
+/// Why a shortcut can't have the keys the person typed for it
+/// ([`refuse_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// [`RELEASE`] always needs keys, one chord of them. It still has
+    /// these.
+    Needed(Keys),
+    /// The chord is one of [`RELEASE`]'s.
+    Release(Chord),
+    Reserved(Reserved, Chord),
+    /// The key types: alone, or with Shift, it is for typing.
+    Types,
+    /// [`RELEASE`] can't be on one of [`HARDWARE_KEYS`].
+    Hardware,
+}
+
+/// Why shortcut `id` (app_server's or an app's) can't be given `keys` in
+/// `profile` (None: no keys), or `None` when it can. A program of the
+/// person's own is asked about with [`refuse_command_keys`], which keeps
+/// more from it.
+///
+/// Olo Rescue's keys, the emergency quit's, a console switch's and keys
+/// that type are kept, but for those a desktop shortcut comes with on the
+/// profile's platform: ⌃⌥⌫ is "Back to its own size" on a Mac profile.
+pub fn refuse_keys(id: &str, keys: Option<Keys>, profile: &KeyboardProfile) -> Option<Refusal> {
+    let release = || release_keys(profile);
+    if id == RELEASE && keys.is_none_or(|k| k.then.is_some()) {
+        return release().first().copied().map(Refusal::Needed);
+    }
+    let letters = letters::current();
+    let settled = |keys: Keys| letters.settled(keys).unwrap_or(keys);
+    let keys = settled(keys?);
+    let desktop = entry(id).is_none_or(|e| e.scope.is_none());
+    if id != RELEASE && release().into_iter().any(|k| pressed_as(&keys).into_iter().any(|(_, chord)| settled(k).first == chord)) {
+        return release().first().map(|k| Refusal::Release(k.first));
+    }
+    if id == RELEASE && HARDWARE_KEYS.contains(&keys.first.key) {
+        return Some(Refusal::Hardware);
+    }
+    pressed_as(&keys).into_iter().find_map(|(first, chord)| reserved(id, chord, first && desktop, profile))
+}
+
+/// What keeps `chord` from shortcut `id` in `profile`, if no shortcut of
+/// the desktop's comes with it. `types`: a key that types is kept too.
+fn reserved(id: &str, chord: Chord, types: bool, profile: &KeyboardProfile) -> Option<Refusal> {
+    let plain = !(chord.ctrl || chord.alt || chord.cmd);
+    let refusal = Reserved::of(chord).map(|kept| Refusal::Reserved(kept, chord)).or((types && plain && types_something(chord.key)).then_some(Refusal::Types))?;
+    // (The second chord of a group is no reason to have it first: ⌃⌥⌘F A
+    // types nothing, and A does.)
+    let comes_as = |k: &Keys| pressed_as(k).iter().any(|(first, c)| *c == chord && (*first || !types));
+    let comes_with_it = entries().filter(|e| e.scope.is_none() || e.id == id).any(|e| e.default_keys(profile.platform).iter().any(comes_as));
+    (!comes_with_it).then_some(refusal)
+}
+
+/// Whether `key` types a character: the letters, digits and signs of the
+/// keyboard's main block and of its number pad, and Space. A key that goes
+/// by its place ([`letters`]: German ß) is one like the rest.
+fn types_something(key: u32) -> bool {
+    matches!(key.checked_sub(letters::OWN).unwrap_or(key), 2..=13 | 16..=27 | 30..=41 | 43..=53 | 55 | 57 | 71..=83 | 86 | 89 | 98 | 117 | 121 | 124)
 }
 
 /// Whether `chord` must reach the desktop even in the middle of a group
 /// of shortcuts waiting for its second key: Lock, the Palette or
 /// Activity Monitor in `bindings`, or a key kept whatever the profile.
 pub fn desktop_keeps(chord: Chord, bindings: &[(Keys, Shortcut)]) -> bool {
-    (!MODIFIER_KEYS.contains(&chord.key) && chord.key != 1 && kept_chord(chord).is_some())
-        || bindings.iter().any(|(k, s)| KEPT_FROM_COMMANDS.contains(s) && k.first == chord)
+    Reserved::of(chord).is_some() || bindings.iter().any(|(k, s)| KEPT_FROM_COMMANDS.contains(s) && k.first == chord)
 }
 
 /// [`bindings`], with the person's own programs ([`CommandShortcut`])
@@ -1544,7 +1946,15 @@ pub fn bindings_with(profile: &KeyboardProfile, commands: &[CommandShortcut]) ->
         };
         Some((letters.settled(row.keys)?, action))
     };
-    works.filter_map(binding).collect()
+    let mut bound: Vec<(Keys, Shortcut)> = works.filter_map(binding).collect();
+    // (Release's keys do something only while the keyboard is captured, and
+    // the keymap knows them then without these. Bound here where nothing
+    // else is on them, an app's shortcut neither, a second press reaches no
+    // program.)
+    let apps: Vec<Keys> = entries().filter(|e| e.scope.is_some()).flat_map(|e| e.keys(profile)).filter_map(|keys| letters.settled(keys)).collect();
+    let release = release_keys(profile).into_iter().filter_map(|keys| letters.settled(keys)).filter(|keys| !bound.iter().map(|(k, _)| k).chain(&apps).any(|k| k.clashes(keys)));
+    bound.extend(release.map(|keys| (keys, Shortcut::ReleaseKeyboardCapture)).collect::<Vec<_>>());
+    bound
 }
 
 /// `keys` of the person's own, recorded before shortcuts went by the
@@ -1594,7 +2004,7 @@ struct Row {
     /// Its key goes by something else than what it types.
     special: bool,
     works: bool,
-    /// What has its keys, by another name of them, and that name.
+    /// The shortcut that took these keys, and the name it uses for them.
     by: Option<(Whose, Keys)>,
     /// Nothing has its keys, and they don't start the command.
     gone: bool,
@@ -1640,6 +2050,7 @@ fn two_names<'a>(profile: &KeyboardProfile, commands: impl Iterator<Item = &'a C
 thread_local! {
     /// How often this thread has weighed every shortcut.
     static WEIGHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LABEL_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The shortcuts in `profile` and the `commands` (each with its place in the
@@ -1659,7 +2070,9 @@ fn weigh<'a>(profile: &KeyboardProfile, commands: impl Iterator<Item = (usize, &
         let row = |keys: &String| Row::new(Whose::Command(n), None, true, keys.parse().ok()?, letters);
         rows.extend(command.keys.iter().filter_map(row).map(|row| Row { works: refused(&row.keys, &kept, letters).is_none(), ..row }));
     }
-    rows.extend(entries().filter(|e| two_names || e.scope.is_none()).flat_map(|e| Row::of_entry(&e, profile, letters)));
+    // (Release's keys work only while the keyboard is captured, when no
+    // other shortcut does: it takes nobody's and loses its own to none.)
+    rows.extend(entries().filter(|e| (two_names || e.scope.is_none()) && e.id != RELEASE).flat_map(|e| Row::of_entry(&e, profile, letters)));
     settle(&mut rows, start);
     rows
 }
@@ -1675,6 +2088,12 @@ fn settle(rows: &mut [Row], start: impl Fn(&Keys) -> bool) {
             if row.keys.clashes(&other.keys) {
                 if row.scope.is_none() && other.scope.is_none() {
                     row.works = false;
+                    // A hand-edited profile can assign exactly the same
+                    // keys twice. Show the action app_server actually runs.
+                    if row.whose != other.whose && matches!((row.whose, other.whose), (Whose::Entry(_), Whose::Entry(_))) {
+                        row.by = Some((other.whose, other.keys));
+                        break;
+                    }
                 }
             } else if (row.special || other.special) && row.pressed.clashes(&other.pressed) {
                 (row.works, row.by) = (false, Some((other.whose, other.keys)));
@@ -1694,7 +2113,7 @@ fn settle(rows: &mut [Row], start: impl Fn(&Keys) -> bool) {
 /// them before one that comes with the platform, and one that names its
 /// Shift before one that borrows it.
 pub fn shadowed(profile: &KeyboardProfile, commands: &[CommandShortcut], letters: &Letters) -> Vec<Shadowed> {
-    if !two_names(profile, commands.iter(), letters) {
+    if profile.shortcuts.is_empty() && !two_names(profile, commands.iter(), letters) {
         return Vec::new();
     }
     weigh(profile, commands.iter().enumerate(), letters, |_| true).into_iter().filter_map(Row::shadowed).collect()
@@ -1705,7 +2124,7 @@ pub fn shadowed(profile: &KeyboardProfile, commands: &[CommandShortcut], letters
 /// whose program is gone has none of them and takes nobody's. Keys of its that
 /// start another command are that one's.
 pub fn shadowed_in_list(profile: &KeyboardProfile, commands: &[CommandShortcut], starting: &[String], letters: &Letters) -> Vec<Shadowed> {
-    if !two_names(profile, commands.iter(), letters) {
+    if profile.shortcuts.is_empty() && !two_names(profile, commands.iter(), letters) {
         return Vec::new();
     }
     let starting: Vec<Keys> = starting.iter().filter_map(|keys| keys.parse().ok()).collect();
@@ -1762,7 +2181,7 @@ pub fn working_keys(id: &str, profile: &KeyboardProfile) -> Vec<Keys> {
     // (Which don't is worked out from all of them, so it is kept.)
     static LOST: Mutex<Option<(u64, KeyboardProfile, Vec<Shadowed>)>> = Mutex::new(None);
     let Some(entry) = entry(id) else { return Vec::new() };
-    let (letters, now) = (letters::current(), letters::generation());
+    let (letters, now) = (letters::current(), letters::generation().wrapping_add(olo_xdg::experimental::generation()));
     let mut kept = LOST.lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|(at, of, _)| (*at, of) != (now, profile)) {
         *kept = Some((now, profile.clone(), lost(profile, &letters)));
@@ -1770,6 +2189,24 @@ pub fn working_keys(id: &str, profile: &KeyboardProfile) -> Vec<Keys> {
     let lost = kept.as_ref().map_or(&[][..], |(.., lost)| lost);
     let works = |keys: &Keys| letters.settled(*keys).is_some() && !lost.iter().any(|l| l.keys == *keys && l.whose == Whose::Entry(entry.id));
     entry.keys(profile).into_iter().filter(works).collect()
+}
+
+/// Which of another app’s shortcuts a host can handle locally.
+/// The server knows the host by its own ID. If it takes the first
+/// press for a desktop or shared group, the borrowed command cannot
+/// receive the second press.
+pub fn hosted_keys(id: &str, profile: &KeyboardProfile) -> Vec<Keys> {
+    let mut keys = working_keys(id, profile);
+    if !keys.iter().any(|k| k.then.is_some()) {
+        return keys;
+    }
+    let letters = letters::current();
+    let commands = COMMAND_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let commands = commands.iter().flat_map(|c| &c.keys).filter_map(|k| k.parse().ok());
+    let shared = entries().filter(|e| e.scope.flatten().is_none()).flat_map(|e| working_keys(e.id, profile));
+    let reserved: Vec<_> = shared.chain(commands).filter(|k| k.then.is_some()).filter_map(|k| Some(letters.settled(k)?.first)).collect();
+    keys.retain(|k| k.then.is_none() || letters.settled(*k).is_some_and(|k| !reserved.contains(&k.first)));
+    keys
 }
 
 /// The submenu of the window menu a shortcut is in (by its id): what a
@@ -1885,8 +2322,23 @@ impl Entry {
 
     /// Its keys in `profile`.
     pub fn keys(&self, profile: &KeyboardProfile) -> Vec<Keys> {
+        if self.id == RELEASE {
+            return release_keys(profile);
+        }
         match profile.shortcuts.get(self.id) {
             Some(keys) => keys.iter().filter_map(|k| k.parse().ok()).collect(),
+            // A profile saved before Viewer listed its movie shortcuts may
+            // already use one of those keys, even to start a two-step shortcut.
+            None if matches!(self.id, "viewer.edit-video" | "viewer.trim" | "viewer.video-fill") && !profile.shortcuts.is_empty() => {
+                let mut defaults = self.default_keys(profile.platform);
+                defaults.retain(|key| {
+                    !profile
+                        .shortcuts
+                        .iter()
+                        .any(|(id, keys)| keys.iter().filter_map(|k| k.parse::<Keys>().ok()).any(|other| key.clashes(&other)) && entry(id).is_some_and(|other| self.clashes_with(&other)))
+                });
+                defaults
+            }
             None => self.default_keys(profile.platform),
         }
     }
@@ -1910,7 +2362,7 @@ fn scopes_clash(one: Option<Option<&'static str>>, other: Option<Option<&'static
 
 /// Every shortcut: app_server's, then the apps'.
 pub fn entries() -> impl Iterator<Item = Entry> {
-    let system = SHORTCUTS.iter().map(|i| Entry { id: i.id, title: i.title, scope: None, defaults: i.keys });
+    let system = SHORTCUTS.iter().filter(|i| i.available()).map(|i| Entry { id: i.id, title: i.title, scope: None, defaults: i.keys });
     let apps = crate::app_keys::APP_KEYS.iter().map(|k| Entry { id: k.id, title: k.title, scope: Some(k.app), defaults: k.keys });
     system.chain(apps)
 }
@@ -1923,12 +2375,17 @@ pub fn entry(id: &str) -> Option<Entry> {
 /// keys) in `profile`, taking them from any other they would clash with
 /// (the same keys; or one of them the other's first part alone: a chord
 /// that is a shortcut by itself can't begin another). Returns the titles
-/// of those they were taken from.
+/// of those they were taken from. [`RELEASE`] keeps the keys it has where
+/// it would come to have none, and never loses them to another. (Ask
+/// [`refuse_keys`] first.)
 pub fn assign(profile: &mut KeyboardProfile, id: &str, keys: Option<Keys>) -> Vec<&'static str> {
     let mut taken = Vec::new();
     let Some(this) = entry(id) else { return taken };
+    if id == RELEASE && keys.is_none() {
+        return taken;
+    }
     if let Some(c) = keys {
-        for other in entries().filter(|e| e.id != id && e.clashes_with(&this)) {
+        for other in entries().filter(|e| e.id != id && e.id != RELEASE && e.clashes_with(&this)) {
             let theirs = other.keys(profile);
             if theirs.iter().any(|k| k.clashes(&c)) {
                 let rest: Vec<String> = theirs.iter().filter(|k| !k.clashes(&c)).map(|k| k.to_string()).collect();
@@ -2204,6 +2661,12 @@ pub struct TilingSettings {
     /// current setting.
     #[serde(default = "omitted_edge_snap", skip_serializing_if = "Option::is_none")]
     pub edge_snap: Option<bool>,
+    /// Apps whose windows are drawn see-through (Preferences ▸ Windows ▸
+    /// App Rules). Read and changed with [`TilingSettings::app_opacity`]
+    /// and [`TilingSettings::set_app_opacity`]. When an older client omits
+    /// this field, app_server keeps the current setting.
+    #[serde(default = "omitted_app_opacity", skip_serializing_if = "Option::is_none")]
+    pub app_opacity: Option<Vec<AppOpacity>>,
 }
 
 fn omitted_new_window_place() -> Option<NewWindowPlace> {
@@ -2211,6 +2674,10 @@ fn omitted_new_window_place() -> Option<NewWindowPlace> {
 }
 
 fn omitted_edge_snap() -> Option<bool> {
+    None
+}
+
+fn omitted_app_opacity() -> Option<Vec<AppOpacity>> {
     None
 }
 
@@ -2241,6 +2708,7 @@ impl Default for TilingSettings {
             snap: true,
             new_window_place: Some(NewWindowPlace::Cascade),
             edge_snap: Some(false),
+            app_opacity: Some(Vec::new()),
         }
     }
 }
@@ -2311,6 +2779,26 @@ pub struct AppPin {
 pub struct AppWorkspace {
     pub app_id: String,
     pub workspace: u32,
+}
+
+/// How opaque an app's windows are ([`TilingSettings::app_opacity`]), in
+/// percent: the active one, and the others.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppOpacity {
+    pub app_id: String,
+    pub focused: u8,
+    pub unfocused: u8,
+}
+
+/// The least opaque an app's windows can be, in percent: any less and one
+/// is lost over what's behind it.
+pub const MIN_OPACITY: u8 = 20;
+
+impl AppOpacity {
+    /// How opaque the app's active window is, or one of the others.
+    pub fn percent(&self, focused: bool) -> u8 {
+        (if focused { self.focused } else { self.unfocused }).clamp(MIN_OPACITY, 100)
+    }
 }
 
 /// Where a new window goes among the tiles ([`TilingSettings::new_windows`]).
@@ -2408,10 +2896,10 @@ impl TilingSettings {
     /// What [`Settings::tiling`](crate::Settings::tiling) is when a client
     /// leaves it out altogether: the defaults, but with the settings an
     /// older client leaves out when it sends the rest (`new_window_place`,
-    /// `edge_snap`) left out too, so app_server keeps the ones it has, as
-    /// it does when only they are missing.
+    /// `edge_snap`, `app_opacity`) left out too, so app_server keeps the
+    /// ones it has, as it does when only they are missing.
     pub(crate) fn deserialized_omitted() -> Self {
-        Self { new_window_place: None, edge_snap: None, ..Self::default() }
+        Self { new_window_place: None, edge_snap: None, app_opacity: None, ..Self::default() }
     }
 
     /// Where a new window of its own size opens: cascaded from the top
@@ -2424,6 +2912,27 @@ impl TilingSettings {
     /// that edge's place: off unless turned on.
     pub fn edge_snap(&self) -> bool {
         self.edge_snap.unwrap_or(false)
+    }
+
+    /// The apps with an opacity of their own.
+    pub fn app_opacities(&self) -> &[AppOpacity] {
+        self.app_opacity.as_deref().unwrap_or_default()
+    }
+
+    /// How opaque `app_id`'s windows are, in percent: the active one, and
+    /// the others. All opaque unless chosen.
+    pub fn app_opacity(&self, app_id: &str) -> (u8, u8) {
+        self.app_opacities().iter().find(|a| a.app_id == app_id).map_or((100, 100), |a| (a.percent(true), a.percent(false)))
+    }
+
+    /// Give `app_id`'s windows an opacity of their own, or (None) none.
+    pub fn set_app_opacity(&mut self, app_id: &str, opacity: Option<(u8, u8)>) {
+        let apps = self.app_opacity.get_or_insert_default();
+        match (apps.iter_mut().find(|a| a.app_id == app_id), opacity) {
+            (Some(app), Some((focused, unfocused))) => (app.focused, app.unfocused) = (focused, unfocused),
+            (None, Some((focused, unfocused))) => apps.push(AppOpacity { app_id: app_id.to_owned(), focused, unfocused }),
+            (_, None) => apps.retain(|a| a.app_id != app_id),
+        }
     }
 
     /// Settings from before windowing modes: auto-tiling's ons and offs
@@ -2562,6 +3071,17 @@ impl TilingSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn borrowed_groups_need_their_own_first_press() {
+        use super::*;
+        let mut p = KeyboardProfile::default();
+        p.shortcuts.insert("app.find".into(), vec!["Key183 F".into()]);
+        p.shortcuts.insert("overview".into(), vec!["Key184 O".into()]);
+        p.shortcuts.insert("tracker.info".into(), vec!["Key183 I".into(), "Key184 I".into(), "Key185 I".into(), "Cmd+I".into()]);
+        assert_eq!(working_keys("tracker.info", &p).len(), 4);
+        assert_eq!(hosted_keys("tracker.info", &p), ["Key185 I", "Cmd+I"].map(|s| s.parse::<Keys>().unwrap()));
+    }
+
     /// Keys that get the person out of trouble, or
     /// type, can't start a command, and a change of profile that gives a
     /// command's keys to Lock gives them to Lock.
@@ -2570,12 +3090,15 @@ mod tests {
         use super::*;
         let mac = KeyboardProfile::builtin(Platform::Mac);
         let refused = |keys: &str, p: &KeyboardProfile| refuse_command_keys(&keys.parse().unwrap(), p);
-        for keys in ["Ctrl+Cmd+Q", "Cmd+Space", "Alt+Cmd+Escape", "Ctrl+Shift+Cmd+Delete", "Ctrl+Shift+Cmd+Backspace", "Ctrl+Alt+Backspace", "Ctrl+Alt+F2", "Escape", "Q", "Shift+Q", "Ctrl+Alt+Y Escape"] {
+        for keys in
+            ["Ctrl+Cmd+Q", "Cmd+Space", "Alt+Cmd+Escape", "Ctrl+Shift+Cmd+Delete", "Ctrl+Shift+Cmd+Backspace", "Ctrl+Alt+Backspace", "Ctrl+Alt+F2", "Escape", "Q", "Shift+Q", "Ctrl+Alt+Y Escape"]
+        {
             assert!(refused(keys, &mac).is_some(), "{keys} was let start a command");
         }
+        assert_eq!(refused("Ctrl+Alt+Cmd+Escape", &mac).unwrap(), "These keys are kept for releasing keyboard capture in this keyboard profile.");
         // A modifier alone (Alt, written by its code), with or without others.
         assert!(refused("Key56", &mac).is_some_and(|why| why.contains("modifier")) && refused("Ctrl+Key56", &mac).is_some());
-        for keys in ["Cmd+Q", "Ctrl+Alt+T", "F5", "Ctrl+Alt+Y U"] {
+        for keys in ["Cmd+Q", "Ctrl+Alt+T", "F5", "Ctrl+Alt+Y U", "Ctrl+Alt+Cmd+F5", "Ctrl+Alt+Cmd+Backspace"] {
             assert_eq!(refused(keys, &mac), None, "{keys}");
         }
         // A second part as pressed with the first's modifiers still held:
@@ -2601,6 +3124,121 @@ mod tests {
         assert!(refused("Cmd+L", &windows).is_some_and(|why| why.contains("locking")));
         let after = bindings_with(&windows, &mine);
         assert!(after.contains(&(lock_keys, Shortcut::Lock)) && !after.iter().any(|(_, s)| matches!(s, Shortcut::Command(_))));
+    }
+
+    /// Someone whose program has captured the keyboard gets it back with
+    /// these keys: settings that leave them out, can't be read or give
+    /// them away still have some that work.
+    #[test]
+    fn release_always_has_keys() {
+        use super::*;
+        let default: Keys = "Ctrl+Alt+Cmd+Escape".parse().unwrap();
+        for platform in Platform::ALL {
+            let mut p = KeyboardProfile::builtin(platform);
+            assert_eq!(release_keys(&p), [default]);
+            for bad in ["", "nonsense", "Ctrl+Alt+Cmd+Y U", "Escape", "Q", "Shift+Q", "A", "1", "Key4108", "Key56", "Key115", "Shift+Key164", "Ctrl+Shift+Cmd+Delete", "Ctrl+Alt+F3"] {
+                p.shortcuts.insert(RELEASE.into(), bad.split(',').filter(|k| !k.is_empty()).map(str::to_owned).collect());
+                assert_eq!(release_keys(&p), [default], "{platform:?}: {bad:?}");
+                assert_eq!(entry(RELEASE).unwrap().keys(&p), [default], "Preferences would show other keys than work");
+            }
+            // The power key, and keys written by their places: volume,
+            // power, Escape, a modifier and a console switch.
+            for bad in ["Ctrl+Alt+Key116", "Ctrl+Alt+Key4211", "Ctrl+Alt+Key4212", "Key4097", "Ctrl+Key4125", "Ctrl+Alt+Key4155"] {
+                p.shortcuts.insert(RELEASE.into(), vec![bad.into()]);
+                assert_eq!(release_keys(&p), [default], "{platform:?}: {bad:?}");
+            }
+            p.shortcuts.insert(RELEASE.into(), vec!["Shift+Cmd+F12".into()]);
+            assert_eq!(release_keys(&p), ["Shift+Cmd+F12".parse::<Keys>().unwrap()]);
+            // Play/Pause can be recorded where Olo follows no player. It was
+            // taken for Release, which then had its first keys again.
+            for hardware in ["Ctrl+Alt+Key164", "Ctrl+Alt+Key4211"] {
+                assert_eq!(refuse_keys(RELEASE, hardware.parse().ok(), &p), Some(Refusal::Hardware), "{hardware}");
+            }
+            assign(&mut p, RELEASE, None);
+            assign(&mut p, "zoom", "Shift+Cmd+F12".parse().ok());
+            assert_eq!(release_keys(&p), ["Shift+Cmd+F12".parse::<Keys>().unwrap()], "taken away");
+        }
+    }
+
+    /// Release on the Menu key, which is then made the Hyper key: pressed,
+    /// it is that key's modifiers, and Release never came. It has the keys
+    /// it comes with until the Hyper key is another one or off, and then
+    /// the person's again.
+    #[test]
+    fn release_leaves_the_key_that_is_the_hyper_key() {
+        use super::*;
+        let [default, theirs] = ["Ctrl+Alt+Cmd+Escape", "Ctrl+Key127"].map(|k| k.parse::<Keys>().unwrap());
+        let mut p = KeyboardProfile::builtin(Platform::Mac);
+        assert_eq!(refuse_keys(RELEASE, Some(theirs), &p), None);
+        assign(&mut p, RELEASE, Some(theirs));
+        for (key, works) in [(HyperKey::Off, theirs), (HyperKey::Menu, default), (HyperKey::CapsLock, theirs), (HyperKey::Menu, default), (HyperKey::Off, theirs)] {
+            p.hyper.key = key;
+            assert_eq!(release_keys(&p), [works], "{key:?}");
+            assert!(bindings(&p).contains(&(works, Shortcut::ReleaseKeyboardCapture)), "{key:?}");
+        }
+    }
+
+    /// A profile from before there was a Release may have its keys on
+    /// something else. That goes on working, no list calls it lost, and
+    /// Release has them still.
+    #[test]
+    fn an_upgrade_takes_no_keys_for_release() {
+        use super::*;
+        let keys: Keys = "Ctrl+Alt+Cmd+Escape".parse().unwrap();
+        let mut p = KeyboardProfile::builtin(Platform::Mac);
+        let bound = |p: &KeyboardProfile, commands: &[CommandShortcut]| bindings_with(p, commands).into_iter().filter(|(k, _)| k.clashes(&keys)).map(|(_, s)| s).collect::<Vec<_>>();
+        assert_eq!(bound(&p, &[]), [Shortcut::ReleaseKeyboardCapture]);
+        p.shortcuts.insert("zoom".into(), vec![keys.to_string()]);
+        assert_eq!(bound(&p, &[]), [Shortcut::Zoom]);
+        assert_eq!(release_keys(&p), [keys]);
+        assert_eq!((working_keys("zoom", &p), working_keys(RELEASE, &p)), (vec![keys], vec![keys]));
+        assert_eq!(shadowed_in_list(&p, &[], &[], &letters::current()), []);
+        // An app's own go to the app.
+        p.shortcuts.remove("zoom");
+        p.shortcuts.insert("app.copy".into(), vec![keys.to_string()]);
+        assert_eq!((bound(&p, &[]), release_keys(&p)), (vec![], vec![keys]));
+    }
+
+    /// The keys that get someone out of trouble stay out of the desktop's
+    /// shortcuts, and yet each shortcut can be given what it comes with
+    /// again: ⌃⌥⌫ is the emergency quit and a Mac's "Back to its own
+    /// size".
+    #[test]
+    fn reserved_keys_and_every_default() {
+        use super::*;
+        for platform in Platform::ALL {
+            let p = KeyboardProfile::builtin(platform);
+            for e in entries() {
+                for keys in e.default_keys(platform) {
+                    assert_eq!(refuse_keys(e.id, Some(keys), &p), None, "{platform:?}: {} can't have its own {keys} again", e.id);
+                }
+            }
+            let refused = |id: &str, keys: &str| refuse_keys(id, keys.parse().ok(), &p);
+            let chord = |keys: &str| keys.parse::<Keys>().unwrap().first;
+            for id in ["zoom", "app.copy", RELEASE] {
+                assert_eq!(refused(id, "Ctrl+Alt+F5"), Some(Refusal::Reserved(Reserved::Console, chord("Ctrl+Alt+F5"))), "{id}");
+                for keys in ["Ctrl+Shift+Cmd+Delete", "Ctrl+Shift+Cmd+Backspace"] {
+                    assert_eq!(refused(id, keys), Some(Refusal::Reserved(Reserved::Rescue, chord(keys))), "{id}");
+                }
+            }
+            for keys in ["Ctrl+Alt+Cmd+Escape", "Ctrl+Alt+Cmd+Escape Z", "Ctrl+Alt+Cmd+Z Escape"] {
+                assert_eq!(refused("zoom", keys), Some(Refusal::Release(chord("Ctrl+Alt+Cmd+Escape"))), "{keys}");
+            }
+            // (A, 1, V and Z are the second keys of groups Olo comes with.)
+            for keys in ["Q", "Shift+Q", "Space", "Shift+Slash", "A", "1", "V", "Z"] {
+                assert_eq!(refused("zoom", keys), Some(Refusal::Types), "{keys}");
+                assert_eq!(refused(RELEASE, keys), Some(Refusal::Types), "{keys}");
+                assert_eq!(refused("app.copy", keys), None, "an app may have {keys} for a command of its own");
+            }
+            for keys in ["Ctrl+Escape", "Shift+F5", "F5", "Ctrl+Alt+Cmd+F5"] {
+                assert_eq!(refused("zoom", keys), None, "{keys}");
+            }
+            assert_eq!(refused(RELEASE, ""), Some(Refusal::Needed("Ctrl+Alt+Cmd+Escape".parse().unwrap())));
+            assert_eq!(refused("zoom", ""), None, "any other can be turned off");
+        }
+        let quits = |platform| refuse_keys("zoom", "Ctrl+Alt+Backspace".parse().ok(), &KeyboardProfile::builtin(platform));
+        assert_eq!(quits(Platform::Mac), None, "Restore's own keys");
+        assert!(matches!(quits(Platform::Windows), Some(Refusal::Reserved(Reserved::Quit, _))));
     }
 
     /// Each workspace's layout its own once chosen, else the default;
@@ -2728,6 +3366,73 @@ mod tests {
         assert_eq!("win+s".parse::<Chord>().unwrap().label(Platform::Windows), "Win+S");
     }
 
+    /// With a Hyper key, labels write its modifiers as ✦, only where a
+    /// chord has all of them; settings keep it, and write nothing of it
+    /// without one, so a profile without a Hyper key reads and writes as
+    /// it did.
+    #[test]
+    fn hyper_key_labels_and_settings() {
+        let keys = |s: &str| s.parse::<Keys>().unwrap();
+        let mut p = KeyboardProfile::builtin(Platform::Mac);
+        let mac = |p: &KeyboardProfile| ["Ctrl+Alt+Cmd+H", "Ctrl+Alt+Shift+Cmd+H", "Ctrl+Alt+H", "Ctrl+Alt+Cmd+Z V"].map(|k| keys(k).label_in(p));
+        assert_eq!(mac(&p), ["⌃⌥⌘H", "⌃⌥⇧⌘H", "⌃⌥H", "⌃⌥⌘Z  V"]);
+        p.hyper.key = HyperKey::CapsLock;
+        assert_eq!(mac(&p), ["✦H", "✦⇧H", "⌃⌥H", "✦Z  V"]);
+        p.hyper.shift = true;
+        assert_eq!(mac(&p), ["⌃⌥⌘H", "✦H", "⌃⌥H", "⌃⌥⌘Z  V"]);
+        assert_eq!(keys("Ctrl+Alt+Shift+Cmd+Print").label_in(&p), "✦ Print Screen");
+        let mut w = KeyboardProfile::builtin(Platform::Windows);
+        w.hyper.key = HyperKey::Menu;
+        assert_eq!([keys("Ctrl+Alt+Cmd+H").label_in(&w), keys("Ctrl+Alt+Shift+Cmd+Left").label_in(&w)], ["✦+H", "✦+Shift+←"]);
+        assert_eq!(Keys::labels_in(&[keys("Ctrl+Alt+Cmd+H"), keys("Ctrl+H")], &w), "✦+H,   Ctrl+H");
+
+        // Kept in the settings, and said when there is none, too.
+        let mut plain = serde_json::to_value(KeyboardProfile::builtin(Platform::Mac)).unwrap();
+        assert_eq!(plain["hyper"], serde_json::json!({"key": "off", "shift": false, "tap": "nothing"}));
+        let mut set = KeyboardProfile::builtin(Platform::Mac);
+        set.hyper = Hyper { key: HyperKey::CapsLock, tap: HyperTap::Escape, ..Default::default() };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["hyper"], serde_json::json!({"key": "caps_lock", "shift": false, "tap": "escape"}));
+        assert_eq!(serde_json::from_value::<KeyboardProfile>(json).unwrap(), set);
+        assert!(!set.is_builtin() && !set.caps_lock_is_control());
+        // A profile from before the Hyper key reads with none.
+        plain.as_object_mut().unwrap().remove("hyper");
+        assert_eq!(serde_json::from_value::<KeyboardProfile>(plain).unwrap(), KeyboardProfile::builtin(Platform::Mac));
+        // A tap only for a key that can have one.
+        assert_eq!((set.hyper.tap_code(), Hyper { key: HyperKey::RightSuper, ..set.hyper }.tap_code()), (Some(1), None));
+    }
+
+    #[test]
+    fn an_unshifted_chord_with_shift_in_hyper_reads_the_layout_once() {
+        let keys: Keys = "Ctrl+Alt+Cmd+H".parse().unwrap();
+        for platform in Platform::ALL {
+            let mut profile = KeyboardProfile::builtin(platform);
+            profile.hyper = Hyper { key: HyperKey::CapsLock, shift: true, ..Default::default() };
+            let plain = keys.label(platform);
+            LABEL_LOOKUPS.set(0);
+            assert_eq!(keys.label_in(&profile), plain);
+            assert_eq!(LABEL_LOOKUPS.get(), 1, "{platform:?}");
+        }
+    }
+
+    /// A label with ✦ written out is the label the keys have with no Hyper
+    /// key, on every platform and with Shift among its modifiers or not: a
+    /// search for one finds the other.
+    #[test]
+    fn a_label_is_spelled_out_as_its_keys() {
+        for platform in Platform::ALL {
+            for shift in [false, true] {
+                let mut p = KeyboardProfile::builtin(platform);
+                p.hyper = Hyper { key: HyperKey::CapsLock, shift, ..Default::default() };
+                for keys in ["Ctrl+Alt+Cmd+H", "Ctrl+Alt+Shift+Cmd+H", "Ctrl+Alt+Shift+Cmd+Print", "Ctrl+Alt+Cmd+Z Ctrl+Alt+Shift+Cmd+V", "Ctrl+Alt+H"] {
+                    let keys: Keys = keys.parse().unwrap();
+                    let label = keys.label_in(&p);
+                    assert_eq!(spelled_out(&label, &p).unwrap_or(label), keys.label(platform), "{platform:?}, Shift {shift}");
+                }
+            }
+        }
+    }
+
     /// Keys of two parts: written with a space, labelled as each
     /// platform writes chords; the second pressed alone or with the
     /// first's modifiers still held; a chord that is a shortcut by itself
@@ -2748,6 +3453,11 @@ mod tests {
         // Clashes: the same keys; a chord alone and what would begin with it.
         let z: Keys = "Ctrl+Alt+Cmd+Z".parse().unwrap();
         assert!(k.clashes(&k) && k.clashes(&z) && z.clashes(&k) && !k.clashes(&"Ctrl+Alt+Cmd+Z H".parse().unwrap()) && !k.clashes(&"Ctrl+Alt+Cmd+F V".parse().unwrap()));
+        // Keeping all three modifiers down would select either command.
+        let ctrl: Keys = "Ctrl+Alt+Cmd+Z Ctrl+V".parse().unwrap();
+        let alt: Keys = "Ctrl+Alt+Cmd+Z Alt+V".parse().unwrap();
+        assert!(ctrl.clashes(&alt) && alt.clashes(&ctrl) && k.clashes(&ctrl));
+        assert!(!k.clashes(&"Ctrl+Alt+Cmd+Z Shift+V".parse().unwrap()));
         // What ⌃⌥⌘Z begins on a Mac: Zoom's four, by that name.
         let p = KeyboardProfile::default();
         let (name, group) = begun_by(c("Ctrl+Alt+Cmd+Z"), &p);
@@ -2830,6 +3540,20 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_edited_desktop_shortcut_shows_which_action_has_its_keys() {
+        let mut profile = KeyboardProfile::default();
+        let keys: Keys = "Ctrl+Cmd+F9".parse().unwrap();
+        for id in ["zoom", "overview"] {
+            profile.shortcuts.insert(id.into(), vec![keys.to_string()]);
+        }
+        let bound: Vec<_> = bindings_with(&profile, &[]).into_iter().filter_map(|(k, action)| (k == keys).then_some(action)).collect();
+        assert_eq!(bound, [Shortcut::Zoom]);
+        let lost = shadowed_in_list(&profile, &[], &[], &Letters::default());
+        assert_eq!(lost, [Shadowed { whose: Whose::Entry("overview"), keys, by: Whose::Entry("zoom") }]);
+        assert_eq!(shadowed(&profile, &[], &Letters::default()), lost);
+    }
+
+    #[test]
     fn apps_own_workspaces() {
         let mut t = TilingSettings::default();
         assert_eq!(t.app_workspace("olo.logs"), None);
@@ -2843,6 +3567,26 @@ mod tests {
         // Read from settings written before there were any.
         let old: TilingSettings = serde_json::from_str(r#"{"gap": 4}"#).unwrap();
         assert!(old.app_workspaces.is_empty());
+    }
+
+    #[test]
+    fn apps_own_opacity() {
+        let mut t = TilingSettings::default();
+        assert_eq!(t.app_opacity("olo.logs"), (100, 100));
+        t.set_app_opacity("olo.logs", Some((95, 80)));
+        t.set_app_opacity("olo.mail", Some((100, 60)));
+        t.set_app_opacity("olo.logs", Some((90, 70)));
+        assert_eq!((t.app_opacity("olo.logs"), t.app_opacity("olo.mail")), ((90, 70), (100, 60)));
+        assert_eq!(t.app_opacities().len(), 2, "one each");
+        t.set_app_opacity("olo.logs", None);
+        assert_eq!((t.app_opacity("olo.logs"), t.app_opacity("olo.mail")), ((100, 100), (100, 60)));
+        // A file changed by hand: never so little that the window is lost,
+        // nor more than opaque.
+        t.set_app_opacity("olo.logs", Some((0, 250)));
+        assert_eq!(t.app_opacity("olo.logs"), (MIN_OPACITY, 100));
+        // Read from settings written before there were any.
+        let old: TilingSettings = serde_json::from_str(r#"{"gap": 4}"#).unwrap();
+        assert_eq!((old.app_opacities(), old.app_opacity("olo.logs")), ([].as_slice(), (100, 100)));
     }
 
     #[test]
@@ -2955,7 +3699,35 @@ mod tests {
         let mut p = KeyboardProfile::default();
         assert_eq!(assign(&mut p, "viewer.crop", "Cmd+L".parse().ok()), ["Rotate Left"]);
         assert_eq!(entry("logs.live").unwrap().keys(&p), ["Cmd+L".parse::<Keys>().unwrap()]);
-        assert!(assign(&mut p, "viewer.crop", "Cmd+T".parse().ok()).is_empty());
+        assert_eq!(assign(&mut p, "viewer.crop", "Cmd+T".parse().ok()), ["Trim…"]);
+        assert_eq!(entry("app.new-tab").unwrap().keys(&p), ["Cmd+T".parse::<Keys>().unwrap()]);
+    }
+
+    #[test]
+    fn older_viewer_profiles_keep_existing_shortcuts_over_new_movie_defaults() {
+        let mut p = KeyboardProfile::default();
+        for (chosen, keys, added) in [("viewer.crop", "Cmd+E", "viewer.edit-video"), ("viewer.zoom-fit", "Cmd+T", "viewer.trim"), ("viewer.export", "Cmd+Shift+9 U", "viewer.video-fill")] {
+            p.shortcuts.insert(chosen.into(), vec![keys.into()]);
+            assert_eq!(working_keys(chosen, &p), [keys.parse::<Keys>().unwrap()]);
+            assert!(working_keys(added, &p).is_empty(), "{added} took {keys}");
+        }
+        let mut keyboard = crate::KeyboardSettings::default();
+        keyboard.profile = p;
+        keyboard.save_profile_as("Older");
+        assert!(keyboard.pick_profile("Mac"));
+        keyboard.save_profile_as("Movies");
+        keyboard.record("logs.live", Some("Cmd+T".parse().unwrap()));
+        assert_eq!(working_keys("viewer.trim", &keyboard.profile), ["Cmd+T".parse::<Keys>().unwrap()]);
+        keyboard.record("viewer.trim", Some("Cmd+U".parse().unwrap()));
+        keyboard.record("viewer.edit-video", None);
+        assert!(keyboard.pick_profile("Older"));
+        assert!(working_keys("viewer.trim", &keyboard.profile).is_empty());
+        assert_eq!(working_keys("viewer.zoom-fit", &keyboard.profile), ["Cmd+T".parse::<Keys>().unwrap()]);
+        assert!(keyboard.pick_profile("Movies"));
+        assert_eq!(working_keys("viewer.trim", &keyboard.profile), ["Cmd+U".parse::<Keys>().unwrap()]);
+        assert!(working_keys("viewer.edit-video", &keyboard.profile).is_empty());
+        assert!(keyboard.pick_profile("Mac"));
+        assert_eq!(working_keys("viewer.edit-video", &keyboard.profile), ["Cmd+E".parse::<Keys>().unwrap()]);
     }
 
     /// Each of Chrome's commands says what Chrome takes for it, and a

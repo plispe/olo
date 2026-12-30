@@ -14,11 +14,11 @@
 //!   files the only key;
 //! - a sign-in made for the host's pool alone (Sign In Again on a row, Sign In
 //!   Separately…) is made here, in the person's browser ([`browser`]: the page comes back
-//!   to this computer), and given to the host's pool ([`Ask::Take`], the row it is for
+//!   to this computer), and given to the host's pool ([`AccountChange::Take`], the row it is for
 //!   named);
 //! - **Sync from Desktop…** lists this computer's pool's accounts ([`sync`]), and moves
 //!   those the person ticks: this computer's pool gives them (over its own socket,
-//!   [`Ask::Give`]) and the host's takes them ([`Ask::Take`]). A sign-in sent is never
+//!   [`Ask::GiveForSync`]) and the host's takes them ([`AccountChange::Take`]). A sign-in sent is never
 //!   written to a command line or a file on the way: it goes down the connection's own
 //!   stream to the host's program.
 //!
@@ -35,8 +35,8 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Durat
 
 use olo_kit::WindowHandle;
 use olo_token_pool::{
-    gateway::{Shared, Synced, Taken, Took, same_account},
-    host::{self, Ask, View},
+    gateway::{ResetConfirmation, Shared, Synced, Taken, Took, same_account},
+    host::{self, AccountChange, Ask, View},
     import::Found,
     model::{Provider, next_login},
     signin,
@@ -57,6 +57,24 @@ use crate::{
 const DIR: &str = ".local/share/olo/pool";
 /// The account's own unit that runs it.
 const UNIT: &str = "olo-pool.service";
+
+/// What [`service_script`] exits with when the pool running there has a claim under way and
+/// can't hand over yet: it was left running, on its own program.
+pub const DEFERRED: u32 = 6;
+
+/// How long [`service_script`] waits for a pool it started to answer, in seconds of the host's
+/// clock, the askings included: a busy host took more than ten to start one.
+const START_WITHIN: u32 = 75;
+
+/// How long [`service_script`] waits to hear whether a pool runs there, in seconds.
+const RUNS_WITHIN: u32 = 30;
+
+/// How long [`service_script`] waits for the running pool to hand over, in seconds: longer than
+/// `ctl` itself waits, so that `ctl` ends first and says why.
+const HANDS_OVER_WITHIN: u64 = host::ASKED_WITHIN.as_secs() + 10;
+
+/// Allow for all three waits, the account check, systemd and the kill grace periods.
+const SERVICE_WITHIN: Duration = Duration::from_secs(RUNS_WITHIN as u64 + HANDS_OVER_WITHIN + START_WITHIN as u64 + 120);
 
 /// How a host's account is reached: commands run there as that account.
 pub trait Reach: Clone + Send + Sync + 'static {
@@ -204,11 +222,41 @@ pub fn read_probe(said: &str) -> PoolStands {
 /// what that program speaks, its stamped release (where present), and
 /// whether its service answers (with how many accounts). One command, of
 /// what every version of the program tolerates.
-const PROBE: &str = r#"d="$HOME"/.local/share/olo/pool; if [ ! -x "$d/olo-pool-host" ]; then echo none; exit 0; fi; echo "link $(readlink "$d/olo-pool-host" 2> /dev/null)"; echo "version $("$d/olo-pool-host" --version 2> /dev/null)"; if rel=$("$d/olo-pool-host" --release 2> /dev/null) && [ -n "$rel" ]; then echo "release $rel"; fi; if out=$(echo '{"do":"status"}' | "$d/olo-pool-host" ctl 2> /dev/null); then echo "status $out"; else echo stopped; fi"#;
+const PROBE: &str = r#"d="$HOME"/.local/share/olo/pool; if [ ! -x "$d/olo-pool-host" ]; then echo none; exit 0; fi; echo "link $(readlink "$d/olo-pool-host" 2> /dev/null)"; echo "version $("$d/olo-pool-host" --version 2> /dev/null)"; if rel=$("$d/olo-pool-host" --release 2> /dev/null) && [ -n "$rel" ]; then echo "release $rel"; fi; if out=$(echo '{"do":"status"}' | "$d/olo-pool-host" ctl 2> /dev/null); then printf 'status %s\n' "$out"; else echo stopped; exit 0; fi"#;
 
 pub async fn probe<R: Reach>(reach: &R) -> Result<PoolStands, String> {
     let (_, said) = run(reach, PROBE, None).await?;
     Ok(read_probe(&said))
+}
+
+/// Only the service window needs the host's logout policy. Give all
+/// three lookups one deadline so a stalled login service can't delay a
+/// working pool indefinitely. A missing tool or a timeout tells us nothing.
+fn service_probe() -> String {
+    let check = format!(
+        r#"systemctl --user is-active --quiet {UNIT} &&
+        account=$(id -un) && [ -n "$account" ] &&
+        linger=$(loginctl show-user -p Linger -- "$account") &&
+        [ "$linger" = Linger=no ] && printf '%s' "$account""#
+    );
+    format!(
+        r#"{PROBE}
+if owner=$(timeout -k 1 2 /bin/sh -c {} 2>/dev/null) && [ -n "$owner" ]; then printf 'session-only %s\n' "$owner"; fi"#,
+        shell_word(&check)
+    )
+}
+
+fn logout_warning(said: &str) -> Option<String> {
+    let owner = said.lines().find_map(|line| line.strip_prefix("session-only "))?;
+    if owner.is_empty() || owner.chars().any(char::is_control) {
+        return None;
+    }
+    Some(logout_notice(owner))
+}
+
+pub(crate) fn logout_notice(owner: &str) -> String {
+    let command = format!("loginctl enable-linger -- {}", shell_word(owner));
+    olo_kit::tr!("Token Manager may stop when you sign out. To keep it running, ask an administrator to run {} as root.", command).to_string()
 }
 
 /// Why an asking of a pool came to nothing: it said so itself (nothing
@@ -221,6 +269,13 @@ pub enum Failed {
 }
 
 impl Failed {
+    fn for_window(self) -> String {
+        match self {
+            Failed::Refused(why) => olo_kit::words::of_said(&why),
+            Failed::Unsure(diagnostic) => diagnostic,
+        }
+    }
+
     pub fn said(self) -> String {
         match self {
             Failed::Refused(why) | Failed::Unsure(why) => why,
@@ -228,37 +283,119 @@ impl Failed {
     }
 }
 
-/// What a pool answered, read: its answer, or its refusal in its words
-/// (`there`: a host's, not this computer's).
+/// Keep a complete refusal together with any request for confirmation.
 fn answered(line: &str, there: bool) -> Result<Value, Failed> {
     let other = if there { olo_kit::words::tr("Token Manager there answered something else.") } else { olo_kit::words::tr("Token Manager answered something else.") };
-    let answer: Value = serde_json::from_str(line).map_err(|_| Failed::Unsure(other.to_string()))?;
+    serde_json::from_str(line).map_err(|_| Failed::Unsure(other.to_string()))
+}
+
+fn checked(answer: Value) -> Result<Value, Failed> {
     match answer["error"].as_str() {
+        Some(why) if matches!(why.strip_prefix("not understood: unknown variant `").and_then(|s| s.split_once('`')), Some(("change_account" | "give_for_sync" | "return_sync", _))) => {
+            Err(Failed::Refused("Update Token Manager on the host before changing accounts.".to_owned()))
+        }
         Some(why) => Err(Failed::Refused(why.to_owned())),
         None => Ok(answer),
     }
 }
 
-/// One thing asked of the host's pool, and its answer; or how it failed.
-async fn ask_surely<R: Reach>(reach: &R, ask: &Ask) -> Result<Value, Failed> {
+// Rex combines the command's output with notices from the login shell.
+fn reply_line(output: &str) -> &str {
+    output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default()
+}
+
+/// Only a refusal before any account changed can release the giver.
+/// Older hosts reject the whole ChangeAccount request while decoding it.
+/// Their other errors can also mean a save failed after taking the batch.
+fn take_response(output: &str, ok: bool, guarded: bool, count: usize) -> Result<Value, Failed> {
+    let unclear = || Failed::Unsure(olo_kit::words::tr("Token Manager there answered something else.").to_string());
+    let reply = answered(if ok { reply_line(output) } else { output }, true)?;
+    let fields = reply.as_object().ok_or_else(unclear)?;
+    if reply["transfer_uncertain"] == true {
+        return Err(Failed::Unsure(olo_kit::words::tr("Saving Token Manager’s accounts is taking longer than it should.").to_string()));
+    }
+    if ok && reply["ok"] == true && reply["taken"].as_array().is_some_and(|rows| rows.len() == count) && fields.len() == 2 {
+        return Ok(reply);
+    }
+    if !ok && let Some(error) = reply["error"].as_str() {
+        let refused = reply["not_taken"] == true && fields.keys().all(|k| matches!(k.as_str(), "error" | "not_taken" | "confirm_reset"));
+        let unsupported = guarded
+            && fields.keys().all(|k| matches!(k.as_str(), "error" | "version"))
+            && error.strip_prefix("not understood: unknown variant `change_account`").is_some_and(|rest| rest.is_empty() || rest.starts_with(", expected "));
+        if refused || unsupported {
+            return Ok(reply);
+        }
+    }
+    Err(unclear())
+}
+
+/// A complete reply may include both a refusal and an account-specific
+/// confirmation. Never offer to retry an incomplete transfer.
+async fn response<R: Reach>(reach: &R, ask: &Ask) -> Result<Value, Failed> {
     let unsure = |why: String| Failed::Unsure(why);
+    let taking = match ask {
+        Ask::ChangeAccount { change: AccountChange::Take { accounts, .. }, .. } => Some((true, accounts.len())),
+        Ask::Take { accounts, .. } => Some((false, accounts.len())),
+        _ => None,
+    };
+    let private = taking.is_some() || matches!(ask, Ask::GiveForSync { .. } | Ask::ReturnSync { .. });
     let line = serde_json::to_string(ask).map_err(|e| unsure(e.to_string()))?;
-    let (ok, output) = reach.command(&format!("\"$HOME\"/{DIR}/olo-pool-host ctl"), Some(line.as_bytes())).await.map_err(unsure)?;
+    let (ok, output) = reach
+        .command(&format!("\"$HOME\"/{DIR}/olo-pool-host ctl"), Some(line.as_bytes()))
+        .await
+        .map_err(|why| unsure(if private { olo_kit::words::tr("Token Manager there didn’t answer.").to_string() } else { why }))?;
     if output.len() > 2 * host::MOST_SAID {
         return Err(unsure(olo_kit::words::tr("Token Manager there answered more than an answer is.").to_string()));
     }
+    if let Some((guarded, count)) = taking {
+        return take_response(&output, ok, guarded, count);
+    }
     if !ok {
-        // ctl returns nonzero for a refusal too. Only a complete refusal
-        // proves that a Take left the sign-in with the giver.
+        // ctl returns nonzero for a refusal too.
         if let Ok(reply) = serde_json::from_str::<Value>(&output)
-            && let Some(why) = reply["error"].as_str()
+            && reply["error"].is_string()
         {
-            return Err(Failed::Refused(why.to_owned()));
+            return Ok(reply);
+        }
+        if private || output.contains("\"confirm_reset\"") || output.contains("\"receipt\"") {
+            return Err(unsure(olo_kit::words::tr("Token Manager there answered something else.").to_string()));
         }
         return Err(unsure(if output.trim().is_empty() { olo_kit::words::tr("Token Manager there didn’t answer.").to_string() } else { last(&output) }));
     }
-    // (Its answer is the last line it wrote, of both its outputs as one.)
-    answered(output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default(), true)
+    answered(reply_line(&output), true)
+}
+
+async fn ask_surely<R: Reach>(reach: &R, ask: &Ask) -> Result<Value, Failed> {
+    checked(response(reach, ask).await?)
+}
+
+fn change_account(change: AccountChange) -> Ask {
+    Ask::ChangeAccount { change, confirmation: None }
+}
+
+/// None means the person canceled. An unattended move has no window
+/// and returns the host's refusal without consenting on anyone's behalf.
+async fn ask_in_window<R: Reach, V: olo_kit::View>(reach: &R, ask: &mut Ask, window: Option<(&WindowHandle<V>, &Shared)>) -> Result<Option<Value>, Failed> {
+    let reply = response(reach, ask).await?;
+    if reply["error"].is_string()
+        && let Ask::ChangeAccount { change, confirmation } = ask
+        && confirmation.is_none()
+        && let Some((window, shared)) = window
+        && let Ok(needed) = serde_json::from_value::<ResetConfirmation>(reply["confirm_reset"].clone())
+        && !needed.token.is_empty()
+        && !matches!(change, AccountChange::Remove { id } | AccountChange::SignIn { id } if *id != needed.account)
+    {
+        let (tx, choice) = tokio::sync::oneshot::channel();
+        crate::ui::ask_about_reset(window, shared, &needed.account, matches!(change, AccountChange::Remove { .. }), move |yes| {
+            let _ = tx.send(yes);
+        });
+        if !choice.await.unwrap_or(false) {
+            return Ok(None);
+        }
+        *confirmation = Some(needed);
+        return ask_surely(reach, ask).await.map(Some);
+    }
+    checked(reply).map(Some)
 }
 
 /// One thing asked of the host's pool, and its answer.
@@ -273,12 +410,13 @@ pub fn check_account_program(candidate: &str, role: &[u8]) -> String {
     let word = shell_word(std::str::from_utf8(role).unwrap().trim_end());
     let why = shell_word(olo_token_pool::replacement::INCOMPATIBLE);
     format!(
-        r#"cfg="${{XDG_CONFIG_HOME:-$HOME/.config}}/olo"
+        r#"command -v timeout >/dev/null 2>&1 || {{ echo 'timeout: command not found' >&2; exit 127; }}
+cfg="${{XDG_CONFIG_HOME:-$HOME/.config}}/olo"
 clients="$cfg/pool-clients.json"
 if [ -e "$cfg/pool.accounts" ] || [ -L "$cfg/pool.accounts" ] || [ -L "$clients" ] ||
    {{ [ -d "$cfg" ] && [ ! -x "$cfg" ]; }} ||
    {{ [ -e "$clients" ] && {{ [ ! -f "$clients" ] || [ ! -r "$clients" ] || grep -q '"accounts_required"' "$clients" || [ "$?" -ne 1 ]; }}; }}; then
-  if ! word=$(timeout 10 {candidate} --account-pool-revision) || [ "$word" != {word} ]; then
+  if ! word=$(timeout -k 1 9 {candidate} --account-pool-revision) || [ "$word" != {word} ]; then
     echo {why}
     exit 8
   fi
@@ -293,7 +431,14 @@ fi"#
 /// (`{"do":"upgrade"}`): nothing under way is cut, and the service isn't
 /// restarted. If handover is deferred or fails for any reason while the
 /// pool is running, the previous symlink is restored and the running pool
-/// is left untouched — never stopped or restarted.
+/// is left untouched. The new ctl asks the old service for its status.
+/// Only a missing listener permits a fresh start. A timeout or a lost
+/// reply leaves the link alone and exits with 7. A previous build can
+/// still be starting at that point. Only the candidate's own executable
+/// answering on the socket permits the caller to prune older builds.
+///
+/// It ends the shell it runs in, and sets variables there: a caller with
+/// more to do, or a trap, runs it in a subshell.
 ///
 /// Its ports are the pool's own (`gateway::PORT`, `intercept::PORT`) unless
 /// another account's pool on the same machine has them (a host shared by
@@ -304,41 +449,143 @@ fi"#
 pub fn service_script(name: &str) -> String {
     let (gateway, proxy) = (olo_token_pool::gateway::PORT, olo_token_pool::intercept::PORT);
     let quoted_name = shell_word(name);
+    let probe = shell_word(host::OWNER_PROBE);
+    let ready = shell_word(host::READY_PROBE);
+    // Reserve the final second of each budget for SIGKILL, including
+    // the last status request before the startup deadline.
+    let probe_wait = RUNS_WITHIN - 1;
+    let handover_wait = HANDS_OVER_WITHIN - 1;
     let check = check_account_program(&format!(r#""$d"/{quoted_name}"#), olo_token_pool::replacement::ACCOUNT_HOST);
+    // A service started before the probe can still become the owner.
+    // Keep the previous unit until the candidate answers. An installer
+    // or user that changed our file while we waited keeps that change.
+    let unit = format!(
+        r#"u="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
+mkdir -p "$u"
+service="$u/{UNIT}"
+write_unit() {{
+  printf '[Unit]\nDescription=Olo Token Manager\n\n[Service]\n%bExecStart=%s/olo-pool-host serve\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n' "$ports" "$d"
+}}
+if [ "$own" = 0 ]; then
+  stage=$(mktemp -d "$u/.olo-pool.XXXXXXXX")
+  trap 'rm -f -- "$stage/old" "$stage/next" "$stage/ours"; rmdir "$stage"' EXIT
+  if [ -e "$service" ] || [ -L "$service" ]; then
+    saved_unit="$stage/old"
+    ln -P -- "$service" "$saved_unit"
+  fi
+  write_unit > "$stage/next"
+  ln -- "$stage/next" "$stage/ours"
+  mv -fT -- "$stage/next" "$service"
+  systemctl --user daemon-reload && systemctl --user start {UNIT} || {{
+    failed=$?
+    restore
+    exit "$failed"
+  }}
+else
+  write_unit > "$service"
+  systemctl --user daemon-reload
+fi"#
+    );
+    let restore = format!(
+        r#"restore() {{
+  [ "$(readlink "$d/olo-pool-host")" = {quoted_name} ] || return 0
+  if [ -n "$prev" ]; then ln -sfn "$prev" "$d/olo-pool-host"; fi
+  if [ -n "$stage" ] && [ ! -L "$service" ] && [ "$service" -ef "$stage/ours" ] && write_unit | cmp -s - "$service"; then
+    if [ -n "$saved_unit" ]; then
+      mv -fT -- "$saved_unit" "$service"
+    else
+      rm -f -- "$service"
+    fi
+    systemctl --user daemon-reload
+  fi
+}}"#
+    );
     format!(
         "set -e; d=\"$HOME\"/{DIR}; \
              {check}; \
              prev=$(readlink \"$d/olo-pool-host\" 2> /dev/null || true); \
-             own=0; if [ -x \"$d/olo-pool-host\" ] && echo '{{\"do\":\"status\"}}' | \"$d/olo-pool-host\" ctl > /dev/null 2>&1; then own=1; fi; \
+             kept() {{ echo \"The running Token Manager could not hand over (left running): ${{1:-no answer}}\"; exit 7; }}; \
+             owner=$(echo {probe} | timeout -k 1 {probe_wait} \"$d\"/{quoted_name} ctl 2>/dev/null) || kept; \
+             case \"$owner\" in \
+               '{{\"running\":true}}') [ -n \"$prev\" ] || kept; own=1 ;; \
+               '{{\"running\":false}}') own=0 ;; \
+               *) kept ;; \
+             esac; \
              ln -sfn {quoted_name} \"$d/olo-pool-host\"; \
+             stage=; service=; saved_unit=; {restore}; \
              taken() {{ awk -v p=\"$1\" 'BEGIN {{ h = sprintf(\"%04X\", p) }} $4 == \"0A\" && toupper(substr($2, length($2) - 3)) == h {{ f = 1 }} END {{ exit !f }}' /proc/net/tcp /proc/net/tcp6 2> /dev/null; }}; \
-             gp=; pp=; \
+             gp=; pp=; new_ports=; \
              if [ -f \"$d/ports\" ]; then read -r gp pp < \"$d/ports\" || true; \
              elif [ $own = 0 ] && {{ taken {gateway} || taken {proxy}; }}; then \
-               gp=$(({proxy} + 1)); while taken $gp || taken $((gp + 1)); do gp=$((gp + 2)); done; pp=$((gp + 1)); echo \"$gp $pp\" > \"$d/ports\"; \
+               gp=$(({proxy} + 1)); while taken $gp || taken $((gp + 1)); do gp=$((gp + 2)); done; pp=$((gp + 1)); new_ports=1; \
              fi; \
              ports=; if [ -n \"$gp\" ] && [ -n \"$pp\" ]; then export OLO_POOL_PORT=$gp OLO_POOL_PROXY_PORT=$pp; ports=\"Environment=OLO_POOL_PORT=$gp\\nEnvironment=OLO_POOL_PROXY_PORT=$pp\\n\"; fi; \
              up=0; \
              if [ $own = 1 ]; then \
-               out=$(echo '{{\"do\":\"upgrade\"}}' | \"$d/olo-pool-host\" ctl 2>&1 || true); \
-               if echo \"$out\" | grep -q '\"upgrading\"'; then up=1; \
+               if out=$(echo '{{\"do\":\"upgrade\"}}' | timeout -k 1 {handover_wait} \"$d/olo-pool-host\" ctl 2>&1) && echo \"$out\" | grep -q '\"upgrading\"[[:space:]]*:[[:space:]]*true'; then up=1; \
                else \
-                 if [ -n \"$prev\" ]; then ln -sfn \"$prev\" \"$d/olo-pool-host\"; fi; \
-                 if echo \"$out\" | grep -q '\"deferred\"'; then echo 'A reset credit is being claimed there: try again in a minute.'; exit 6; fi; \
-                 why=$(printf '%s\\n' \"$out\" | tail -n 1); \
-                 echo \"The running Token Manager could not hand over (left running): ${{why:-no answer}}\"; exit 7; \
+                 restore; \
+                 if echo \"$out\" | grep -q '\"deferred\"'; then echo 'A reset credit is being claimed there: try again in a minute.'; exit {DEFERRED}; fi; \
+                 kept \"$(printf '%s\\n' \"$out\" | tail -n 1)\"; \
                fi; \
              fi; \
              export XDG_RUNTIME_DIR=\"${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}\"; \
              if command -v systemctl > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; then \
-               u=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user\"; mkdir -p \"$u\"; \
-               printf \"[Unit]\\nDescription=Olo Token Manager\\n\\n[Service]\\n${{ports}}ExecStart=%s/olo-pool-host serve\\nRestart=on-failure\\nRestartSec=5\\n\\n[Install]\\nWantedBy=default.target\\n\" \"$d\" > \"$u/{UNIT}\"; \
-               systemctl --user daemon-reload; systemctl --user enable {UNIT} > /dev/null 2>&1 || true; [ $up = 1 ] || systemctl --user restart {UNIT}; \
-               loginctl enable-linger \"$(id -un)\" > /dev/null 2>&1 || true; \
+               {unit}; \
              elif [ $up = 0 ]; then (setsid nohup \"$d/olo-pool-host\" serve > /dev/null 2>&1 &); fi; \
-             i=0; while [ $i -lt 40 ]; do if echo '{{\"do\":\"status\"}}' | \"$d/olo-pool-host\" ctl > /dev/null 2>&1; then echo running; exit 0; fi; i=$((i + 1)); sleep 0.25; done; \
+             now() {{ IFS=' .' read -r s _ < /proc/uptime && echo $s; }}; by=$(($(now) + {START_WITHIN})); \
+             while at=$(now) && left=$((by - at - 1)) && [ $left -gt 0 ]; do \
+               if status=$(echo {ready} | timeout -k 1 $left \"$d\"/{quoted_name} ctl 2>/dev/null); then \
+                 if [ \"$status\" = '{{\"current\":true}}' ] && [ \"$(readlink \"$d/olo-pool-host\")\" = {quoted_name} ]; then \
+                   if [ -n \"$new_ports\" ] && [ ! -e \"$d/ports\" ] && [ ! -L \"$d/ports\" ]; then (set -C; printf '%s %s\\n' \"$gp\" \"$pp\" > \"$d/ports\"); fi; \
+                   if [ -n \"$service\" ]; then systemctl --user enable {UNIT} > /dev/null 2>&1 || true; loginctl enable-linger \"$(id -un)\" > /dev/null 2>&1 || true; fi; \
+                   echo running; exit 0; \
+                 fi; \
+                 restore; kept 'the service did not confirm the new build'; \
+               else case $? in 124|137) break ;; esac; fi; sleep 0.25; \
+             done; \
+             if [ $own = 0 ] && {{ [ -n \"$prev\" ] || [ -n \"$saved_unit\" ]; }}; then restore; fi; \
              echo 'it did not start'; exit 5"
     )
+}
+
+/// The shell line that removes the builds from before the program `name`:
+/// files right in the pool's folder that the account may run, by a build's
+/// own name ([`program`]: 16 hex digits), put there more than ten minutes
+/// ago. Whatever else a person keeps there stays.
+pub fn remove_old_builds(name: &str) -> String {
+    let (id, name) = ("[0-9a-f]".repeat(16), shell_word(name));
+    format!("LC_ALL=C find \"$HOME\"/{DIR} -maxdepth 1 -type f -perm -100 -name 'olo-pool-host-{id}' ! -name {name} -mmin +10 -exec rm -f {{}} + 2> /dev/null || true")
+}
+
+/// A handover can outlast the short command timeout. Follow its output
+/// under one service deadline. EOF alone cannot tell us how the shell exited.
+async fn run_service(reach: &impl Reach, name: &str) -> Result<(bool, String), String> {
+    const EXIT: &str = "\nolo-pool-service:";
+    let script = format!("exec 2>&1\n(\n{}\n)\nprintf '{EXIT}%s\\n' \"$?\"", service_script(name));
+    let command = format!("sh -c {}", shell_word(&script));
+    let mut output = Vec::new();
+    let mut overflow = false;
+    let mut collect = |chunk: &[u8]| {
+        if chunk.len() > host::MOST_SAID - output.len() {
+            overflow = true;
+            return false;
+        }
+        output.extend_from_slice(chunk);
+        true
+    };
+    let done = tokio::time::timeout(SERVICE_WITHIN, reach.follow(&command, &mut collect)).await;
+    let output = String::from_utf8_lossy(&output);
+    if overflow {
+        return Err(olo_kit::words::tr("Token Manager there answered more than an answer is.").to_string());
+    }
+    if let Ok(Followed::Ended) = done
+        && let Some((said, code)) = output.strip_suffix('\n').and_then(|s| s.rsplit_once(EXIT))
+        && let Ok(code) = code.parse::<u8>()
+    {
+        return Ok((code == 0, said.to_owned()));
+    }
+    Err(olo_kit::words::tr("Token Manager there didn’t answer.").to_string())
 }
 
 /// The pool's program this Olo carries put on the host and its service
@@ -369,14 +616,14 @@ pub async fn install<R: Reach>(reach: &R) -> Result<(), String> {
             return Err(olo_kit::tr!("Token Manager couldn’t be put there: {}", last(&said)).to_string());
         }
     }
-    let (ok, said) = run(reach, &service_script(&name), None).await?;
+    let (ok, said) = run_service(reach, &name).await?;
     if !ok {
         return Err(olo_kit::tr!("Token Manager’s service couldn’t be started there: {}", last(&said)).to_string());
     }
     // (The programs from before, once the one in their place runs: never
     // the one a copy still finishing was started from before it has ended;
     // it is found again at the next update otherwise.)
-    let _ = run(reach, &format!("d=\"$HOME\"/{DIR}; find \"$d\" -type f -name 'olo-pool-host-*' ! -name {name} -mmin +10 -exec rm -f {{}} + 2> /dev/null || true"), None).await;
+    let _ = run(reach, &remove_old_builds(&name), None).await;
     Ok(())
 }
 
@@ -406,7 +653,7 @@ fn ask_desktop(ask: &Ask) -> Result<Value, Failed> {
     if said.trim().is_empty() {
         return Err(not_running());
     }
-    answered(&said, false)
+    checked(answered(&said, false)?)
 }
 
 /// The pool that gives in a sync: this computer's, or a host's.
@@ -429,32 +676,43 @@ impl<R: Reach> Giver<'_, R> {
 /// the giver's `from_name`: for what is said). Given, then taken: what the
 /// taker made of each.
 ///
-/// A sign-in must never be two pools' at once (each would renew it, and
-/// the first to do so signs the other out), nor nobody's. So: the giver
-/// marks its accounts given before it hands them out. A taker that
-/// refuses them, in words, has none of them: the giver takes its own
-/// back, and nothing has moved. A taker whose answer never came may have
-/// them: they stay marked given, and the same sync made again sends them
-/// again, which a taker that has them answers "already here".
-async fn hand_over<R: Reach>(giver: Giver<'_, R>, from_name: &str, ids: Vec<String>, to: &R, to_key: &str, to_name: &str) -> Result<Vec<Taken>, String> {
-    let given = giver.ask(Ask::Give { ids, to: to_key.to_owned() }).await.map_err(Failed::said)?;
-    let accounts: Vec<Synced> = serde_json::from_value(given["accounts"].clone()).map_err(|_| olo_kit::words::tr("Token Manager gave nothing to sync.").to_string())?;
+/// Only one pool may renew a sign-in. The sender marks the accounts as
+/// given before sending them. Cancel or a definite refusal releases only
+/// the marks made by this transfer. If the reply went missing, the other
+/// pool might have the sign-in, so the marks stay until another sync.
+async fn hand_over<R: Reach>(
+    giver: Giver<'_, R>,
+    from_name: &str,
+    ids: Vec<String>,
+    to: &R,
+    to_key: &str,
+    to_name: &str,
+    window: Option<(&WindowHandle<SyncSheet>, &Shared)>,
+) -> Result<Vec<Taken>, String> {
+    let mut given = giver.ask(Ask::GiveForSync { ids, to: to_key.to_owned() }).await.map_err(Failed::for_window)?;
+    let invalid = || olo_kit::words::tr("Token Manager gave nothing to sync.").to_string();
+    let accounts: Vec<Synced> = serde_json::from_value(given.get_mut("accounts").ok_or_else(invalid)?.take()).map_err(|_| invalid())?;
     if accounts.is_empty() {
         return Ok(Vec::new());
     }
-    match ask_surely(to, &Ask::Take { accounts: accounts.clone(), from: from_name.to_owned() }).await {
-        Ok(took) => serde_json::from_value(took["taken"].clone()).map_err(|_| olo_kit::words::tr("Token Manager there answered something else.").to_string()),
-        Err(Failed::Refused(why)) => {
-            let why = why.trim_end_matches('.').to_owned();
-            Err(match giver.ask(Ask::Take { accounts, from: from_name.to_owned() }).await {
-                Ok(_) => olo_kit::tr!("{} couldn’t take the accounts ({}). Nothing was moved.", to_name, why).to_string(),
-                Err(_) => olo_kit::tr!("{} couldn’t take the accounts ({}). They’re still marked as given: sync them again.", to_name, why).to_string(),
-            })
-        }
+    let receipt = given["receipt"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?.to_owned();
+    let mut take = change_account(AccountChange::Take { accounts, from: from_name.to_owned() });
+    let refusal = match ask_in_window(to, &mut take, window).await {
+        Ok(Some(took)) => return serde_json::from_value(took["taken"].clone()).map_err(|_| olo_kit::words::tr("Token Manager there answered something else.").to_string()),
+        Ok(None) => None,
+        Err(Failed::Refused(why)) => Some(why),
         Err(Failed::Unsure(why)) => {
-            Err(olo_kit::tr!("The accounts were sent, but {} didn’t confirm it has them ({}). Sync them again: nothing is lost.", to_name, why.trim_end_matches('.')).to_string())
+            return Err(olo_kit::tr!("The accounts were sent, but {} didn’t confirm it has them ({}). Sync them again: nothing is lost.", to_name, why.trim_end_matches('.')).to_string());
         }
+    };
+    // Replaying Take here could replace a newer sign-in or recreate a
+    // removed account while the person was answering the question.
+    if !giver.ask(Ask::ReturnSync { receipt }).await.is_ok_and(|reply| reply["ok"] == true) {
+        return Err(olo_kit::words::tr("Token Manager couldn’t undo this sync. Check which computer has the account before trying again.").to_string());
     }
+    let Some(why) = refusal else { return Ok(Vec::new()) };
+    let why = olo_kit::words::of_said(&why);
+    Err(olo_kit::tr!("{} couldn’t take the accounts ({}). Nothing was moved.", to_name, why.trim_end_matches(['.', '。', '।'])).to_string())
 }
 
 /// This computer's name, as a host's pool notes where an account came
@@ -492,7 +750,7 @@ pub async fn move_accounts<R: Reach>(from: &R, from_name: &str, to: &R, to_key: 
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(hand_over(Giver::Host(from), from_name, ids, to, to_key, to_name).await?.into_iter().map(|t| t.id).collect())
+    Ok(hand_over(Giver::Host(from), from_name, ids, to, to_key, to_name, None).await?.into_iter().map(|t| t.id).collect())
 }
 
 // ---- The window --------------------------------------------------------
@@ -551,12 +809,13 @@ pub fn open<R: Reach>(reach: R, key: &str, name: String, stood: OnStood, spawn: 
 /// What became of something asked of the host, for the task's loop.
 enum Came {
     /// The host's pool asked how it stands.
-    Probed(Result<PoolStands, String>),
+    Probed(Result<PoolStands, String>, Option<String>),
     /// A line of the watch numbered so (none: it ended). One of a watch
     /// let go since is nothing.
     Watched(u64, Option<String>),
     /// An asking answered: what to say of it.
-    Answered(Act, Result<Value, String>),
+    Answered(Act, Result<Value, Failed>),
+    ChangeCanceled,
     /// The program put there or taken away, or its service started (what
     /// to say if it couldn't be): then asked again.
     Changed(String, Result<(), String>),
@@ -613,7 +872,7 @@ impl<R: Reach> Task<R> {
     }
 
     /// How the service stands, from what the host said of it.
-    fn stands(&mut self, probed: &Result<PoolStands, String>) {
+    fn stands(&mut self, probed: &Result<PoolStands, String>, logout: Option<String>) {
         let service = &mut self.told.service;
         service.doing = None;
         match probed {
@@ -627,7 +886,7 @@ impl<R: Reach> Task<R> {
             }
             Ok(p) if !p.running => (service.stands, service.detail) = (ServiceStands::Stopped, None),
             Ok(p) => {
-                (service.stands, service.detail) = (ServiceStands::Running, None);
+                (service.stands, service.detail) = (ServiceStands::Running, logout);
                 service.update = p.behind(carried());
             }
         }
@@ -640,7 +899,11 @@ impl<R: Reach> Task<R> {
             let (reach, tx) = (reach.clone(), tx.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
-                drop(tx.send(Came::Probed(probe(&reach).await)));
+                let result = match run(&reach, &service_probe(), None).await {
+                    Ok((_, said)) => Came::Probed(Ok(read_probe(&said)), logout_warning(&said)),
+                    Err(why) => Came::Probed(Err(why), None),
+                };
+                drop(tx.send(result));
             });
         };
         let probe_now = |reach: &R, tx: &mpsc::UnboundedSender<Came>| probe_after(reach, tx, Duration::ZERO);
@@ -664,13 +927,17 @@ impl<R: Reach> Task<R> {
                     Some(Tell::Sync(ids)) => {
                         let (reach, key, tx) = (self.reach.clone(), self.key.clone(), came_tx.clone());
                         let name = self.name.clone();
-                        tokio::spawn(async move { drop(tx.send(Came::Synced(hand_over(Giver::<R>::Desktop, &this_computer(), ids, &reach, &key, &name).await))) });
+                        let (sheet, shared) = (self.sheet.clone(), self.shared.clone());
+                        tokio::spawn(async move {
+                            let window = sheet.as_ref().map(|s| (s, shared.as_ref()));
+                            drop(tx.send(Came::Synced(hand_over(Giver::<R>::Desktop, &this_computer(), ids, &reach, &key, &name, window).await)));
+                        });
                     }
                     Some(Tell::Act(act)) => self.act(act, &came_tx),
                 },
                 Some(came) = came.recv() => match came {
-                    Came::Probed(probed) => {
-                        self.stands(&probed);
+                    Came::Probed(probed, logout) => {
+                        self.stands(&probed, logout);
                         self.probed = probed.as_ref().ok().cloned();
                         (self.stood)(probed.clone());
                         let runs = self.told.service.stands == ServiceStands::Running;
@@ -700,6 +967,11 @@ impl<R: Reach> Task<R> {
                         quick_ends = if watch_began.elapsed() < Duration::from_secs(10) { quick_ends + 1 } else { 0 };
                         let wait = if quick_ends <= 1 { Duration::from_millis(500) } else { Duration::from_secs(1 << quick_ends.min(6)) };
                         probe_after(&self.reach, &came_tx, wait);
+                    }
+                    Came::ChangeCanceled => {
+                        self.told.importing = None;
+                        self.told.note = None;
+                        self.tell();
                     }
                     Came::Answered(act, answer) => {
                         // (Handed over to a copy of itself: the one that
@@ -815,7 +1087,7 @@ impl<R: Reach> Task<R> {
     /// takes its place.
     fn sign_in_separately(&mut self, p: Provider, target: Option<String>, came: &mpsc::UnboundedSender<Came>) {
         if let Err(why) = self.shared.check_sign_in(p) {
-            self.told.failed(olo_kit::words::of_said(&why));
+            self.told.failed(why);
             self.tell();
             return;
         }
@@ -846,7 +1118,7 @@ impl<R: Reach> Task<R> {
     /// the same one given twice is one account).
     fn give(&mut self, found: Found, target: Option<String>, came: &mpsc::UnboundedSender<Came>) {
         if let Err(why) = self.shared.check_sign_in(found.provider) {
-            self.told.failed(olo_kit::words::of_said(&why));
+            self.told.failed(why);
             self.tell();
             return;
         }
@@ -869,16 +1141,19 @@ impl<R: Reach> Task<R> {
         // (Said while it goes: its pole in the footer.)
         let said = olo_kit::tr!("Giving the sign-in to {}…", self.name).to_string();
         self.told.note = Some(Note { quiet_from: Some(said.len()), ..Note::from((said, false)) });
-        let (reach, tx) = (self.reach.clone(), came.clone());
+        let (reach, tx, win, shared) = (self.reach.clone(), came.clone(), self.win.clone(), self.shared.clone());
         tokio::spawn(async move {
+            let mut ask = change_account(AccountChange::Take { accounts: vec![synced], from: this_computer() });
             let mut tries = 0;
             let took = loop {
-                match ask_surely(&reach, &Ask::Take { accounts: vec![synced.clone()], from: this_computer() }).await {
+                match ask_in_window(&reach, &mut ask, Some((&win, &shared))).await {
                     Err(Failed::Unsure(_)) if tries < 2 => {
                         tries += 1;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
-                    took => break took,
+                    Ok(None) => return drop(tx.send(Came::ChangeCanceled)),
+                    Ok(Some(v)) => break Ok(v),
+                    Err(e) => break Err(e),
                 }
             };
             drop(tx.send(Came::Given(instead_of, email, took)));
@@ -905,7 +1180,8 @@ impl<R: Reach> Task<R> {
                 }
             }
             Err(Failed::Refused(why)) => {
-                self.told.failed(olo_kit::tr!("{} couldn’t take the sign-in ({}). Nothing was changed there: sign in again.", self.name, why.trim_end_matches('.')).to_string())
+                let why = olo_kit::words::of_said(&why);
+                self.told.failed(olo_kit::tr!("{} couldn’t take the sign-in ({}). Nothing was changed there: sign in again.", self.name, why.trim_end_matches(['.', '。', '।'])).to_string())
             }
             Err(Failed::Unsure(why)) => {
                 self.told.failed(
@@ -922,7 +1198,7 @@ impl<R: Reach> Task<R> {
         let (reach, key, tx) = (self.reach.clone(), self.key.clone(), came.clone());
         tokio::spawn(async move {
             let rows = async {
-                let desk = Giver::<R>::Desktop.ask(Ask::View { running: false }).await.map_err(Failed::said)?;
+                let desk = Giver::<R>::Desktop.ask(Ask::View { running: false }).await.map_err(Failed::for_window)?;
                 let desk: View = serde_json::from_value(desk).map_err(|_| olo_kit::words::tr("Token Manager answered something else.").to_string())?;
                 let there: View =
                     serde_json::from_value(ask(&reach, &Ask::View { running: false }).await?).map_err(|_| olo_kit::words::tr("Token Manager there answered something else.").to_string())?;
@@ -942,7 +1218,7 @@ impl<R: Reach> Task<R> {
         {
             cancel.cancel();
             self.told.waiting = None;
-            self.told.failed(olo_kit::words::of_said(&why));
+            self.told.failed(why);
             self.tell();
         }
         // (The Host window's row: "3 accounts", "Off". It said what the
@@ -970,10 +1246,10 @@ impl<R: Reach> Task<R> {
     /// One of the window's askings, begun: answered in `came`.
     fn act(&mut self, act: Act, came: &mpsc::UnboundedSender<Came>) {
         let asked = match &act {
-            Act::Add(provider) => Ask::Add { provider: *provider },
-            Act::SignIn(id) => Ask::SignIn { id: id.clone() },
+            Act::Add(provider) => change_account(AccountChange::Add { provider: *provider }),
+            Act::SignIn(id) => change_account(AccountChange::SignIn { id: id.clone() }),
             Act::Rename(id, name) => Ask::Rename { id: id.clone(), name: name.clone() },
-            Act::Remove(id) => Ask::Remove { id: id.clone() },
+            Act::Remove(id) => change_account(AccountChange::Remove { id: id.clone() }),
             Act::Enable(id, on) => Ask::Enable { id: id.clone(), on: *on },
             Act::Redeem(id) => Ask::Redeem { id: id.clone(), credit: None },
             Act::Refresh(_) => Ask::Refresh,
@@ -1072,19 +1348,27 @@ impl<R: Reach> Task<R> {
             }
             self.tell();
         }
-        let (reach, tx) = (self.reach.clone(), came.clone());
-        tokio::spawn(async move { drop(tx.send(Came::Answered(act, ask(&reach, &asked).await))) });
+        let (reach, tx, win, shared) = (self.reach.clone(), came.clone(), self.win.clone(), self.shared.clone());
+        tokio::spawn(async move {
+            let mut ask = asked;
+            let message = match ask_in_window(&reach, &mut ask, Some((&win, &shared))).await.transpose() {
+                Some(result) => Came::Answered(act, result),
+                None => Came::ChangeCanceled,
+            };
+            drop(tx.send(message));
+        });
     }
 
     /// What the host's pool answered to `act`, said in the window.
-    fn answered(&mut self, act: Act, answer: Result<Value, String>) {
+    fn answered(&mut self, act: Act, answer: Result<Value, Failed>) {
         let name_of = |id: &str| self.shared.snapshot().account(id).map(|a| a.name.clone()).unwrap_or_default();
         match (act, answer) {
             (Act::Add(_) | Act::SignIn(_), answer) => {
                 self.told.importing = None;
                 match answer {
                     Ok(v) => self.told.signed_in(v["id"].as_str().unwrap_or_default(), v["name"].as_str().unwrap_or_default(), v["again"] == true),
-                    Err(why) => self.told.failed(why),
+                    Err(Failed::Refused(why)) => self.told.failed(why),
+                    Err(Failed::Unsure(why)) => self.told.failed_shown(crate::ui::failed_short(&why), why),
                 }
             }
             (Act::Remove(_), Ok(v)) => self.note(olo_kit::tr!("{} left Token Manager.", v["name"].as_str().unwrap_or_default()).to_string(), false),
@@ -1105,7 +1389,7 @@ impl<R: Reach> Task<R> {
                 self.told.restarting_codex = false;
                 self.told.codex_note = Some(match answer {
                     Ok(v) => (olo_kit::tr!("Restarted Codex service (pid {}).", v["pid"].as_i64().unwrap_or(0)).to_string(), false),
-                    Err(why) => (why, true),
+                    Err(why) => (why.for_window(), true),
                 });
             }
             // (Handed over to a copy of itself: the watch ends with the
@@ -1113,9 +1397,9 @@ impl<R: Reach> Task<R> {
             (Act::Restart, Ok(_)) => self.note(olo_kit::words::tr("Token Manager’s service started again; what it had under way finishes first.").to_string(), false),
             (Act::Restart, Err(why)) => {
                 self.told.service.doing = None;
-                self.note(why, true);
+                self.note(why.for_window(), true);
             }
-            (_, Err(why)) => self.note(why, true),
+            (_, Err(why)) => self.note(why.for_window(), true),
             (_, Ok(_)) => {}
         }
     }
@@ -1152,27 +1436,385 @@ async fn watch<R: Reach>(reach: R, came: mpsc::UnboundedSender<Came>, no: u64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_running_pool_reports_when_the_last_logout_can_stop_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::test_dir::new("pool-logout-");
+        let home = root.path();
+        let bin = home.join("bin");
+        let pool = home.join(DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&pool).unwrap();
+        let tool = |path, body: &str| {
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        for tool in ["readlink", "timeout"] {
+            std::os::unix::fs::symlink(format!("/usr/bin/{tool}"), bin.join(tool)).unwrap();
+        }
+        tool(pool.join("olo-pool-host"), &format!(r#"case "$1" in --version) echo 'olo-pool-host {}';; ctl) echo '{{"accounts":[]}}';; esac"#, host::VERSION));
+        tool(bin.join("id"), r#"echo "sam's team""#);
+        tool(bin.join("systemctl"), r#"[ "$ACTIVE" = yes ] && [ "$*" = "--user is-active --quiet olo-pool.service" ]"#);
+        tool(
+            bin.join("loginctl"),
+            r#"[ "$1" = show-user ] || exit 1
+echo "Linger=$LINGER"
+[ "$RESULT" = stall ] && exec /usr/bin/sleep 15
+exit "$RESULT""#,
+        );
+        let status = |active, linger, result| {
+            let out = std::process::Command::new("/usr/bin/timeout")
+                .env_clear()
+                .env("PATH", &bin)
+                .env("HOME", home)
+                .env("ACTIVE", active)
+                .env("LINGER", linger)
+                .env("RESULT", result)
+                .args(["-k", "1", "8", "/bin/sh", "-c", &service_probe()])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "private host probe failed or stalled: {out:?}");
+            let said = String::from_utf8(out.stdout).unwrap();
+            let p = read_probe(&said);
+            assert!(p.running && p.speaks);
+            logout_warning(&said)
+        };
+        let notice = status("yes", "no", "0").expect("a running service hid the risk of signing out");
+        assert!(notice.contains(r#"loginctl enable-linger -- 'sam'\''s team'"#), "{notice}");
+        assert!(status("yes", "yes", "0").is_none());
+        assert!(status("yes", "unknown", "0").is_none());
+        assert!(status("yes", "no", "1").is_none(), "an unreadable setting is unknown");
+        assert!(status("yes", "no", "stall").is_none(), "a partial answer is unknown");
+        assert!(status("no", "no", "0").is_none(), "a standalone pool is independent of the user service");
+    }
+
+    fn install_with_status(exit: Option<u8>) -> (Option<i32>, String, String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::test_dir::new("install-status-");
+        let home = root.path();
+        let bin = home.join("bin");
+        let pool = home.join(DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&pool).unwrap();
+        let tool = |p: std::path::PathBuf, body: &str| {
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        for name in ["ln", "mkdir", "readlink", "id", "awk", "sleep", "grep", "tail"] {
+            std::os::unix::fs::symlink(format!("/usr/bin/{name}"), bin.join(name)).unwrap();
+        }
+        tool(bin.join("systemctl"), r#"echo "$*" >> "$HOME/calls"; exit 0"#);
+        tool(bin.join("loginctl"), "exit 0");
+        tool(pool.join("old"), "exit 3");
+        tool(pool.join("new"), "exit 3");
+        std::os::unix::fs::symlink("old", pool.join("olo-pool-host")).unwrap();
+        if let Some(code) = exit {
+            tool(
+                bin.join("timeout"),
+                &format!(
+                    r#"echo "$*" >> "$HOME/calls"
+case "$*" in *new*ctl*) exit {code} ;; *) echo '{{"accounts":[]}}' ;; esac"#
+                ),
+            );
+        } else {
+            // Keep the old startup loop bounded in the missing-tool control.
+            std::fs::write(home.join("clock"), "100.00 0.00\n").unwrap();
+            std::fs::remove_file(bin.join("sleep")).unwrap();
+            tool(bin.join("sleep"), r#"echo '200.00 0.00' > "$HOME/clock""#);
+        }
+        let out =
+            std::process::Command::new("/bin/sh").env_clear().env("PATH", &bin).env("HOME", home).args(["-c", &service_script("new").replace("/proc/uptime", "\"$HOME/clock\"")]).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr),
+            std::fs::read_to_string(home.join("calls")).unwrap_or_default(),
+            std::fs::read_link(pool.join("olo-pool-host")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn setup_prunes_only_old_builds_with_ascii_hex_ids() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = crate::test_dir::new("pool-prune-");
+        let pool = home.path().join(DIR);
+        std::fs::create_dir_all(&pool).unwrap();
+        let current = "olo-pool-host-0123456789abcdef";
+        let old = "olo-pool-host-bbbbbbbbbbbbbbbb";
+        // Some UTF-8 locales sort é inside the shell pattern's a-f range.
+        let other = "olo-pool-host-0123456789abcdéf";
+        for name in [current, old, other] {
+            let file = std::fs::File::create(pool.join(name)).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o700)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("LC_ALL", "en_US.utf8")
+            .args(["-c", &remove_old_builds(current)])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && !pool.join(old).exists(), "{out:?}");
+        assert!(pool.join(current).exists());
+        assert!(pool.join(other).exists(), "a file outside the build naming scheme was deleted");
+    }
+
+    #[test]
+    fn setup_refuses_an_old_pool_that_binds_after_the_owner_probe() {
+        for previous in [None, Some("18241 18242\n")] {
+            late_owner(previous, "old");
+        }
+    }
+
+    #[test]
+    fn setup_records_only_confirmed_ports_and_keeps_concurrent_edits() {
+        for startup in ["new", "timeout", "edited", "custom"] {
+            late_owner(None, startup);
+        }
+    }
+
+    #[test]
+    fn setup_after_a_failed_reload_restores_the_unit_without_starting_it() {
+        late_owner(Some("18241 18242\n"), "failed-reload");
+    }
+
+    #[test]
+    fn setup_after_a_failed_start_keeps_prior_settings_and_allows_a_retry() {
+        for startup in ["failed-start", "failed-edited", "failed-fresh"] {
+            late_owner(None, startup);
+        }
+    }
+
+    fn late_owner(previous: Option<&str>, startup: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = crate::test_dir::new("late-pool-");
+        let home = root.path();
+        let bin = home.join("bin");
+        let pool = home.join(DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&pool).unwrap();
+        let tool = |at: std::path::PathBuf, body: &str| {
+            std::fs::write(&at, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let link = pool.join("olo-pool-host");
+        if !matches!(startup, "custom" | "failed-fresh") {
+            std::os::unix::fs::symlink("old", &link).unwrap();
+        }
+        let ports = pool.join("ports");
+        if let Some(pair) = previous {
+            std::fs::write(&ports, pair).unwrap();
+        }
+        let service = home.join(".config/systemd/user").join(UNIT);
+        std::fs::create_dir_all(service.parent().unwrap()).unwrap();
+        let original = if startup == "custom" {
+            "[Service]\nExecStart=%h/.local/share/olo/pool/old serve\nEnvironment=OLO_POOL_PORT=18101\nEnvironment=OLO_POOL_PROXY_PORT=18102\n"
+        } else if previous.is_some() {
+            "[Service]\nEnvironment=OLO_POOL_PORT=18241\nEnvironment=OLO_POOL_PROXY_PORT=18242\n"
+        } else {
+            "[Service]\nType=simple\n"
+        };
+        if startup != "failed-fresh" {
+            std::fs::write(&service, original).unwrap();
+        }
+        // The old process took a default port between the probe and
+        // start. Do not inspect this machine's listening sockets.
+        tool(bin.join("awk"), &format!(r#"[ "$2" = "p={}" ]"#, olo_token_pool::gateway::PORT));
+        // systemd has already launched the old image. Its socket becomes available
+        // only after the link changes and start returns on the already active unit.
+        tool(
+            bin.join("systemctl"),
+            r#"echo "$*" >> "$HOME/calls"
+if [ ! -f "$HOME/refused" ]; then
+  case "$2:$STARTUP" in
+    daemon-reload:failed-reload|start:failed-*)
+      grep -q 'ExecStart=.*olo-pool-host serve' "$HOME/.config/systemd/user/olo-pool.service" || exit 1
+      if [ "$STARTUP" = failed-edited ]; then
+        echo edited > "$HOME/.config/systemd/user/olo-pool.service"
+        echo '18301 18302' > "$HOME/.local/share/olo/pool/ports"
+      fi
+      echo failed > "$HOME/refused"
+      exit 42 ;;
+  esac
+fi
+if [ "$2" = start ]; then
+  [ "$(readlink "$HOME/.local/share/olo/pool/olo-pool-host")" = new ] || exit 1
+  if [ "$STARTUP" = new ] || [ "$STARTUP" = failed-fresh ]; then
+    [ ! -e "$HOME/.local/share/olo/pool/ports" ] || exit 1
+    echo new > "$HOME/owner"
+    exit 0
+  fi
+  if [ "$STARTUP" = edited ]; then
+    echo edited > "$HOME/.config/systemd/user/olo-pool.service"
+    echo '18301 18302' > "$HOME/.local/share/olo/pool/ports"
+  fi
+  echo old > "$HOME/owner"
+fi"#,
+        );
+        tool(bin.join("loginctl"), "exit 0");
+        tool(bin.join("sleep"), r#"echo '200.00 0.00' > "$HOME/clock""#);
+        tool(pool.join("old"), "exit 3");
+        tool(
+            pool.join("new"),
+            r#"read -r request
+echo "$request" >> "$HOME/calls"
+owner=
+if [ -f "$HOME/owner" ]; then read -r owner < "$HOME/owner"; fi
+case "$request" in
+  *if_running*) if [ -n "$owner" ]; then echo '{"running":true}'; else echo '{"running":false}'; fi ;;
+  *if_current*) [ "$STARTUP" != timeout ] && [ "$STARTUP" != custom ] || exit 137
+    if [ "$owner" = new ]; then echo '{"current":true}'; else echo '{"current":false}'; fi ;;
+  *status*) [ -n "$owner" ] && echo '{"accounts":[]}' ;;
+  *upgrade*) [ "$owner" = old ] || exit 1; echo new > "$HOME/owner"; echo '{"upgrading":true}' ;;
+  *) exit 1 ;;
+esac"#,
+        );
+        std::fs::write(home.join("clock"), "100.00 0.00\n").unwrap();
+        let script = format!("set -e\n(\n{}\n)\necho prune >> \"$HOME/calls\"", service_script("new").replace("/proc/uptime", "\"$HOME/clock\""));
+        let install = || {
+            std::process::Command::new("/bin/sh").env_clear().env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("HOME", home).env("STARTUP", startup).args(["-c", &script]).output().unwrap()
+        };
+        let out = install();
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+        if startup.starts_with("failed-") {
+            assert_eq!(out.status.code(), Some(42), "{out:?}");
+            assert_eq!(calls.contains("--user start "), startup != "failed-reload");
+            assert!(!calls.contains("prune") && !calls.contains("restart") && !calls.contains("stop"), "{calls}");
+            assert!(!std::fs::read_dir(service.parent().unwrap()).unwrap().any(|f| f.unwrap().file_name().as_encoded_bytes().starts_with(b".olo-pool.")));
+            if startup == "failed-fresh" {
+                assert!(!service.exists() && !ports.exists());
+                let retry = install();
+                assert!(retry.status.success() && service.exists() && ports.exists(), "{retry:?}");
+            } else {
+                let edited = startup == "failed-edited";
+                assert_eq!(std::fs::read_to_string(&service).unwrap(), if edited { "edited\n" } else { original });
+                assert_eq!(std::fs::read_to_string(ports).ok().as_deref(), if edited { Some("18301 18302\n") } else { previous });
+                assert_eq!(std::fs::read_link(link).unwrap(), std::path::Path::new("old"));
+            }
+            return;
+        }
+        assert!(calls.contains("if_running") && calls.contains("--user start olo-pool.service") && home.join("owner").exists(), "{calls}");
+        if startup == "new" {
+            assert!(out.status.success() && calls.contains("prune"), "{out:?}");
+            let gp = olo_token_pool::intercept::PORT + 1;
+            let pp = gp + 1;
+            assert_eq!(std::fs::read_to_string(ports).unwrap(), format!("{gp} {pp}\n"));
+            assert!(std::fs::read_to_string(service).unwrap().contains(&format!("Environment=OLO_POOL_PORT={gp}\nEnvironment=OLO_POOL_PROXY_PORT={pp}\n")));
+            return;
+        }
+        assert!(!calls.contains("prune") && !calls.contains("restart") && !calls.contains("stop"), "{calls}");
+        let timed_out = matches!(startup, "timeout" | "custom");
+        assert_eq!(out.status.code(), Some(if timed_out { 5 } else { 7 }), "{out:?}");
+        if startup != "custom" {
+            assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("old"));
+        }
+        if startup == "edited" {
+            assert_eq!(std::fs::read_to_string(service).unwrap(), "edited\n");
+            assert_eq!(std::fs::read_to_string(ports).unwrap(), "18301 18302\n");
+            return;
+        }
+        assert_eq!(std::fs::read_to_string(&ports).ok().as_deref(), previous, "the refused build changed the port file");
+        assert_eq!(std::fs::read_to_string(&service).unwrap(), original, "the refused build changed the service ports");
+        if timed_out {
+            return;
+        }
+
+        // On retry the old listener is visible. Let it hand over without a second start.
+        let retry = install();
+        assert!(retry.status.success(), "{retry:?}");
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(calls.matches("--user start ").count(), 1, "{calls}");
+        assert_eq!(calls.matches("upgrade").count(), 1, "{calls}");
+        assert_eq!(calls.matches("prune").count(), 1, "{calls}");
+        assert!(!calls.contains("restart") && !calls.contains("stop"), "{calls}");
+        assert_eq!(std::fs::read_link(link).unwrap(), std::path::Path::new("new"));
+        let service = std::fs::read_to_string(service).unwrap();
+        assert_eq!(service.contains("Environment=OLO_POOL_PORT=18241\nEnvironment=OLO_POOL_PROXY_PORT=18242\n"), previous.is_some());
+        assert_eq!(service.contains("Environment=OLO_POOL_PORT="), previous.is_some());
+    }
+
+    #[test]
+    fn setup_an_unknown_status_never_restarts_the_pool() {
+        for code in [3, 1, 124, 137, 0] {
+            let (status, _, calls, link) = install_with_status(Some(code));
+            assert_eq!((status, link.as_path()), (Some(7), std::path::Path::new("old")), "{calls}");
+            assert!(!calls.contains("restart") && !calls.contains("daemon-reload"), "{calls}");
+            assert!(calls.contains(&format!("-k 1 {} ", RUNS_WITHIN - 1)) && calls.contains("/new ctl"), "{calls}");
+        }
+    }
+
+    #[test]
+    fn setup_missing_timeout_is_reported_before_the_link_changes() {
+        let (status, why, calls, link) = install_with_status(None);
+        assert!(why.contains("timeout") && !why.contains("it did not start"), "{why}");
+        assert_ne!(status, Some(0));
+        assert!(calls.is_empty(), "{calls}");
+        assert_eq!(link, std::path::Path::new("old"));
+    }
+
+    #[tokio::test]
+    async fn setup_waits_past_the_short_command_limit_for_the_service() {
+        #[derive(Clone)]
+        struct Host(Followed, &'static [u8]);
+        impl Reach for Host {
+            async fn command(&self, cmd: &str, _: Option<&[u8]>) -> Result<(bool, String), String> {
+                if cmd.contains("uname -sm") {
+                    Ok((true, format!("Linux x86_64\nolo-pool-host {}\n", host::VERSION)))
+                } else if cmd.contains("daemon-reload") {
+                    Err("the short command limit expired".into())
+                } else {
+                    Ok((true, String::new()))
+                }
+            }
+            async fn follow(&self, cmd: &str, chunk: &mut (dyn FnMut(&[u8]) -> bool + Send)) -> Followed {
+                assert!(cmd.contains("daemon-reload"));
+                chunk(b"running\n\nolo-pool-");
+                chunk(self.1);
+                self.0
+            }
+        }
+        install(&Host(Followed::Ended, b"service:0\n")).await.unwrap();
+        assert!(install(&Host(Followed::Broke, b"service:0\n")).await.is_err());
+        assert!(install(&Host(Followed::Ended, b"service:0")).await.is_err());
+        assert!(install(&Host(Followed::Ended, b"service:7\n")).await.is_err());
+        assert!(SERVICE_WITHIN > Duration::from_secs(u64::from(RUNS_WITHIN + START_WITHIN) + HANDS_OVER_WITHIN + 10));
+    }
+
     #[tokio::test]
     async fn only_a_complete_refusal_returns_the_sign_in_to_the_giver() {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        #[derive(Clone)]
+        #[derive(Clone, Default)]
         struct Peer {
-            refusal: Option<&'static str>,
+            reply: Option<&'static str>,
+            old: bool,
+            given: Arc<AtomicBool>,
             returned: Arc<AtomicBool>,
         }
         impl Reach for Peer {
             async fn command(&self, _: &str, input: Option<&[u8]>) -> Result<(bool, String), String> {
-                let request: Ask = serde_json::from_slice(input.unwrap()).unwrap();
-                match (request, self.refusal) {
-                    (Ask::Give { .. }, None) => Ok((true, r#"{"ok":true,"accounts":[{"name":"Sam","provider":"claude","credential":{"access":"fake"}}]}"#.into())),
-                    (Ask::Take { .. }, Some(answer)) => Ok((false, answer.into())),
-                    (Ask::Take { accounts, .. }, None) => {
-                        assert_eq!(accounts[0].name, "Sam");
+                let wire: Value = serde_json::from_slice(input.unwrap()).unwrap();
+                if self.old && wire["do"] != "give" {
+                    return Ok((false, r#"{"error":"not understood: unknown variant `give_for_sync`"}"#.into()));
+                }
+                if self.reply.is_none() && matches!(wire["do"].as_str(), Some("give" | "give_for_sync")) {
+                    self.given.store(true, Ordering::Relaxed);
+                    return Ok((true, r#"{"ok":true,"receipt":"transfer-1","accounts":[{"name":"Sam","provider":"claude","credential":{"access":"fake"}}]}"#.into()));
+                }
+                let request: Ask = serde_json::from_value(wire).unwrap();
+                match (request, self.reply) {
+                    (Ask::ChangeAccount { change: AccountChange::Take { .. }, confirmation: None }, Some(answer)) => {
+                        let line = answer.lines().last().unwrap_or_default();
+                        let success = serde_json::from_str::<Value>(line).is_ok_and(|reply| reply["error"].is_null());
+                        Ok((success, answer.into()))
+                    }
+                    (Ask::ReturnSync { receipt }, None) => {
+                        assert_eq!(receipt, "transfer-1");
                         self.returned.store(true, Ordering::Relaxed);
-                        Ok((true, r#"{"ok":true,"taken":[]}"#.into()))
+                        Ok((true, r#"{"ok":true}"#.into()))
                     }
                     _ => panic!("unexpected request"),
                 }
@@ -1181,12 +1823,55 @@ mod tests {
                 unreachable!()
             }
         }
-        for (answer, returned) in [(r#"{"error":"vault full"}"#, true), ("", false), (r#"{"error":"vault full""#, false)] {
-            let from = Peer { refusal: None, returned: Default::default() };
-            let to = Peer { refusal: Some(answer), returned: Default::default() };
-            hand_over(Giver::Host(&from), "sam", vec!["a".into()], &to, "kim", "kim").await.unwrap_err();
+        let unsupported = r#"{"error":"not understood: unknown variant `change_account`"}"#;
+        for (answer, returned) in [
+            (r#"{"not_taken":true,"error":"account missing"}"#, true),
+            (unsupported, true),
+            (r#"{"error":"not understood: unknown variant `change_account`, expected one of `take`, `view` at line 1 column 23","version":3}"#, true),
+            (r#"{"error":"not understood: unknown variant `change_account`","taken":[]}"#, false),
+            (r#"{"transfer_uncertain":true}"#, false),
+            (r#"{"ok":true,"taken":[{"id":"a","name":"Sam","provider":"claude","took":"added"}],"not_taken":true}"#, false),
+            (r#"{"ok":true,"taken":[{"id":"a","name":"Sam","provider":"claude","took":"added"}],"transfer_uncertain":true}"#, false),
+            (r#"{"error":"private vault path"}"#, false),
+            (r#"{"error":"private vault path","not_taken":true,"transfer_uncertain":true}"#, false),
+            (r#"{"error":"private vault path","not_taken":true,"taken":[]}"#, false),
+            ("", false),
+            (r#"{"error":"private vault path""#, false),
+        ] {
+            let from = Peer::default();
+            let to = Peer { reply: Some(answer), ..Default::default() };
+            let why = hand_over(Giver::Host(&from), "sam", vec!["a".into()], &to, "kim", "kim", None).await.unwrap_err();
+            assert!(from.given.load(Ordering::Relaxed));
             assert_eq!(from.returned.load(Ordering::Relaxed), returned, "{answer}");
+            assert!(!why.contains("private vault path"), "a sync error displayed a host diagnostic");
         }
+        let from = Peer::default();
+        let accepted = r#"Welcome to the build host.
+{"ok":true,"taken":[{"id":"a","name":"Sam","provider":"claude","took":"added"}]}"#;
+        let to = Peer { reply: Some(accepted), ..Default::default() };
+        let took = hand_over(Giver::Host(&from), "sam", vec!["a".into()], &to, "kim", "kim", None).await.unwrap();
+        assert_eq!(took[0].id, "a");
+        assert!(!from.returned.load(Ordering::Relaxed));
+
+        // A giver too old to accept a guarded return must keep the sign-in.
+        let from = Peer { old: true, ..Default::default() };
+        let to = Peer { reply: Some(unsupported), ..Default::default() };
+        let why = hand_over(Giver::Host(&from), "sam", vec!["a".into()], &to, "kim", "kim", None).await.unwrap_err();
+        assert!(!from.given.load(Ordering::Relaxed), "an older giver lost ownership");
+        assert_eq!(why, olo_kit::words::tr("Update Token Manager on the host before changing accounts."));
+
+        // Closing Sync while the host answers must return ownership, too.
+        let _lint = olo_kit::lint::Lint::new();
+        let sheet = SyncSheet::open("kim".into(), Arc::new(|_| {}));
+        let mut saved = olo_token_pool::store::Saved::default();
+        saved.accounts.push(olo_token_pool::model::Account::new("host-work".into(), "Work".into(), Provider::Claude));
+        let shared = Shared::new(saved, None, olo_token_pool::upstream::Upstreams::fake("http://127.0.0.1:9"), || {});
+        let from = Peer::default();
+        let to = Peer { reply: Some(r#"{"not_taken":true,"error":"confirm","confirm_reset":{"account":"host-work","token":"one"}}"#), ..Default::default() };
+        sheet.close();
+        let sync = hand_over(Giver::Host(&from), "sam", vec!["a".into()], &to, "kim", "kim", Some((&sheet, &shared)));
+        assert!(tokio::time::timeout(olo_kit::lint::DRAWN_GUARD, sync).await.unwrap().unwrap().is_empty());
+        assert!(from.returned.load(Ordering::Relaxed));
     }
 
     /// What a host answers the probe, read: no pool; one from before this
@@ -1268,21 +1953,20 @@ mod tests {
         let ctl_log = root.join("ctl.log");
         let sys_log = root.join("systemctl.log");
         let mode_file = root.join("upgrade-mode");
+        // An empty file means no listener. A number is the probe's exit code.
+        let silent = root.join("silent");
 
         // Stand-in systemctl and loginctl that never touch the real host's services.
         let fake_systemctl = bin_dir.join("systemctl");
-        std::fs::write(
-            &fake_systemctl,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> {}\nfor a in \"$@\"; do [ \"$a\" = show-environment ] && exit 0; done\nexit 0\n",
-                shell_word(&sys_log.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        std::fs::write(&fake_systemctl, format!("#!/bin/sh\necho \"$*\" >> {}\nexit 0\n", shell_word(&sys_log.to_string_lossy()))).unwrap();
         std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fake_loginctl = bin_dir.join("loginctl");
         std::fs::write(&fake_loginctl, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&fake_loginctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_timeout = bin_dir.join("timeout");
+        std::fs::write(&fake_timeout, format!("#!/bin/sh\nshift 3\n[ ! -s {0} ] || exit $(cat {0})\nexec \"$@\"\n", shell_word(&silent.to_string_lossy()))).unwrap();
+        std::fs::set_permissions(&fake_timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Stand-in olo-pool-host binary logging every `ctl` line and returning
         // the upgrade reply chosen by `mode_file`.
@@ -1291,8 +1975,9 @@ mod tests {
             std::fs::write(
                 &p,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = ctl ]; then\n  read -r line\n  echo \"{name}:$line\" >> {}\n  case \"$line\" in\n    *'\"status\"'*) echo '{{\"ok\":true,\"accounts\":[]}}'; exit 0 ;;\n    *'\"upgrade\"'*)\n      mode=$(cat {} 2>/dev/null || echo error)\n      case \"$mode\" in\n        upgrading) echo '{{\"ok\":true,\"upgrading\":true,\"pid\":42}}'; exit 0 ;;\n        deferred) echo '{{\"error\":\"claim in progress\",\"deferred\":true}}'; exit 0 ;;\n        *) echo '{{\"error\":\"the new version could not start\"}}'; exit 0 ;;\n      esac\n      ;;\n    *'\"stop\"'*) echo '{{\"stopping\":true}}'; exit 0 ;;\n  esac\nfi\nexit 0\n",
+                    "#!/bin/sh\nif [ \"$1\" = ctl ]; then\n  read -r line\n  echo \"{name}:$line\" >> {}\n  case \"$line\" in\n    *'\"if_running\"'*) if [ -e {} ]; then echo '{{\"running\":false}}'; else echo '{{\"running\":true}}'; fi ;;\n    *'\"if_current\"'*) echo '{{\"current\":true}}'; exit 0 ;;\n    *'\"status\"'*) echo '{{\"ok\":true,\"accounts\":[]}}'; exit 0 ;;\n    *'\"upgrade\"'*)\n      mode=$(cat {} 2>/dev/null || echo error)\n      case \"$mode\" in\n        upgrading) echo '{{\"ok\":true,\"upgrading\": true,\"pid\":42}}'; exit 0 ;;\n        deferred) echo '{{\"error\":\"claim in progress\",\"deferred\":true}}'; exit 0 ;;\n        *) echo '{{\"error\":\"the new version could not start\"}}'; exit 0 ;;\n      esac\n      ;;\n    *'\"stop\"'*) echo '{{\"stopping\":true}}'; exit 0 ;;\n  esac\nfi\nexit 0\n",
                     shell_word(&ctl_log.to_string_lossy()),
+                    shell_word(&silent.to_string_lossy()),
                     shell_word(&mode_file.to_string_lossy())
                 ),
             )
@@ -1349,6 +2034,29 @@ mod tests {
         let sys_seen = std::fs::read_to_string(&sys_log).unwrap();
         assert!(!sys_seen.contains("restart"), "handover must not restart systemd unit: {sys_seen}");
 
+        // 4. One that doesn't say whether it runs: nothing is changed, whatever ended the asking.
+        for ended in ["124", "125", "126", "127", "137"] {
+            std::fs::write(&silent, ended).unwrap();
+            let out = run_case("upgrading");
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let restarted = std::fs::read_to_string(&sys_log).unwrap().contains("restart");
+            let runs = std::fs::read_link(&link).unwrap().to_string_lossy().into_owned();
+            assert_eq!(
+                (out.status.code(), said.as_str(), restarted, runs.as_str()),
+                (Some(7), "The running Token Manager could not hand over (left running): no answer", false, "olo-pool-host-old"),
+                "the asking ended with {ended}"
+            );
+        }
+
+        // 5. None runs, and the program installed can't be run: the new one is started.
+        std::fs::write(&silent, "").unwrap();
+        std::fs::write(pool_dir.join("olo-pool-host-old"), b"\x7fELF\0").unwrap();
+        let out = run_case("upgrading");
+        assert!(out.status.success(), "stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("olo-pool-host-new"));
+        assert!(std::fs::read_to_string(&sys_log).unwrap().contains("--user start olo-pool.service"));
+        make_pool_bin("olo-pool-host-old");
+
         // An older host can answer upgrade but cannot keep a pending change.
         let config = home.join(".config/olo");
         std::fs::create_dir_all(&config).unwrap();
@@ -1363,6 +2071,67 @@ mod tests {
         std::fs::write(&new, body.replacen("#!/bin/sh", "#!/bin/sh\nif [ \"$1\" = --account-pool-revision ]; then echo 'olo-pool-host Account Pool 1'; exit 0; fi", 1)).unwrap();
         assert!(run_case("upgrading").status.success());
         assert_eq!(std::fs::read_link(&link).unwrap(), std::path::Path::new("olo-pool-host-new"));
+    }
+
+    /// On a busy host Token Manager took more than ten seconds to answer once started, and
+    /// Set Up failed with "it did not start" while it was starting. One that listens and never
+    /// answers was asked 240 times for up to 120 s each, eight hours in all.
+    #[test]
+    fn a_pool_is_waited_for_a_minute_and_no_longer_whether_it_answers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = crate::test_dir::new("slow-start-");
+        let root = folder.path();
+        let (home, bin) = (root.join("home"), root.join("bin"));
+        let program = |at: std::path::PathBuf, body: String| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for quiet in ["systemctl", "loginctl"] {
+            program(bin.join(quiet), "exit 0".into());
+        }
+        // (The host's clock is the test's. A sleep moves it by 5 s, as on a host that busy, and an
+        // asking nobody answers by what it was given, or by the 120 s `ctl` gives up after.)
+        let (clock, stuck) = (root.join("uptime"), root.join("stuck"));
+        let on = |by: &str| format!("IFS=. read -r t _ < '{0}'; echo \"$((t + {by})).00 0.00\" > '{0}'", clock.display());
+        program(bin.join("sleep"), on("5"));
+        program(
+            bin.join("timeout"),
+            format!(
+                "k=$2; shift 2; n=$1; shift\nread -r request\ncase \"$request\" in *if_running*) echo '{{\"running\":false}}'; exit 0 ;; esac\nif [ -e '{}' ]; then {}; exit 137; fi\nexec \"$@\"",
+                stuck.display(),
+                on("n + k")
+            ),
+        );
+        let ran = |answers_at: u32| {
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::write(&clock, "1000.00 0.00\n").unwrap();
+            program(
+                home.join(DIR).join("olo-pool-host-new"),
+                format!(
+                    "[ \"$1\" = ctl ] || exit 1\nif [ -e '{}' ]; then {}; exit 1; fi\nIFS=. read -r t _ < '{}'; [ $t -ge {} ] && echo '{{\"current\":true}}'",
+                    stuck.display(),
+                    on("120"),
+                    clock.display(),
+                    1000 + answers_at
+                ),
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &service_script("olo-pool-host-new").replace("/proc/uptime", &format!("'{}'", clock.display()))])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            let now = std::fs::read_to_string(&clock).unwrap();
+            let took = now.split('.').next().unwrap().parse::<u32>().unwrap() - 1000;
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_owned(), took)
+        };
+        assert_eq!(ran(60), (Some(0), "running".into(), 60));
+        let gave_up = |after: u32| (Some(5), "it did not start".to_owned(), after);
+        assert_eq!(ran(u32::MAX - 1000), gave_up(START_WITHIN), "one that never listens");
+        std::fs::write(&stuck, "").unwrap();
+        assert_eq!(ran(0), gave_up(START_WITHIN), "a hung request used the kill grace and left no time for another sleep");
     }
 
     #[test]

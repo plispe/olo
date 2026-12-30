@@ -15,10 +15,10 @@ measuring it, and comparing the drawing with it.
         Its silhouette as a polygon, in grid units (corners found, edges
         straightened to within --tol, 0.35 by default).
     icontrace.py region PICTURE X,Y [--like N] [--tol UNITS]
-        The area of one colour around grid point X,Y (colours within
-        --like, 28 by default, of it) as a polygon; and its mean colour.
+        The area of one color around grid point X,Y (colors within
+        --like, 28 by default, of it) as a polygon; and its mean color.
     icontrace.py pick PICTURE X,Y [X,Y...]
-        The colours at those grid points.
+        The colors at those grid points.
     icontrace.py round X,Y[,R] X,Y[,R] ...
         The path data of that polygon with each corner rounded to its
         radius R (grid units; none: sharp), to paste into a drawing.
@@ -38,16 +38,17 @@ measuring it, and comparing the drawing with it.
     icontrace.py compare PICTURE DRAWING.svg OUT.png [--theme-dir DIR]
         The picture beside the drawing at 256 pixels, their difference,
         and both at 16 to 64 pixels at true size on the light and the dark
-        panel. (Renders with target/release/examples/svgicon.)
+        panel. Uses release/examples/svgicon under CARGO_TARGET_DIR or target/.
 
 A picture is any square one; coordinates are the
 drawing's: 0 to 64, x right, y down.
 """
-import os, subprocess, sys
+import os, subprocess, sys, tempfile
 from collections import deque
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+TARGET = os.path.abspath(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")))
 # (Scratch on disk: an agent's own TMPDIR where it has one, never /tmp, which is memory.)
 _TMP = os.environ.get("TMPDIR", "")
 SCRATCH = _TMP if _TMP.startswith("/") and not _TMP.startswith("/tmp") else "/var/tmp"
@@ -289,15 +290,18 @@ def cmd_extrude(d, pts):
 
 
 def render(svg, px, tmp):
-    exe = os.path.join(ROOT, "target", "release", "examples", "svgicon")
+    exe = os.path.join(TARGET, "release", "examples", "svgicon")
     out = os.path.join(tmp, f"r{px}.png")
     subprocess.run([exe, svg, out, str(px)], check=True)
     return Image.open(out).convert("RGBA")
 
 
 def cmd_compare(path, svg, out):
-    tmp = os.path.join(SCRATCH, f"icontrace-{os.getuid()}")
-    os.makedirs(tmp, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="icontrace-", dir=SCRATCH) as tmp:
+        compare(path, svg, out, tmp)
+
+
+def compare(path, svg, out, tmp):
     name = os.path.basename(svg)[:-4]
     pic_dir = os.path.dirname(os.path.dirname(path)) if os.path.basename(os.path.dirname(path)).isdigit() else None
     big_old, big_new = load(path), render(svg, 256, tmp)
@@ -334,8 +338,11 @@ def cmd_compare(path, svg, out):
 
 
 def cmd_review(out, names, root):
-    tmp = os.path.join(SCRATCH, f"icontrace-{os.getuid()}")
-    os.makedirs(tmp, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="icontrace-", dir=SCRATCH) as tmp:
+        review(out, names, root, tmp)
+
+
+def review(out, names, root, tmp):
     sizes = [64, 48, 32, 24, 20, 16]
     row_h = 136
     W = 16 + 2 * 136 + 2 * (sum(sizes) + len(sizes) * 10 + 32 + 16 + 40)

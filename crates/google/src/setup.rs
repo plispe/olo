@@ -5,7 +5,7 @@
 //! the prefs -> integrations for each google account that someone wants
 //! to connect, and then that app must be used").
 //!
-//! The person chooses the Google account's login in Passwords. An agent
+//! After choosing agent setup, the person picks a login in Olo Passwords. An agent
 //! screen is started for it and the login shared with that screen
 //! (Passwords' sharing with agent screens); Claude Code is started in a
 //! Terminal window (Preferences ▸ AI's model and effort) with the task:
@@ -37,18 +37,21 @@ pub fn screen_name() -> String {
     std::env::var("OLO_GOOGLE_AGENT_SCREEN").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| SCREEN.to_owned())
 }
 
-/// `request` to Passwords, starting it first if it isn't running.
-pub fn passwords(request: &Request) -> Result<Response, String> {
+/// The manager can change while the worker waits for Olo Passwords to open or unlock.
+fn passwords(request: &Request, check: &impl Fn() -> Result<(), String>) -> Result<Response, String> {
     let mut started = false;
     loop {
+        check()?;
         match olo_keychain::call(request) {
             Ok(Response::Error { ref message }) => return Err(message.clone()),
             Ok(r) => return Ok(r),
             Err(olo_keychain::CallError::NotRunning) if !started => {
+                check()?;
                 started = true;
                 let _ = olo_xdg::spawn_detached("olo-passwords");
                 for _ in 0..50 {
                     std::thread::sleep(std::time::Duration::from_millis(200));
+                    check()?;
                     if olo_keychain::socket_path().exists() {
                         break;
                     }
@@ -59,12 +62,11 @@ pub fn passwords(request: &Request) -> Result<Response, String> {
     }
 }
 
-/// The person's Google logins in Passwords (what may be said of them: no
-/// secrets): those that say Google, else every login. Blocks (Passwords
-/// started and unlocked if it asks).
-pub fn google_logins() -> Result<Vec<Shareable>, String> {
+/// List Google logins, or all logins if none mention Google. The caller
+/// checks that the person still wants to use Olo Passwords. Blocks.
+pub fn google_logins(check: impl Fn() -> Result<(), String>) -> Result<Vec<Shareable>, String> {
     // (A Response zeroes its secrets as it goes: what's needed is cloned.)
-    let r = passwords(&Request::Shares)?;
+    let r = passwords(&Request::Shares, &check)?;
     let Response::Shares { items, .. } = &r else { return Err("Passwords didn't list its items".into()) };
     Ok(google_of(items.clone()))
 }
@@ -99,10 +101,12 @@ pub enum Task {
 /// Its agent screen running (started if it isn't), `login` shared with
 /// it, and Claude Code started in a Terminal window with the task. The
 /// screen's name. Blocks.
-pub fn start(login: &Shareable, task: &Task, settings: &olo_protocol::ClaudeCode) -> Result<String, String> {
+pub fn start(login: &Shareable, task: &Task, settings: &olo_protocol::ClaudeCode, check: impl Fn() -> Result<(), String>) -> Result<String, String> {
+    check()?;
     let screen = screen_name();
     running(&screen)?;
-    share(&screen, login)?;
+    share(&screen, login, &check)?;
+    check()?;
     claude(&brief(&screen, login, task), settings)?;
     Ok(screen)
 }
@@ -134,13 +138,13 @@ pub fn open_on_screen(screen: &str, url: &str) -> bool {
 
 /// `login` shared with screen `screen`, besides what it has (Passwords'
 /// sharing, as Agent Screens' Passwords tab does it).
-fn share(screen: &str, login: &Shareable) -> Result<(), String> {
-    let r = passwords(&Request::Shares)?;
+fn share(screen: &str, login: &Shareable, check: &impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let r = passwords(&Request::Shares, check)?;
     let Response::Shares { everywhere, screens, .. } = &r else { return Err("Passwords didn't say what it shares".into()) };
     let mut mine = screens.get(screen).cloned().unwrap_or_default();
     if let Some(shares) = shared_too(&mine, everywhere, &login.id) {
         mine = shares;
-        match passwords(&Request::SetShares { everywhere: None, screen: Some((screen.to_owned(), mine)) })? {
+        match passwords(&Request::SetShares { everywhere: None, screen: Some((screen.to_owned(), mine)) }, check)? {
             Response::Shared => {}
             other => return Err(format!("Passwords didn't share it: {other:?}")),
         }
@@ -230,7 +234,7 @@ Then hand it to Olo, running this in the background (it waits for you on the nex
   {DONE} ~/Downloads/client_secret_….json --screen {screen}
 It opens Google's consent page on your screen: choose the account (sign in again if asked), allow everything it asks (tick every box if Google lists them apart), and Continue or Allow; an app that isn't Internal shows “Google hasn’t verified this app” first: Advanced, then Go to Olo. It prints \"Connected …\" with what each of Mail, Calendar and DiskBackup said once the account is connected, or what went wrong (an API not turned on: turn it on and run it again). Then tell the person it's done, that the account is in Preferences ▸ Integrations ▸ Google where they tick what it's used for, and that they can stop the agent screen in Agent Screens.
 
-A Google Workspace account (its domain isn't gmail.com or googlemail.com): Audience Internal at step 3, and skip step 5. If its organisation doesn't let it make projects, say so and stop: its administrator must allow that, or make the client. A Gmail account: External, published at step 5 (ask the person for a homepage and privacy-policy address if Google wants them; any page of theirs does).
+A Google Workspace account (its domain isn't gmail.com or googlemail.com): Audience Internal at step 3, and skip step 5. If its organization doesn't let it make projects, say so and stop: its administrator must allow that, or make the client. A Gmail account: External, published at step 5 (ask the person for a homepage and privacy-policy address if Google wants them; any page of theirs does).
 
 Keep to what's needed: one project, the three APIs, the sign-in's consent screen, the three scopes, one Desktop app client."
             )
@@ -289,6 +293,8 @@ fn claude(prompt: &str, settings: &olo_protocol::ClaudeCode) -> Result<(), Strin
 pub fn claude_args(prompt: &str, settings: &olo_protocol::ClaudeCode) -> Vec<String> {
     let command = std::env::var("OLO_GOOGLE_AGENT_COMMAND").unwrap_or_else(|_| "claude".to_owned());
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let runtime = olo_xdg::runtime_dir();
+    let screens = if std::env::var_os("OLO_TEST_SCREENS_RUNTIME").is_some() { olo_xdg::screens_runtime_dir(&runtime) } else { runtime.join("olo-screens") };
     vec![
         command,
         // (One value each, before the prompt: a list option takes the
@@ -299,7 +305,7 @@ pub fn claude_args(prompt: &str, settings: &olo_protocol::ClaudeCode) -> Vec<Str
         // read without asking; the person's own Chrome never (its screen's
         // Chrome only).
         "--add-dir".into(),
-        olo_xdg::runtime_dir().join("olo-screens").to_string_lossy().into_owned(),
+        screens.to_string_lossy().into_owned(),
         "--add-dir".into(),
         home.join("Downloads").to_string_lossy().into_owned(),
         "--no-chrome".into(),
@@ -339,6 +345,33 @@ mod tests {
         assert_eq!(shared_too(&ScreenShares { add: vec!["a".into()], remove: vec![] }, &[], "a"), None);
         // Every screen's, but kept from this one: given back.
         assert_eq!(shared_too(&ScreenShares { add: vec![], remove: vec!["a".into()] }, &["a".into()], "a"), Some(ScreenShares::default()));
+    }
+
+    #[test]
+    fn setup_grants_access_to_the_test_desktops_screens() {
+        // Check the actual arguments without starting an assistant.
+        if std::env::var("OLO_TEST_SCREENS_RUNTIME").as_deref() != Ok("/fixture/desktop") {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env_clear()
+                .env("HOME", "/fixture/home")
+                .env("XDG_RUNTIME_DIR", "/fixture/shared")
+                .env("OLO_TEST_SCREENS_RUNTIME_FOR", "/fixture/shared")
+                .env("OLO_TEST_SCREENS_RUNTIME", "/fixture/desktop")
+                .spawn()
+                .unwrap();
+            let process = olo_system::process::Id::now(child.id() as i32).hold().unwrap().unwrap();
+            if !process.ended_within(std::time::Duration::from_secs(75)).unwrap() {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the Google setup argument check timed out");
+            }
+            assert!(child.wait().unwrap().success());
+            return;
+        }
+        let args = claude_args("set up", &olo_protocol::ClaudeCode::default());
+        let grants: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--add-dir").map(|pair| pair[1].as_str()).collect();
+        assert_eq!(grants, ["/fixture/desktop/olo-screens", "/fixture/home/Downloads"]);
     }
 
     /// The task says where, who, what and how to finish; an account

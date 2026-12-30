@@ -8,16 +8,19 @@
 //! [`Pam::open_session`] to its drop, which closes what was opened.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, CString, c_char, c_int, c_void},
     path::Path,
+    rc::Rc,
 };
 
-use crate::PromptKind;
+use crate::{AnswerText, PromptKind};
 
 const PAM_SUCCESS: c_int = 0;
 const PAM_BUF_ERR: c_int = 5;
 const PAM_AUTH_ERR: c_int = 7;
 const PAM_MAXTRIES: c_int = 11;
+const PAM_NEW_AUTHTOK_REQD: c_int = 12;
 const PAM_CONV_ERR: c_int = 19;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
@@ -26,6 +29,7 @@ const PAM_TEXT_INFO: c_int = 4;
 const PAM_ESTABLISH_CRED: c_int = 0x0002;
 const PAM_DELETE_CRED: c_int = 0x0004;
 const PAM_REINITIALIZE_CRED: c_int = 0x0008;
+const PAM_CHANGE_EXPIRED_AUTHTOK: c_int = 0x0020;
 const PAM_TTY: c_int = 3;
 const PAM_RHOST: c_int = 4;
 const PAM_XDISPLAY: c_int = 11;
@@ -57,7 +61,7 @@ pub type Converse = Box<dyn FnMut(PromptKind, &str) -> Answer>;
 /// An answer to what PAM said.
 pub enum Answer {
     /// Typed (for a question), or nothing (words shown).
-    Said(Option<String>),
+    Said(Option<AnswerText>),
     /// Given up: the conversation fails.
     GiveUp,
 }
@@ -78,6 +82,7 @@ struct Lib {
     start_confdir: Option<StartConfdirFn>,
     authenticate: HandleFn,
     acct_mgmt: HandleFn,
+    chauthtok: Option<HandleFn>,
     setcred: HandleFn,
     open_session: HandleFn,
     close_session: HandleFn,
@@ -100,6 +105,7 @@ impl Lib {
                 start_confdir: get(b"pam_start_confdir\0").ok().map(|p| std::mem::transmute::<*const c_void, StartConfdirFn>(p)),
                 authenticate: std::mem::transmute::<*const c_void, HandleFn>(get(b"pam_authenticate\0")?),
                 acct_mgmt: std::mem::transmute::<*const c_void, HandleFn>(get(b"pam_acct_mgmt\0")?),
+                chauthtok: get(b"pam_chauthtok\0").ok().map(|p| std::mem::transmute::<*const c_void, HandleFn>(p)),
                 setcred: std::mem::transmute::<*const c_void, HandleFn>(get(b"pam_setcred\0")?),
                 open_session: std::mem::transmute::<*const c_void, HandleFn>(get(b"pam_open_session\0")?),
                 close_session: std::mem::transmute::<*const c_void, HandleFn>(get(b"pam_close_session\0")?),
@@ -117,6 +123,8 @@ impl Lib {
 /// The conversation's state, PAM's `appdata_ptr`.
 struct Talk {
     converse: Converse,
+    /// A hidden question was answered (the password's, or a code's).
+    hidden_answered: Rc<Cell<bool>>,
 }
 
 /// PAM frees the responses with free(), so they come from malloc.
@@ -133,10 +141,14 @@ unsafe extern "C" fn conversation(n: c_int, msgs: *mut *const PamMessage, resp: 
             return PAM_BUF_ERR;
         }
         for i in 0..n as usize {
-            // (Linux-PAM: an array of pointers to messages.)
-            let m = *msgs.add(i);
-            let text = if (*m).msg.is_null() { String::new() } else { CStr::from_ptr((*m).msg).to_string_lossy().into_owned() };
-            let kind = match (*m).msg_style {
+            // (Linux-PAM: an array of pointers to messages. A module may have
+            // left one out.)
+            let Some(m) = (*msgs.add(i)).as_ref() else {
+                free_responses(out, i);
+                return PAM_CONV_ERR;
+            };
+            let text = if m.msg.is_null() { String::new() } else { CStr::from_ptr(m.msg).to_string_lossy().into_owned() };
+            let kind = match m.msg_style {
                 PAM_PROMPT_ECHO_OFF => PromptKind::Secret,
                 PAM_PROMPT_ECHO_ON => PromptKind::Visible,
                 PAM_ERROR_MSG => PromptKind::Error,
@@ -145,11 +157,20 @@ unsafe extern "C" fn conversation(n: c_int, msgs: *mut *const PamMessage, resp: 
             };
             match (talk.converse)(kind, &text) {
                 Answer::Said(Some(answer)) => {
-                    let Ok(c) = CString::new(answer) else {
+                    if answer.0.contains('\0') {
                         free_responses(out, i);
                         return PAM_CONV_ERR;
-                    };
-                    (*out.add(i)).resp = libc::strdup(c.as_ptr());
+                    }
+                    // Copy directly into the response PAM owns.
+                    let given = libc::strndup(answer.0.as_ptr().cast(), answer.0.len());
+                    if given.is_null() {
+                        free_responses(out, i);
+                        return PAM_BUF_ERR;
+                    }
+                    (*out.add(i)).resp = given;
+                    if kind == PromptKind::Secret {
+                        talk.hidden_answered.set(true);
+                    }
                 }
                 Answer::Said(None) => {}
                 Answer::GiveUp => {
@@ -172,7 +193,7 @@ unsafe fn free_responses(out: *mut PamResponse, n: usize) {
             let r = (*out.add(k)).resp;
             if !r.is_null() {
                 // (A password: wiped first.)
-                libc::memset(r.cast(), 0, libc::strlen(r));
+                libc::explicit_bzero(r.cast(), libc::strlen(r));
                 libc::free(r.cast());
             }
         }
@@ -190,6 +211,7 @@ pub struct Pam {
     credentials: bool,
     session: bool,
     last: c_int,
+    hidden_answered: Rc<Cell<bool>>,
     /// The last authentication refused the answers ([`Pam::wrong_answer`]).
     wrong: bool,
 }
@@ -202,7 +224,8 @@ impl Pam {
         let lib = Lib::load()?;
         let bad = |_| "a name with a NUL in it".to_string();
         let (c_service, c_user) = (CString::new(service).map_err(bad)?, CString::new(user).map_err(bad)?);
-        let mut talk = Box::new(Talk { converse });
+        let hidden_answered = Rc::<Cell<bool>>::default();
+        let mut talk = Box::new(Talk { converse, hidden_answered: hidden_answered.clone() });
         let conv = Box::new(PamConv { conv: conversation, appdata_ptr: (&mut *talk as *mut Talk).cast() });
         let mut handle: *mut c_void = std::ptr::null_mut();
         // SAFETY: the strings live through the call (PAM copies them); the
@@ -220,7 +243,7 @@ impl Pam {
         if r != PAM_SUCCESS || handle.is_null() {
             return Err(format!("PAM couldn't start {service} ({r})"));
         }
-        Ok(Pam { lib, handle, _talk: talk, _conv: conv, credentials: false, session: false, last: PAM_SUCCESS, wrong: false })
+        Ok(Pam { lib, handle, _talk: talk, _conv: conv, credentials: false, session: false, last: PAM_SUCCESS, hidden_answered, wrong: false })
     }
 
     fn check(&mut self, r: c_int) -> Result<(), String> {
@@ -233,17 +256,31 @@ impl Pam {
         Err(if p.is_null() { format!("PAM error {r}") } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() })
     }
 
-    /// Ask whoever is logging in (the conversation), and whether their
-    /// account may log in now.
+    /// Check the answers and the account without changing a password.
     pub fn authenticate(&mut self) -> Result<(), String> {
+        self.authenticate_with_password_change(|| false)
+    }
+
+    /// If the account is valid but its password has expired, let PAM
+    /// change it while the person is still there to answer.
+    pub fn authenticate_with_password_change(&mut self, can_answer: impl FnOnce() -> bool) -> Result<(), String> {
+        self.hidden_answered.set(false);
         // SAFETY: our handle.
         let r = unsafe { (self.lib.authenticate)(self.handle, 0) };
-        self.wrong = matches!(r, PAM_AUTH_ERR | PAM_MAXTRIES);
+        self.wrong = matches!(r, PAM_AUTH_ERR | PAM_MAXTRIES) && self.hidden_answered.get();
         self.check(r)?;
         // (The account's check says PAM_AUTH_ERR too, pam_deny's for one,
         // about an account and not the answers: never a wrong answer.)
         // SAFETY: as above.
         let r = unsafe { (self.lib.acct_mgmt)(self.handle, 0) };
+        if r == PAM_NEW_AUTHTOK_REQD
+            && can_answer()
+            && let Some(change) = self.lib.chauthtok
+        {
+            // SAFETY: PAM keeps the same handle and conversation for the change.
+            let changed = unsafe { change(self.handle, PAM_CHANGE_EXPIRED_AUTHTOK) };
+            return self.check(changed);
+        }
         self.check(r)
     }
 
@@ -251,7 +288,9 @@ impl Pam {
     /// themselves (`PAM_AUTH_ERR` or `PAM_MAXTRIES` from the
     /// authentication: a wrong password), rather than on the account
     /// after a right one (expired, locked, out of hours, a new password
-    /// needed) or on PAM.
+    /// needed) or on PAM. A login that got no hidden answer had no password
+    /// to find wrong: a module can refuse what was typed for all to see (a
+    /// role), or refuse before it asks.
     pub fn wrong_answer(&self) -> bool {
         self.wrong
     }
@@ -349,7 +388,7 @@ impl Drop for Pam {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, path::PathBuf, rc::Rc};
+    use std::{cell::RefCell, rc::Rc};
 
     use super::*;
 
@@ -364,14 +403,14 @@ mod tests {
     /// and its environment read.
     #[test]
     fn a_conversation_through_private_services() {
-        let dir = PathBuf::from(format!("/var/tmp/olo-greet-pam-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = crate::test_dir::new("olo-greet-pam-");
+        let dir = scratch.path();
         let script = dir.join("check.sh");
         std::fs::write(&script, "#!/bin/sh\nread -r p\n[ \"$p\" = \"open sesame\" ]\n").unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(
             dir.join("login"),
-            format!("auth required pam_exec.so type=auth expose_authtok quiet {}\nauth required pam_permit.so\naccount required pam_permit.so\nsession required pam_permit.so\n", script.display()),
+            format!("auth required pam_exec.so type=auth expose_authtok quiet [{}]\nauth required pam_permit.so\naccount required pam_permit.so\nsession required pam_permit.so\n", script.to_string_lossy().replace(']', r"\]")),
         )
         .unwrap();
         std::fs::write(dir.join("deny"), "auth required pam_deny.so\naccount required pam_permit.so\n").unwrap();
@@ -380,7 +419,7 @@ mod tests {
             Box::new(move |kind, text: &str| {
                 asked.borrow_mut().push((kind, text.to_owned()));
                 match (kind, answer) {
-                    (PromptKind::Secret | PromptKind::Visible, Some(a)) => Answer::Said(Some(a.to_owned())),
+                    (PromptKind::Secret | PromptKind::Visible, Some(a)) => Answer::Said(Some(a.into())),
                     (PromptKind::Secret | PromptKind::Visible, None) => Answer::GiveUp,
                     _ => Answer::Said(None),
                 }
@@ -388,7 +427,7 @@ mod tests {
         };
         let user = me();
         // The right password: in, a session opened.
-        let mut p = Pam::start("login", &user, Some(&dir), with(Some("open sesame"), asked.clone())).unwrap();
+        let mut p = Pam::start("login", &user, Some(dir), with(Some("open sesame"), asked.clone())).unwrap();
         p.putenv("XDG_SESSION_TYPE", "wayland").unwrap();
         assert_eq!(p.authenticate(), Ok(()));
         assert!(asked.borrow().iter().any(|(k, _)| *k == PromptKind::Secret), "{:?}", asked.borrow());
@@ -396,12 +435,11 @@ mod tests {
         assert!(p.env().contains(&("XDG_SESSION_TYPE".into(), "wayland".into())));
         drop(p);
         // A wrong one, a refusing service, and giving up: not in.
-        let mut p = Pam::start("login", &user, Some(&dir), with(Some("open sesame!"), asked.clone())).unwrap();
+        let mut p = Pam::start("login", &user, Some(dir), with(Some("open sesame!"), asked.clone())).unwrap();
         assert!(p.authenticate().is_err());
-        let mut p = Pam::start("deny", &user, Some(&dir), with(Some("anything"), asked.clone())).unwrap();
+        let mut p = Pam::start("deny", &user, Some(dir), with(Some("anything"), asked.clone())).unwrap();
         assert!(p.authenticate().is_err());
-        let mut p = Pam::start("login", &user, Some(&dir), with(None, asked.clone())).unwrap();
+        let mut p = Pam::start("login", &user, Some(dir), with(None, asked.clone())).unwrap();
         assert!(p.authenticate().is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

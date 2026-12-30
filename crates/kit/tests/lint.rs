@@ -34,6 +34,8 @@
 
 #[path = "../../../tools/dev/test_dir.rs"]
 mod test_dir;
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod test_invocation;
 
 use olo_kit::{
     Child, Cx, Element, ParentElement as _, Styled as _, View, WindowOptions, div,
@@ -69,7 +71,7 @@ impl View for Linked {
         let written = self.kind == LinkKind::Web;
         let text = if written { self.target.to_owned() } else { "the notes".to_owned() };
         let link = WordsLink { range: 0..text.len(), target: self.target.into(), tip: self.target.into(), kind: self.kind, written };
-        let words = Words { text, links: vec![link], quiet: Vec::new() };
+        let words = Words { text, links: vec![link], quiet: Vec::new(), code: Vec::new() };
         self.link.update(cx, |link, cx| link.set(words, LinkLook { width: self.width, ..Default::default() }, cx));
         div().size_full().p(px(m::WINDOW_INSET)).child(div().w(px(self.width)).child(&self.link))
     }
@@ -361,8 +363,8 @@ fn ask<V: View, R: Send + 'static>(window: &olo_kit::WindowHandle<V>, f: impl Fn
 }
 
 /// The top two rows trade places while the display thread queues input.
-/// A busy looper tries to draw between messages. It must keep the old
-/// targets for that input, then draw even if more presses are coming.
+/// A draw between messages must wait for a second queued press. A
+/// wheel step arriving during that wait must let the rows move.
 #[test]
 fn queued_input_reaches_the_row_drawn_before_the_list_moves() {
     use olo_kit::{FileDropEvent, InteractiveElement as _, MouseButton, point, with_window_on};
@@ -394,8 +396,13 @@ fn queued_input_reaches_the_row_drawn_before_the_list_moves() {
     let window = olo_kit::open_window(WindowOptions::new("Projects", 160.0, 120.0), |_| Rows(["Amber", "Blue"]));
     let at = point(px(12.0), px(12.0));
     let queued = |rx: mpsc::Receiver<()>| rx.recv_timeout(GUARD).expect("input queued");
-    let mut results = Vec::new();
-    for event in ["press", "release", "wheel", "drop"] {
+    #[derive(Clone, Copy)]
+    enum Next {
+        PressAfterRetry,
+        QueuedPress,
+        QueuedWheel,
+    }
+    let run = |event: &'static str, follow: Next| {
         ask(&window, |rows, cx| {
             rows.0 = ["Amber", "Blue"];
             cx.invalidate();
@@ -419,17 +426,37 @@ fn queued_input_reaches_the_row_drawn_before_the_list_moves() {
             cx.looper().defer(move |looper| {
                 with_window_on(looper, next.id(), |cx| {
                     let _ = cx.flush_now();
-                    // Try again after the first input with a second already queued.
-                    next.with(|cx| { let _ = cx.flush_now(); });
-                    queued(cx.headless_button(at, MouseButton::Right, true));
-                    next.with(move |cx| tx.send(std::mem::take(cx.window_state::<Log>())).unwrap());
-                }).expect("the list is open");
+                    // The retry runs after the first input, before the second.
+                    // Only a press already waiting at the retry should delay it.
+                    let report = next.clone();
+                    next.with(move |cx| {
+                        let _ = cx.flush_now();
+                        if matches!(follow, Next::PressAfterRetry) {
+                            queued(cx.headless_button(at, MouseButton::Right, true));
+                        }
+                        report.with(move |cx| {
+                            cx.flush_then(move |cx| tx.send(std::mem::take(cx.window_state::<Log>())).unwrap());
+                        });
+                    });
+                    match follow {
+                        Next::PressAfterRetry => {}
+                        Next::QueuedPress => queued(cx.headless_button(at, MouseButton::Right, true)),
+                        Next::QueuedWheel => queued(cx.headless_wheel(at, point(px(0.), px(4.)))),
+                    }
+                })
+                .expect("the list is open");
             });
         });
-        results.push((event, rx.recv_timeout(GUARD).expect("the window took both inputs")));
-    }
+        (event, rx.recv_timeout(GUARD).expect("the window took both inputs and drew"))
+    };
+    let inputs = ["press", "release", "wheel", "drop"];
+    let results = inputs.map(|event| run(event, Next::PressAfterRetry));
+    let presses = inputs.map(|event| run(event, Next::QueuedPress));
+    let wheels = inputs.map(|event| run(event, Next::QueuedWheel));
     window.close();
     assert!(results.iter().all(|(_, log)| log.as_slice() == ["Amber", "draw", "next press"]), "{results:?}");
+    assert!(presses.iter().all(|(_, log)| log.as_slice() == ["Amber", "next press", "draw"]), "{presses:?}");
+    assert!(wheels.iter().all(|(_, log)| log.as_slice() == ["Amber", "draw", "Blue"]), "{wheels:?}");
 }
 
 /// `Due` wakes its view once, at the time set; set to the same time
@@ -1463,6 +1490,27 @@ impl View for Month {
     }
 }
 
+// Open the first window in a fresh program. Earlier windows in this
+// suite can initialize the palette before the test chooses a language.
+#[test]
+fn the_first_lint_window_uses_its_chosen_language() {
+    use olo_kit::{lint, review, words};
+    if lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+        child.env("OLO_LANGUAGE", "fr");
+    })
+    .is_some()
+    {
+        return;
+    }
+    let _lint = Lint::new();
+    assert_eq!(words::current().code, "fr");
+    words::set("de");
+    let window = olo_kit::open_window(WindowOptions::new("Month", 520., 320.), |_| Month);
+    let text = lint::drawn(&window, review::drawn_text);
+    window.close();
+    assert!(text.iter().any(|line| line.label == "Heute"), "the first window drew {text:?}");
+}
+
 #[test]
 fn ui_lint_a_month_and_its_arrows_are_clean() {
     use olo_kit::widgets::month;
@@ -1545,7 +1593,7 @@ fn ui_lint_a_tab_views_pages_keep_one_height_and_show_one() {
     assert!(heights[0] > 120.0, "as tall as the tall page: {heights:?}");
 }
 
-/// A text field with the keyboard and a segmented control beside it.
+/// A text field with the keyboard and four ways to change the view.
 struct Segments {
     field: Child<TextField>,
     chosen: usize,
@@ -1560,11 +1608,18 @@ impl View for Segments {
     }
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+        use olo_kit::widgets::{Glyph, GlyphButton};
         let chosen = cx.messenger();
         let segments = olo_kit::widgets::SegmentedControl::new("views", ["Sessions", "Activity"], self.chosen).on_choose(move |i, _| {
             chosen.send(*i);
         });
-        div().size_full().p(px(m::WINDOW_INSET)).flex().flex_col().gap(px(m::SPACING)).child(segments).child(TextControl::new(cx, &self.field).label("Name:").divider(60.0))
+        let buttons = div()
+            .flex()
+            .gap(px(m::SPACING))
+            .child(Button::new("Reset").on_click(cx.msg(0)))
+            .child(CheckBox::new("Show Activity", self.chosen == 1).on_toggle(cx.msg_with(|on: &bool| usize::from(*on))))
+            .child(GlyphButton::new("Close", Glyph::Close).on_click(cx.msg(0)));
+        div().size_full().p(px(m::WINDOW_INSET)).flex().flex_col().gap(px(m::SPACING)).child(segments).child(TextControl::new(cx, &self.field).label("Name:").divider(60.0)).child(buttons)
     }
 }
 
@@ -1577,20 +1632,25 @@ fn ui_lint_a_segment_clicked_leaves_the_keyboard_where_it_was() {
     let window = olo_kit::open_window(WindowOptions::new("Segments", 360.0, 160.0), |cx| Segments { field: text_field(cx, |f| f), chosen: 0 });
     ask(&window, |v, cx| v.field.focus(cx));
     assert!(ask(&window, |v, cx| v.field.is_focused(cx)), "the field has the keyboard to begin with");
-    // (The second segment: right of the control's middle.)
-    let at = ask(&window, |_, cx| {
-        let c = cx
-            .agent_nodes()
-            .into_iter()
-            .find(|n| n.role == "Segment" && n.name.as_ref().is_some_and(|s| s.as_ref() == olo_kit::words::tr("Activity")))
-            .map(|n| n.bounds)
-            .expect("the Activity segment");
-        olo_kit::point(c.origin.x + c.size.width / 2.0, c.origin.y + c.size.height / 2.0)
-    });
-    ask(&window, move |_, cx| cx.headless_click(at));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert_eq!(ask(&window, |v, _| v.chosen), 1, "the segment is chosen");
-    assert!(ask(&window, |v, cx| v.field.is_focused(cx)), "and the field keeps the keyboard");
+    for (role, label, chosen) in [("Segment", "Activity", 1), ("Button", "Reset", 0), ("CheckBox", "Show Activity", 1), ("Button", "Close", 0)] {
+        let at = ask(&window, move |_, cx| {
+            cx.agent_nodes()
+                .into_iter()
+                .find(|n| n.role == role && n.name.as_ref().is_some_and(|s| s.as_ref() == olo_kit::words::tr(label)))
+                .unwrap_or_else(|| panic!("missing {role} {label}"))
+                .bounds
+                .center()
+        });
+        ask(&window, move |_, cx| cx.headless_click(at)).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display didn't queue the click");
+        assert_eq!(ask(&window, |v, _| v.chosen), chosen, "{role} click");
+        assert!(ask(&window, |v, cx| v.field.is_focused(cx)), "{role} {label} took the keyboard");
+    }
+    // Include both the key name and the character a real press types.
+    ask(&window, |_, cx| cx.headless_key("space-> ")).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display didn't queue Space");
+    assert_eq!(ask(&window, |v, cx| v.field.read(cx).text().to_owned()), " ");
+    // Clicking the window's inset still ends the edit.
+    ask(&window, |_, cx| cx.headless_click(olo_kit::point(px(5.), px(5.)))).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display didn't queue the page click");
+    assert!(!ask(&window, |v, cx| v.field.is_focused(cx)), "the page left the field focused");
     window.close();
 }
 
@@ -1633,16 +1693,16 @@ fn a_disabled_search_field_is_not_enabled_to_agents() {
 /// say their titles (Astra's and Neon's reviews, 2026-11-28: the frame
 /// kept the old titles, and the old Edit opened the new View by its
 /// place).
-struct Retitled {
-    edit: bool,
-}
+struct Retitled(&'static [&'static str]);
 
 impl View for Retitled {
     type Message = ();
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
         use olo_kit::{Menu, menu::MenuBar, widgets::StringView};
-        let bar = MenuBar::of(self, cx, |v: &mut Retitled, _| vec![Menu::new("File").item("Close", "close"), Menu::new(if v.edit { "Edit" } else { "View" }).item("Copy", "copy")]);
+        let bar = MenuBar::of(self, cx, |v: &mut Retitled, _| {
+            v.0.iter().map(|&title| if title == "File" { Menu::new(title).item("Close", "close") } else { Menu::new(title).item("Copy", "copy") }).collect()
+        });
         div().size_full().flex().flex_col().child(bar).child(div().flex().flex_col().p(px(m::WINDOW_INSET)).children((1..=90).map(|i| StringView::new(format!("Line {i}")))))
     }
 }
@@ -1652,16 +1712,16 @@ fn a_pinned_bar_says_its_menus_titles_as_they_change() {
     let mut lint = Lint::new();
     let options = WindowOptions::new("Retitled", 300.0, 200.0).fits_content();
     let titles = |nodes: &[olo_kit_base::commands::UiNode]| nodes.iter().filter(|n| n.role == "MenuBarItem").filter_map(|n| n.name.clone()).collect::<Vec<_>>();
-    let before = lint.tree_after(&options, |_| Retitled { edit: true }, |_, _| {});
+    let before = lint.tree_after(&options, |_| Retitled(&["File", "Edit"]), |_, _| {});
     // (In the language the lint runs in, `OLO_LANGUAGE`: Astra's review,
     // 2026-11-29, in French "Fichier" and "Édition".)
     let tr = |t: &'static str| olo_kit::words::tr(t).to_owned();
     assert_eq!(titles(&before), [tr("File"), tr("Edit")], "pinned, as it opens");
     let after = lint.tree_after(
         &options,
-        |_| Retitled { edit: true },
+        |_| Retitled(&["File", "Edit"]),
         |v, cx| {
-            v.edit = false;
+            v.0 = &["File", "View"];
             cx.invalidate();
         },
     );
@@ -1679,12 +1739,12 @@ fn a_pinned_bar_says_its_menus_said_as_theyre_used() {
     let tr = |t: &'static str| olo_kit::words::tr(t).to_owned();
     let after = lint.tree_after(
         &options,
-        |_| Retitled { edit: true },
+        |_| Retitled(&["File", "Edit"]),
         |v, cx| {
             // (Said otherwise, the body not run again: a key looked up
             // afterwards, the view not in use, asks for the menus as they
             // are.)
-            v.edit = false;
+            v.0 = &["File", "View"];
             let window = cx.window_id();
             cx.looper().handle().post(move |looper| {
                 olo_kit::with_window_on(looper, window, |cx| {
@@ -1695,6 +1755,37 @@ fn a_pinned_bar_says_its_menus_said_as_theyre_used() {
         },
     );
     assert_eq!(titles(&after), [tr("File"), tr("View")], "drawn as said");
+}
+
+/// A menu refresh on the press used to open whichever menu took
+/// Edit's place, even if Edit had moved or disappeared.
+#[test]
+fn a_pinned_bar_opens_only_the_title_pressed_across_a_refresh() {
+    use olo_kit::{lint, menu, words::tr};
+    let _lint = Lint::new();
+    let open = |titles: &'static [&'static str]| olo_kit::open_window(WindowOptions::new("Retitled", 420., 200.).fits_content(), move |_| Retitled(titles));
+    let press = |now: &'static [&'static str]| {
+        let window = open(&["File", "Edit"]);
+        let at = lint::drawn(&window, |cx| {
+            cx.agent_nodes().into_iter().find(|n| n.role == "MenuBarItem" && n.name.as_ref().is_some_and(|s| s.as_ref() == tr("Edit"))).expect("Edit is visible").bounds.center()
+        });
+        ask(&window, move |v, cx| {
+            v.0 = now;
+            cx.headless_click(at)
+        })
+        .recv_timeout(lint::DRAWN_GUARD)
+        .expect("the display queued the click");
+        let titles = lint::drawn(&window, |cx| menu::open_menus(cx).into_iter().map(|m| m.title.to_string()).collect::<Vec<_>>());
+        window.close();
+        titles
+    };
+    assert_eq!(press(&["Edit", "View"]), [tr("Edit")]);
+    assert!(press(&["File", "View"]).is_empty());
+    assert!(press(&["Edit", "Edit"]).is_empty());
+    let window = open(&["File", "Edit", "Edit"]);
+    let opened = lint::drawn(&window, |cx| menu::open_bar_menu_titled(cx, tr("Edit")));
+    window.close();
+    assert!(!opened, "a name alone does not identify one of two Edit menus");
 }
 
 /// What has the keyboard in [`Asked`], looking the chords pressed in it
@@ -2075,10 +2166,12 @@ fn settings_asked_for_by_command_are_the_asking_windows_own() {
     assert!(taken, "F6, bound to Settings, opens them");
 }
 
-/// A tab view turned off, three tabs, the second showing.
-struct TabsOff;
+/// Choosing either of the other tabs closes the test window.
+struct ClosingTabs {
+    enabled: bool,
+}
 
-impl View for TabsOff {
+impl View for ClosingTabs {
     type Message = ();
 
     fn body(&mut self, _: &mut Cx<Self>) -> Element {
@@ -2088,8 +2181,9 @@ impl View for TabsOff {
         };
         let tabs: std::rc::Rc<[olo_kit::SharedString]> = std::rc::Rc::from(vec!["General".into(), "Files".into(), "Updates".into()]);
         div().size_full().p(px(m::WINDOW_INSET)).child(
-            TabView::new("off", tabs, 1)
-                .enabled(false)
+            TabView::new("closing", tabs, 1)
+                .enabled(self.enabled)
+                .on_select(|_, cx| cx.close_window())
                 .pages([StringView::new("In general").into_element(), StringView::new("The files").into_element(), StringView::new("The updates").into_element()])
                 .grows(),
         )
@@ -2102,12 +2196,77 @@ impl View for TabsOff {
 #[test]
 fn a_tab_view_turned_off_is_looked_at_as_it_shows() {
     let mut lint = Lint::new();
-    let trees = lint.trees(&WindowOptions::new("Tabs off", 320.0, 160.0), |_| TabsOff);
+    let trees = lint.trees(&WindowOptions::new("Tabs off", 320.0, 160.0), |_| ClosingTabs { enabled: false });
     let pages: Vec<Option<String>> = trees.iter().map(|(tab, _)| tab.clone()).collect();
     assert_eq!(pages, [Some(olo_kit::words::tr("Files").to_owned())], "only the page it shows");
     // (Not one of its tabs clicked, and so none waited for: counted, not
     // timed, which a busy machine failed: Astra's review, 2026-11-29.)
     assert_eq!(lint.tabs_clicked(), 0, "no tab that can't be chosen is clicked");
+}
+
+#[test]
+fn a_closed_window_ends_the_tab_walk() {
+    let mut lint = Lint::new();
+    let trees = lint.trees(&WindowOptions::new("Closing", 320.0, 160.0), |_| ClosingTabs { enabled: true });
+    assert_eq!(trees.len(), 1, "only the first page was shown");
+    assert_eq!(lint.tabs_clicked(), 1, "the lint tried to click another tab after the window closed");
+}
+
+#[test]
+fn ui_lint_follows_the_tabs_when_an_earlier_page_moves_the_bar() {
+    use olo_kit::{
+        InteractiveElement as _, MouseButton, lint,
+        widgets::{StringView, TabView},
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Moving {
+        page: usize,
+        visits: Arc<Mutex<Vec<usize>>>,
+    }
+    impl View for Moving {
+        type Message = usize;
+        fn message(&mut self, page: usize, cx: &mut Cx<Self>) {
+            self.page = page;
+            self.visits.lock().unwrap().push(page);
+            cx.invalidate();
+        }
+        fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+            // A notice takes the bar's old place. A click there closes
+            // this window so a misplaced click fails without a long wait.
+            let notice = (self.page != 0).then(|| {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(px(44.0 * self.page as f32))
+                    .px(px(m::WINDOW_INSET))
+                    .pt(px(m::WINDOW_INSET))
+                    .child(StringView::new("Dismiss"))
+                    .on_mouse_down(MouseButton::Left, |_, cx| cx.close_window())
+            });
+            let labels: Vec<olo_kit::SharedString> = ["General", "Files", "Files"].into_iter().map(Into::into).collect();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(notice)
+                .child(div().flex_1().min_h_0().child(TabView::new("moving", labels, self.page).on_select(cx.msg_with(|i: &usize| *i)).child(StringView::new(format!("Page {}", self.page)))))
+        }
+    }
+    let mut lint = Lint::new();
+    let options = WindowOptions::new("Moving", 380.0, 180.0);
+    let visits = Arc::new(Mutex::new(Vec::new()));
+    let seen = visits.clone();
+    let found = lint.window(&options, move |_| Moving { visits: seen.clone(), ..Default::default() });
+    assert_clean("the moving tab bar", &found);
+    assert_eq!(*visits.lock().unwrap(), [1, 2, 0].repeat(lint::looks().len() * lint::SCALES.len()));
+    let pages = lint.trees(&options, |_| Moving::default());
+    assert_eq!(pages.len(), 3);
+    for (i, (_, nodes)) in pages.iter().enumerate() {
+        let page = format!("Page {i}");
+        assert!(nodes.iter().any(|n| n.name.as_deref() == Some(page.as_str())), "{i}: {nodes:?}");
+    }
 }
 
 /// Actions as text buttons and a row of glyph buttons, under a box, in a
@@ -2198,14 +2357,8 @@ fn ui_lint_a_wrapped_check_box_keeps_to_its_column_and_takes_a_click_on_its_word
     assert_clean("a wrapped check box", &lint.window(&options, |_| Wrapped { on: false }));
     let window = olo_kit::open_window(options, |_| Wrapped { on: false });
     let read = |window: &olo_kit::WindowHandle<Wrapped>| {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let found = olo_kit::lint::nodes(window).into_iter().find(|n| n.role == "CheckBox" && n.name.as_deref() == Some(SENTENCE));
-            if found.is_some() || std::time::Instant::now() > until {
-                break found.expect("the wrapped box is in the window's tree, named by its words");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        olo_kit::lint::drawn(window, |_| ());
+        olo_kit::lint::nodes(window).into_iter().find(|n| n.role == "CheckBox" && n.name.as_deref() == Some(SENTENCE)).expect("the wrapped box is in the window's tree, named by its words")
     };
     let mark = read(&window);
     assert!(mark.width <= 150.5, "it ran out of its column: {} wide", mark.width);
@@ -2213,12 +2366,8 @@ fn ui_lint_a_wrapped_check_box_keeps_to_its_column_and_takes_a_click_on_its_word
     assert_eq!(mark.checked, Some(false));
     // (Its last line's first word, well clear of its mark.)
     let at = point(px(mark.x + m::MARK_SIZE + m::MARK_GAP + 6.0), px(mark.y + mark.height - m::CONTROL_HEIGHT / 2.0));
-    window.update(move |_, cx| cx.headless_click(at));
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while read(&window).checked != Some(true) {
-        assert!(std::time::Instant::now() < until, "a click on its words didn't check it");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    ask(&window, move |_, cx| cx.headless_click(at)).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display didn't queue the click on the check box");
+    assert_eq!(read(&window).checked, Some(true), "a click on its words didn't check it");
     window.close();
 }
 
@@ -2672,6 +2821,79 @@ fn ui_lint_a_line_under_its_page_is_found() {
     assert!(over(OUT_OF_ITS_BOX), "{found:#?}");
 }
 
+struct CollapsedPage;
+
+impl View for CollapsedPage {
+    type Message = ();
+
+    fn body(&mut self, _: &mut Cx<Self>) -> Element {
+        use olo_kit::widgets::{StringView, TabView};
+        let tabs: Vec<olo_kit::SharedString> = vec!["Screens".into()];
+        let page = div().flex().flex_col().child(StringView::new(UNDER_THE_PAGE)).child(StringView::new(WRAPPED_UNDER_IT).wrap(true));
+        div().size_full().child(div().relative().h(px(34.0)).overflow_hidden().child(TabView::new("pages", tabs, 0).child(page)))
+    }
+}
+
+/// The tabs take 22 points. The 12 remaining points cannot show even the first line.
+#[test]
+fn ui_lint_a_collapsed_page_with_no_visible_rows() {
+    let mut lint = Lint::new();
+    let options = WindowOptions::new("Screens", 360.0, 220.0);
+    let trees = lint.trees(&options, |_| CollapsedPage);
+    let found = lint.window(&options, |_| CollapsedPage);
+    for line in [UNDER_THE_PAGE, WRAPPED_UNDER_IT] {
+        assert!(trees[0].1.iter().any(|n| n.name.as_deref() == Some(line) && n.offscreen), "{trees:#?}");
+        for &scale in olo_kit::lint::SCALES {
+            assert!(found.iter().any(|f| f.scale == scale && f.kind == "overflow" && f.text.contains(line)), "{line} at {scale}×: {found:#?}");
+        }
+    }
+}
+
+struct GrowingBanner;
+
+impl View for GrowingBanner {
+    type Message = ();
+
+    fn body(&mut self, _: &mut Cx<Self>) -> Element {
+        use olo_kit::{Bounds, agent, canvas, point, size};
+        div().size_full().child(
+            canvas(|g, _| {
+                let rect = Bounds { origin: point(px(10.0), px(30.0)), size: size(px(60.0), px(20.0)) };
+                agent::record(g, agent::Node::button("Open", rect));
+            })
+            .size_full(),
+        )
+    }
+}
+
+/// The display can answer a resize before the window commits the new drawing.
+#[test]
+fn ui_lint_a_banner_action_waits_for_the_new_window_size() {
+    use olo_kit::{LayerShellLayer, agent, lint, size};
+    let _lint = Lint::new();
+    let options = WindowOptions::new("Notifications", 172.0, 1.0).layer("notifications", LayerShellLayer::Top, (false, true, false, true)).no_panel();
+    let window = olo_kit::open_window(options, |_| GrowingBanner);
+    let (pending, small) = lint::drawn(&window, |cx| {
+        cx.resize_window(size(px(172.0), px(100.0)));
+        let answer = (cx.resize_pending(), agent::tree(cx));
+        cx.hold_commit(lint::DRAWN_GUARD);
+        answer
+    });
+    lint::until_drawn(&window, "the banner's new size", |_, cx| !cx.resize_pending());
+    let held = lint::drawn(&window, |cx| {
+        let targets = agent::tree(cx).pickable();
+        cx.release_commit();
+        targets
+    });
+    lint::settle(&window);
+    let large = lint::drawn(&window, agent::tree);
+    window.close();
+    assert!(pending && small.height == 1, "{small:#?}");
+    assert!(small.nodes.iter().any(|n| n.role == "Button" && n.offscreen), "{small:#?}");
+    assert!(held.nodes.is_empty(), "{held:#?}");
+    assert!(large.nodes.iter().any(|n| n.role == "Button" && n.clickable && !n.offscreen), "{large:#?}");
+}
+
 /// A row as wide as `width`, a line as wide as its words at its end.
 struct HungOff {
     width: f32,
@@ -2801,19 +3023,13 @@ impl View for TakesFiles {
 /// own: that folder, there, where the test goes on; none here, once that run has passed (the
 /// folder removed).
 fn in_a_home_of_its_own(name: &str) -> Option<std::path::PathBuf> {
-    const CHILD_HOME: &str = "OLO_KIT_TEST_HOME";
-    if let Some(home) = std::env::var_os(CHILD_HOME) {
-        return Some(home.into());
+    let invocation = test_invocation::Invocation { marker: "OLO_KIT_TEST_HOME", test: name, args: &[name, "--exact", "--nocapture", "--test-threads", "1"] };
+    if invocation.is_child() {
+        return Some(std::env::var_os("HOME").unwrap().into());
     }
     let scratch = test_dir::new("kit-");
     let home = scratch.path();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture", "--test-threads", "1"])
-        .env(CHILD_HOME, home)
-        .env("HOME", home)
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .output()
-        .unwrap();
+    let out = invocation.prepare(&mut std::process::Command::new(std::env::current_exe().unwrap())).env("HOME", home).env("XDG_CACHE_HOME", home.join("cache")).output().unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && said.contains("1 passed"), "{name}, in a home of its own:\n{said}");
     None
@@ -3052,6 +3268,46 @@ fn ui_lint_a_list_replaced_under_a_held_button_takes_nothing_from_it() {
     let asked = ask(&window, |v, _| v.asked.borrow().clone());
     window.close();
     assert_eq!(asked, [], "opened and dragged out of a list of one row");
+}
+
+/// (Faults: two quick presses either side of a row's edge opened the second
+/// row, on the press; so did a second press let go on another row. A press
+/// with ⌘ on a row, which chooses it, was the first of two; so was one on a
+/// row replaced since, and the new one there opened.)
+#[test]
+fn ui_lint_a_double_click_opens_the_row_it_was_whole_on() {
+    use olo_kit::{Modifiers, MouseButton, point};
+    let _lint = Lint::new();
+    let window = olo_kit::open_window(WindowOptions::new("Opened", 400.0, 200.0), |_| Replaced { list: olo_kit::widgets::ListModel::new(false), small: false, asked: Default::default() });
+    let nodes = || olo_kit::lint::drawn(&window, |cx| olo_kit::agent::tree(cx).nodes);
+    let rows = nodes().into_iter().filter(|n| n.role == "Row").collect::<Vec<_>>();
+    // Either side of the edge between the first two rows.
+    let (x, edge) = (px(rows[0].x + 60.0), rows[1].y);
+    let (first, second) = (point(x, px(edge - 1.0)), point(x, px(edge + 1.0)));
+    let mut opened = Vec::new();
+    let mut clicked = |[press, release, again, last]: [_; 4], held: Modifiers, replaced: bool| {
+        for (at, down, held, clicks) in [(press, true, held, 1), (release, false, held, 1), (again, true, Modifiers::default(), 2), (last, false, Modifiers::default(), 2)] {
+            if replaced && clicks == 2 && down {
+                ask(&window, |v, _| v.list.let_go());
+            }
+            ask(&window, move |_, cx| cx.headless_clicks(at, MouseButton::Left, down, held, clicks)).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display thread takes it");
+            // (What the window was told for it comes before this.)
+            nodes();
+        }
+        opened.push(ask(&window, |v, _| std::mem::take(&mut *v.asked.borrow_mut())));
+    };
+    for presses in [[first, first, second, second], [first, first, first, second], [first; 4], [second; 4]] {
+        clicked(presses, Modifiers::default(), false);
+    }
+    clicked([first; 4], Modifiers { control: true, ..Default::default() }, false);
+    clicked([first; 4], Modifiers::default(), true);
+    clicked([second; 4], Modifiers::default(), false);
+    ask(&window, |_, cx| cx.headless_key("enter")).recv_timeout(olo_kit::lint::DRAWN_GUARD).expect("the display thread takes it");
+    nodes();
+    opened.push(ask(&window, |v, _| std::mem::take(&mut *v.asked.borrow_mut())));
+    window.close();
+    let whole = |row| vec![("open", row)];
+    assert_eq!(opened, [vec![], vec![], whole(0), whole(1), vec![], vec![], whole(1), whole(1)]);
 }
 
 /// A table whose two narrow columns are as wide as their titles (`Column::fits_title`),

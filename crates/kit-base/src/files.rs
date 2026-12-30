@@ -10,6 +10,20 @@ pub fn display_basename(name: &OsStr) -> String {
     if shown.contains(['\r', '\n']) { shown.replace("\r\n", " ").replace(['\r', '\n'], " ") } else { shown.into_owned() }
 }
 
+/// Drop the system number at the end of an error before putting the
+/// reason into a translated sentence. The same words in a file name
+/// inside the message stay as they are.
+pub fn system_reason(message: &str) -> &str {
+    if let Some((words, number)) = message.strip_suffix(')').and_then(|s| s.rsplit_once(" (os error "))
+        && !words.is_empty()
+        && number.parse::<i32>().is_ok()
+    {
+        words
+    } else {
+        message
+    }
+}
+
 /// Where a save puts a file: a draft written beside its name, then put
 /// under it by one of the roads the module describes.
 pub mod entry;
@@ -381,23 +395,45 @@ pub fn entry(path: &Path) -> std::io::Result<Entry> {
     }
 }
 
+/// The unit on a size in a window. The source decides how many bytes
+/// it means. Files count 1024 bytes per KB, Kache counts 1000.
+#[derive(Clone, Copy)]
+pub enum SizeUnit {
+    Kilobyte,
+    Megabyte,
+    Gigabyte,
+    Terabyte,
+}
+
+impl SizeUnit {
+    /// A figure and its unit, both in the window's language.
+    pub fn format(self, amount: f64, places: usize) -> String {
+        let figure = crate::numbers::fixed(amount, places);
+        match self {
+            Self::Kilobyte => crate::tr!("{} KB", figure),
+            Self::Megabyte => crate::tr!("{} MB", figure),
+            Self::Gigabyte => crate::tr!("{} GB", figure),
+            Self::Terabyte => crate::tr!("{} TB", figure),
+        }
+    }
+}
+
 /// Both figures in a transfer use the total's unit, even when the
 /// first is too small to reach it on its own.
 pub fn format_progress(done: u64, total: u64) -> String {
     let Some((scale, unit)) = size_unit(total) else {
         return crate::tr!("{} of {}", crate::numbers::integer(done), byte_count(total));
     };
-    let figure = |n: u64| {
-        let v = n as f64 / scale as f64;
-        crate::numbers::fixed(v, usize::from(v < 10.0))
-    };
-    crate::tr!("{} of {}", figure(done), format!("{} {unit}", figure(total)))
+    let done = done as f64 / scale as f64;
+    let total = total as f64 / scale as f64;
+    crate::tr!("{} of {}", crate::numbers::fixed(done, usize::from(done < 10.0)), unit.format(total, usize::from(total < 10.0)))
 }
 
-fn size_unit(n: u64) -> Option<(u64, &'static str)> {
+fn size_unit(n: u64) -> Option<(u64, SizeUnit)> {
+    use SizeUnit::*;
     // At 1023.5 of the smaller unit the displayed count rounds to
     // 1024. Promote it then. Bytes are exact, so keep all 1023 of them.
-    [(1 << 40, "TB"), (1 << 30, "GB"), (1 << 20, "MB"), (1 << 10, "KB")].into_iter().find(|&(scale, _)| n >= scale - scale / 2048)
+    [(1 << 40, Terabyte), (1 << 30, Gigabyte), (1 << 20, Megabyte), (1 << 10, Kilobyte)].into_iter().find(|&(scale, _)| n >= scale - scale / 2048)
 }
 
 /// An exact size, even when shown alongside a rounded one in Get Info.
@@ -408,7 +444,13 @@ pub fn byte_count(n: u64) -> String {
 pub fn format_size(n: u64) -> String {
     let Some((scale, unit)) = size_unit(n) else { return byte_count(n) };
     let v = n as f64 / scale as f64;
-    format!("{} {unit}", crate::numbers::fixed(v, usize::from(v < 100.0)))
+    unit.format(v, usize::from(v < 100.0))
+}
+
+/// A transfer rate in bytes per second. A small positive sample reads
+/// as less than a kilobyte even when it is a fraction of one byte.
+pub fn format_rate(bytes_per_second: f64) -> String {
+    if bytes_per_second < 1024.0 { crate::tr!("{} KB/s", if bytes_per_second > 0.0 { "<1" } else { "0" }) } else { crate::tr!("{}/s", format_size(bytes_per_second as u64)) }
 }
 
 /// Include this in a cached row that shows a file date. The clock
@@ -452,6 +494,12 @@ mod tests {
                 assert_eq!([0, 1, 2, 5].map(format_size), [zero, one, two, five]);
             }
             assert_eq!(format_progress(1, 2), "1 / 2バイト");
+            crate::words::set("fr");
+            assert_eq!(format_size(1_048_064), "1,0 Mo");
+            assert_eq!(format_progress(1 << 29, 1 << 30), "0,5 sur 1,0 Go");
+            crate::words::set("ru");
+            assert_eq!(format_size(1 << 40), "1,0 ТБ");
+            assert_eq!(format_progress(1536, 10240), "1,5 из 10 КБ");
             crate::words::set("en");
             assert_eq!(format_size(1023), "1,023 bytes");
             assert_eq!(format_size(1_048_063), "1,023 KB");
@@ -510,6 +558,58 @@ mod tests {
     }
 
     #[test]
+    fn file_uri_lists_skip_bad_entries_and_keep_exact_filename_bytes() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+
+        let list = concat!(
+            "# Files\r\n\r\nfile:///a%20b\r\n",
+            "file:///bad%ZZ\r\nfile:///bad%2g\r\nfile:///bad%+1\r\nfile:///bad%\r\nfile:///bad%a\r\n",
+            "file:///bad%00name\r\nfile:///bad\0name\r\nfile:///bad?query\r\nfile:///bad#fragment\r\n",
+            "file://example.invalid/away\r\nfile://LOCALHOST./%ff%3F%23%25+%2500\r\n",
+        );
+        let raw = PathBuf::from(OsStr::from_bytes(b"/\xff?#%+%00"));
+        assert_eq!(super::uri_list_paths(list), [PathBuf::from("/a b"), raw.clone()]);
+        assert_eq!(super::uri_list_paths(&super::file_uri(&raw)), [raw]);
+    }
+
+    #[test]
+    fn file_uri_lists_and_pasted_uris_keep_the_whole_name() {
+        use std::path::PathBuf;
+
+        let entries = [("FILE:///a", "/a"), ("file:/b", "/b"), ("FiLe://localhost/c%20 ", "/c  "), ("file:///d \t", "/d \t")];
+        let list = entries.map(|(uri, _)| uri).join("\r\n");
+        assert_eq!(super::uri_list_paths(&list), entries.map(|(_, path)| PathBuf::from(path)));
+        for (uri, path) in entries {
+            assert_eq!(super::written_path(&format!("{uri}\r\n")), Some((path.to_owned(), PathBuf::from(path))));
+        }
+    }
+
+    #[test]
+    fn copying_a_file_keeps_trailing_spaces_in_its_name() {
+        let (paths, cut) = crate::clipboard::copied_files("x-special/gnome-copied-files", b"cut\nfile:///Draft \r\n").unwrap();
+        assert!(cut);
+        assert_eq!(paths, [std::path::PathBuf::from("/Draft ")]);
+    }
+
+    #[test]
+    fn remote_file_uri_lists_require_escaped_names() {
+        for root in ["rex://local", "armada://kim/~"] {
+            let list = format!("{root}/%\n{root}/%+1\n{root}/%x0\n{root}/a%00\n{root}/a#b\n{root}/a?b\n{root}/a%3Fb%23c%25");
+            assert_eq!(super::uri_list_paths(&list), [std::path::PathBuf::from(format!("{root}/a%3Fb%23c%25"))]);
+            assert_eq!(super::uri_list_paths(&format!("{root}/draft \r\n")), [std::path::PathBuf::from(format!("{root}/draft%20"))]);
+        }
+    }
+
+    #[test]
+    fn remote_file_uri_lists_skip_invalid_utf8_in_hosts_and_paths() {
+        for (scheme, root) in [("rex", "local"), ("armada", "kim/~")] {
+            let valid = format!("{scheme}://{root}/%C3%A9%EF%BF%BD");
+            let list = format!("{scheme}://bad%FF/a\n{scheme}://{root}/a%FF\n{scheme}://{root}/%C3x%A9\n{valid}\n{scheme}://{root}/é\u{fffd}");
+            assert_eq!(super::uri_list_paths(&list), [std::path::PathBuf::from(&valid), std::path::PathBuf::from(valid)]);
+        }
+    }
+
+    #[test]
     fn rex_uris_round_trip_through_uri_list_and_written_path() {
         let rp = crate::tracker::RexPath::new("dev-box", "/home/dev/my folder/notes.txt").to_path_buf();
         let uri = super::file_uri(&rp);
@@ -526,10 +626,13 @@ mod tests {
 /// URIs can't hold percent-encoded.
 pub fn file_uri(path: &std::path::Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    if let Some(rex) = crate::tracker::RexPath::from_path(path) {
-        let mut out = format!("{}//", crate::tracker::REX_SCHEME.trim_end_matches('/'));
+    // (A host's item, of either scheme: its own URI, which a pane of the same host takes
+    // back as the item.)
+    if let Some(rex) = crate::tracker::RexPath::from_remote_path(path) {
+        let scheme = rex.scheme.prefix();
+        let mut out = format!("{}//", scheme.trim_end_matches('/'));
         let uri = rex.to_uri();
-        let rest = uri.strip_prefix(crate::tracker::REX_SCHEME).unwrap_or("");
+        let rest = uri.strip_prefix(scheme).unwrap_or("");
         for &b in rest.as_bytes() {
             if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@%".contains(&b) {
                 out.push(b as char);
@@ -550,66 +653,68 @@ pub fn file_uri(path: &std::path::Path) -> String {
     out
 }
 
-/// The paths in a `text/uri-list`: one URI a line (`file://` or `rex://`),
-/// `#` comments. A `file://` URI of another computer names none.
+/// RexPath trims typed input. Escape any trailing whitespace that
+/// belongs to the name before handing it the URI.
+fn remote_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    use std::{borrow::Cow, fmt::Write as _};
+    let head = uri.trim_end();
+    if head.len() == uri.len() {
+        return Cow::Borrowed(uri);
+    }
+    let mut escaped = head.to_owned();
+    for b in uri[head.len()..].bytes() {
+        write!(escaped, "%{b:02X}").unwrap();
+    }
+    Cow::Owned(escaped)
+}
+
+/// Paths in a `text/uri-list`, one URI per line. Skip comments and
+/// malformed entries. A `file:` URI must name a file on this computer.
 pub fn uri_list_paths(list: &str) -> Vec<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let decode = |raw: &str| -> Option<Vec<u8>> {
-        let bytes = raw.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16)
-            {
-                out.push(b);
-                i += 3;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        Some(out)
-    };
     list.lines()
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
-            if l.starts_with(crate::tracker::REX_SCHEME) {
-                return crate::tracker::RexPath::parse(l).map(|r| r.to_path_buf());
+            if l.starts_with(crate::tracker::REX_SCHEME) || l.starts_with(crate::tracker::ARMADA_SCHEME) {
+                if l.contains(['?', '#', '\0', '\r']) {
+                    return None;
+                }
+                // RexPath also accepts typed paths with literal percent signs.
+                // Check the bytes first so lossy decoding cannot change a name.
+                let mut decoded = Vec::new();
+                for escape in l.split('%').skip(1) {
+                    let [hi, lo, rest @ ..] = escape.as_bytes() else { return None };
+                    if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() || escape.starts_with("00") {
+                        return None;
+                    }
+                    decoded.push(u8::from_str_radix(&escape[..2], 16).ok()?);
+                    decoded.extend_from_slice(rest);
+                }
+                std::str::from_utf8(&decoded).ok()?;
+                return crate::tracker::RexPath::parse_remote(&remote_uri(l)).map(|r| r.to_path_buf());
             }
-            let rest = l.strip_prefix("file://")?;
-            // file://host/path: only this computer's (no host, `localhost`
-            // or its hostname).
-            let at = rest.find('/')?;
-            if !olo_xdg::open::is_this_computer(&rest[..at]) {
-                return None;
-            }
-            let path = &rest[at..];
-            Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(decode(path)?)))
+            olo_xdg::open::file_uri_path(l)
         })
         .collect()
 }
 
 /// The path `text` names written whole, as it's copied or typed:
-/// absolute, from home (`~`, `~/…`) or a `file://` URI; quoted, or with
+/// absolute, from home (`~`, `~/…`) or a `file:` URI, quoted or with
 /// a trailing newline, as copied. With how it's to be shown: as written
 /// (`~/…` kept), a URI's as its path. None for anything else (a word that
 /// could be a name anywhere, more than a line).
 pub fn written_path(text: &str) -> Option<(String, std::path::PathBuf)> {
-    let t = text.trim();
-    if t.is_empty() || t.contains('\n') {
+    let t = text.trim_start().trim_end_matches(['\n', '\r']);
+    if t.is_empty() || t.contains(['\n', '\r']) {
         return None;
     }
-    let t = ['"', '\''].iter().find_map(|q| t.strip_prefix(*q).and_then(|t| t.strip_suffix(*q))).unwrap_or(t);
+    let t = ['"', '\''].iter().find_map(|q| t.strip_prefix(*q).and_then(|t| t.trim_end().strip_suffix(*q))).unwrap_or(t);
     let home = || std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
-    if t.starts_with("file://") {
-        let p = uri_list_paths(t).into_iter().next()?;
+    if let Some(p) = olo_xdg::open::file_uri_path(t) {
         return Some((p.to_string_lossy().into_owned(), p));
     }
     if t.starts_with(crate::tracker::REX_SCHEME) {
-        if let Some(rp) = crate::tracker::RexPath::parse(t) {
+        if let Some(rp) = crate::tracker::RexPath::parse(&remote_uri(t)) {
             return Some((t.to_owned(), rp.to_path_buf()));
         }
         return Some((t.to_owned(), std::path::PathBuf::from(t)));

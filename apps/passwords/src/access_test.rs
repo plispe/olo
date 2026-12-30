@@ -1,5 +1,10 @@
 //! Each case runs Passwords in its own process. Only the child's private
 //! display peer and its disposable local store answer it.
+#[path = "../../../tools/dev/test_invocation.rs"]
+mod test_invocation;
+#[path = "../../../tools/dev/test_live.rs"]
+mod test_live;
+
 use super::*;
 use crate::lock::LockMsg;
 use olo_keychain::{CliQuery, read_reply};
@@ -16,7 +21,11 @@ const GUARD: Duration = Duration::from_secs(75);
 #[test]
 #[ignore = "live: Passwords requests on a private olo-bus"]
 fn passwords_questions_and_lock() {
-    if let Ok(case) = std::env::var(CASE) {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let invocation = test_invocation::Invocation { marker: "OLO_PASSWORDS_CASE_PARENT", test, args: &["--ignored", "--exact", test, "--nocapture"] };
+    if invocation.is_child() {
+        let case = std::env::var(CASE).unwrap();
         std::thread::spawn(|| {
             std::thread::sleep(GUARD);
             eprintln!("hang guard waiting for the Passwords test child");
@@ -25,7 +34,7 @@ fn passwords_questions_and_lock() {
         run_case(&case);
         return;
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")));
+    let target = test_live::desktop_target();
     let mut failures = Vec::new();
     for case in [
         "move",
@@ -63,8 +72,9 @@ fn passwords_questions_and_lock() {
         let dir = test_dir::TestDir::new("pw");
         let address = format!("unix:path={}/bus", dir.display());
         let mut child = Command::new(std::env::current_exe().unwrap());
-        child
-            .env_clear()
+        invocation
+            .prepare(child.env_clear())
+            .envs(test_app::checkout())
             .env(CASE, case)
             .env("HOME", &*dir)
             .env("TMPDIR", &*dir)
@@ -75,8 +85,7 @@ fn passwords_questions_and_lock() {
             .env("OLO_PASSWORDS_KEYFILE", dir.join("key"))
             .env("OLO_1PASSWORD_SOCKET", dir.join("absent"))
             .env("DBUS_SESSION_BUS_ADDRESS", &address)
-            .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}/absent", dir.display()))
-            .args(["--ignored", "--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+            .env("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}/absent", dir.display()));
         let restore = dir.join("restore");
         let saved = serde_json::json!({"unlocked":case == "interrupted","idle_secs":0,"window":case == "close","source":"All","selected":null,"search":""});
         std::fs::write(&restore, saved.to_string()).unwrap();
@@ -301,7 +310,7 @@ fn run_case(case: &str) {
         assert!(a.lock.locked && !a.unlocked && !a.lock.cached);
         assert!(a.reload_failed, "a missing private handover left no explanation");
         a.store = Store::new(a.proxy.clone());
-        a.open_verified(olo_login_key::vault_key(b"kim", [3; 16]), OpenSource::Prompt);
+        a.open_verified(test_app::verified_key(), OpenSource::Prompt);
         while a.loading {
             let msg = rx.recv().unwrap();
             if msg.is::<FromStore>() {
@@ -337,9 +346,8 @@ fn run_case(case: &str) {
             let _ = go.lock().unwrap().recv();
         }
     }));
-    let edit_key = || olo_login_key::vault_key(b"ana", [5; 16]);
     if case == "edit" {
-        a.open_verified(edit_key(), OpenSource::Prompt);
+        a.open_verified(test_app::verified_key(), OpenSource::Prompt);
     } else {
         let result = a.lock.checked(LockMsg::Face(olo_system::face::Look::Match));
         a.message(Box::new(result));
@@ -382,7 +390,7 @@ fn run_case(case: &str) {
             a.security.lock_with_screen = false;
         }
         let pending = (case == "edit").then(|| {
-            let mut editor = Editor::new_item(ItemCategory::Login, 0, None);
+            let mut editor = Editor::new_item(ItemCategory::Login, String::new(), None);
             editor.tags = "maps".into();
             a.editor = Some(editor);
             a.grants.allow(cli::Session::of_olo());
@@ -407,7 +415,7 @@ fn run_case(case: &str) {
         a.message(Box::new(ScreenLocked(false)));
         if case == "edit" {
             assert!(a.editor.is_none());
-            a.open_verified(edit_key(), OpenSource::Prompt);
+            a.open_verified(test_app::verified_key(), OpenSource::Prompt);
             while a.loading {
                 a.message(pause.recv().unwrap());
             }
@@ -529,7 +537,7 @@ fn private(a: &mut Passwords, rx: mpsc::Receiver<Box<dyn std::any::Any + Send>>)
         a.private_event(event());
     };
     let mut state = Policy { locked: true, olo: true, unlock_with_screen: true, manual: false };
-    let key = olo_login_key::vault_key(b"kim", [7; 16]);
+    let key = test_app::verified_key();
     let screen = |cycle| Message::Screen(cycle, Method::Password(key.clone()));
     let (store, replies) = mpsc::channel();
     a.store = Store::new(Proxy::new(move |msg| {
@@ -633,7 +641,7 @@ fn private(a: &mut Passwords, rx: mpsc::Receiver<Box<dyn std::any::Any + Send>>)
     let _bus = zbus::blocking::connection::Builder::session().unwrap().name("org.freedesktop.Notifications").unwrap().serve_at("/org/freedesktop/Notifications", Notes(tx)).unwrap().build().unwrap();
     let mut item = ItemCreateParams::new(ItemCategory::SshKey, a.new_item_vault().unwrap(), "Sample");
     item.fields = vec![ItemField::new("private_key", "private key", ItemFieldType::SshKey, crate::sshkey::generate(crate::sshkey::Kind::Ed25519).unwrap())];
-    a.store.send(Job::Create(Box::new(item), None));
+    a.store.send(Job::Create { params: Box::new(item), editor: None, tag: None });
     let (ask, socket) = request(Request::SshKeys);
     a.keychain(ask);
     let Some(Response::SshKeys { ref keys }) = read_reply(&socket) else { panic!("no sample key") };
@@ -822,7 +830,7 @@ fn reload_open(a: &mut Passwords, rx: mpsc::Receiver<Box<dyn std::any::Any + Sen
     ready(a, &peer, false);
     next(&passwords);
     assert!(matches!(passwords.control(Role::Passwords), Ok(Control::Online(7))));
-    a.open_verified(olo_login_key::vault_key(b"sam", [8; 16]), OpenSource::Prompt);
+    a.open_verified(test_app::verified_key(), OpenSource::Prompt);
     while a.loading {
         event(a, false);
     }

@@ -25,7 +25,9 @@ use smithay::{
         },
         dmabuf::get_dmabuf,
         shell::{
-            wlr_layer::{Anchor, KeyboardInteractivity, LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceCachedState, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState},
+            wlr_layer::{
+                Anchor, KeyboardInteractivity, LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceCachedState, LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
+            },
             xdg::{SurfaceCachedState, XdgToplevelSurfaceData},
         },
     },
@@ -48,6 +50,7 @@ pub mod glow;
 mod grabs;
 pub mod groups;
 pub mod modes;
+pub(crate) mod panel_positions;
 pub mod pip;
 pub mod reshape;
 pub mod rounds;
@@ -85,7 +88,9 @@ pub(crate) fn layer_frame(output: &Output, map: &LayerMap, layer: &LayerSurface)
         let anchor = layer.cached_state().anchor;
         let right = anchor.contains(Anchor::RIGHT) && !anchor.contains(Anchor::LEFT);
         let bottom = anchor.contains(Anchor::BOTTOM) && !anchor.contains(Anchor::TOP);
-        if (right || bottom) && let Some(screen) = crate::capture::size(output) {
+        if (right || bottom)
+            && let Some(screen) = crate::capture::size(output)
+        {
             let place = |pixels: i32, start: i32, length: i32| {
                 let edge = pixels as f64 / scale;
                 let gap = edge.round() - start as f64 - length as f64;
@@ -112,7 +117,13 @@ impl LayerFrame {
     pub fn local(&self, at: Point<f64, Logical>) -> Point<f64, Logical> {
         let axis = |p: f64, span: f64, length: i32| {
             let end = length as f64;
-            if span == end { p } else if p < span { p.min(end - 1.0 / 256.0) } else { p.max(end) }
+            if span == end {
+                p
+            } else if p < span {
+                p.min(end - 1.0 / 256.0)
+            } else {
+                p.max(end)
+            }
         };
         let p = at - self.rect.loc;
         Point::from((axis(p.x, self.rect.size.w, self.size.w), axis(p.y, self.rect.size.h, self.size.h)))
@@ -185,6 +196,17 @@ pub fn shown_fullscreen(space: &Space<WindowElement>, output: &Output) -> Option
     (w.meta().fullscreen.get() && space.element_location(&w).is_some() && !crate::rescue::active() && space.outputs_for_element(&w).contains(output)).then_some(w)
 }
 
+/// Smithay clears the xdg role's fullscreen state when the program
+/// commits a null buffer. If a fence holds that commit, a later request
+/// can set the state again before we process the unmap.
+fn end_fullscreen_on_unmap(window: &WindowElement) -> bool {
+    if !window.meta().fullscreen.get() || autotile::fullscreen(window) {
+        return false;
+    }
+    window.meta().fullscreen.set(false);
+    true
+}
+
 /// The windows in front of `full`, the window filling `output`, that
 /// show on it, the front one first. A new window comes up in front
 /// (`new_toplevel`), and a display filled by one window drew that one
@@ -193,7 +215,13 @@ pub fn shown_fullscreen(space: &Space<WindowElement>, output: &Output) -> Option
 /// keyboard but was never seen, and Setup waited for it.
 pub fn in_front_of_fullscreen(space: &Space<WindowElement>, output: &Output, full: &WindowElement) -> Vec<WindowElement> {
     let Some(region) = space.output_geometry(output) else { return Vec::new() };
-    space.elements().rev().take_while(|w| *w != full).filter(|w| !w.meta().fullscreen.get() && space.element_bbox(w).is_some_and(|b| region.overlaps(b))).cloned().collect()
+    above_fullscreen(space, full).filter(|w| space.element_bbox(w).is_some_and(|b| region.overlaps(b))).cloned().collect()
+}
+
+/// Input and drawing use the same stacking order. Only drawing has to
+/// include the shadow of a menu just beyond the display's edge.
+pub(crate) fn above_fullscreen<'a>(space: &'a Space<WindowElement>, full: &'a WindowElement) -> impl Iterator<Item = &'a WindowElement> {
+    space.elements().rev().take_while(move |w| *w != full).filter(|w| !w.meta().fullscreen.get())
 }
 
 impl<BackendData: Backend> BufferHandler for AnvilState<BackendData> {
@@ -211,6 +239,10 @@ impl<BackendData: Backend> CompositorHandler for AnvilState<BackendData> {
             return &state.compositor_state;
         }
         panic!("Unknown client data type")
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.inhibitor_gone(surface);
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
@@ -258,7 +290,7 @@ impl<BackendData: Backend> CompositorHandler for AnvilState<BackendData> {
                     let fenced = surface.clone();
                     let res = state.handle.insert_source(source, move |_, _, data| {
                         let dh = data.display_handle.clone();
-                        tracing::debug!(target: "olo::rounds", surface = ?fenced.id(), ?round, "fence signalled");
+                        tracing::debug!(target: "olo::rounds", surface = ?fenced.id(), ?round, "fence signaled");
                         data.client_compositor_state(&client).blocker_cleared(data, &dh);
                         if let Some(n) = round {
                             data.round_ready(&fenced, n);
@@ -279,7 +311,7 @@ impl<BackendData: Backend> CompositorHandler for AnvilState<BackendData> {
                     let fenced = surface.clone();
                     let res = state.handle.insert_source(source, move |_, _, data| {
                         let dh = data.display_handle.clone();
-                        tracing::debug!(target: "olo::rounds", surface = ?fenced.id(), ?round, "fence signalled");
+                        tracing::debug!(target: "olo::rounds", surface = ?fenced.id(), ?round, "fence signaled");
                         data.client_compositor_state(&client).blocker_cleared(data, &dh);
                         if let Some(n) = round {
                             data.round_ready(&fenced, n);
@@ -326,12 +358,12 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         } else {
             None
         };
-        // Held for its parent (`layout::hold_for_parent`): its size kept
-        // up with its content, a subsurface's too, to be placed at it.
+        // A window waiting for a parent or display can resize or
+        // withdraw its buffer while it is out of the space.
         if mapped.is_none()
             && parked.is_none()
             && !is_sync_subsurface(surface)
-            && let Some(held) = self.waiting_for_parent.iter().find(|w| w.wl_surface().as_deref() == Some(&root))
+            && let Some(held) = self.waiting_for_parent.iter().chain(&self.waiting_for_display).find(|w| w.wl_surface().as_deref() == Some(&root))
         {
             held.0.on_commit();
             if &root == surface {
@@ -401,10 +433,6 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                     // Come on screen: if under the pointer, it has it
                     // (its cursor) without waiting for the pointer to move;
                     // fitted to displays that changed before it drew.
-                    // Gone off screen via a null-buffer unmap: Smithay
-                    // resets the xdg role and its Fullscreen state without
-                    // calling unfullscreen_request, so drop our fullscreen
-                    // flag and output slot too.
                     if unmapped {
                         self.screen_fill_surface_gone(surface);
                     }
@@ -419,7 +447,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                         // again, its app asked for the whole of it or for
                         // it less the frame.
                         self.refit(&window);
-                    } else if unmapped && window.meta().fullscreen.replace(false) {
+                    } else if unmapped && end_fullscreen_on_unmap(&window) {
                         if let Some(before) = window.meta().before_fullscreen.take() {
                             self.space.relocate_element(&window, before.loc);
                         }
@@ -455,7 +483,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                 window.0.on_commit();
                 if &root == surface {
                     let (_, unmapped, _) = shown_transition(surface, &window);
-                    if unmapped && window.meta().fullscreen.replace(false) {
+                    if unmapped && end_fullscreen_on_unmap(&window) {
                         if let Some(before) = window.meta().before_fullscreen.take() {
                             window.meta().saved_location.set(before.loc);
                         }
@@ -523,8 +551,19 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             self.put_away_menus_for(None);
         }
 
-        let bundle = self.bundles.of(window.id()).map(|b| b.id());
-        let next = self.space.elements().rev().filter(|w| live(w) && !w.meta().pip.get() && !self.passed_over(w) && w.wl_surface().as_deref().is_some_and(has_buffer)).find_map(|w| {
+        self.focus_front_drawn(self.bundles.of(window.id()).map(|b| b.id()));
+    }
+
+    /// A window may take the keyboard when it opens, before it draws.
+    /// When handing the keyboard back, choose one with content on screen.
+    pub(crate) fn can_return_keyboard_to(&self, w: &WindowElement) -> bool {
+        live(w) && !w.meta().pip.get() && !self.passed_over(w) && w.wl_surface().as_deref().is_some_and(has_buffer)
+    }
+
+    /// A window that withdrew its buffer can still be in the space.
+    /// Only expose a hidden tab when replacing a tab in the same bundle.
+    pub(crate) fn focus_front_drawn(&mut self, bundle: Option<u64>) {
+        let next = self.space.elements().rev().filter(|w| self.can_return_keyboard_to(w)).find_map(|w| {
             let same_bundle = bundle.is_some_and(|id| self.bundles.of(w.id()).is_some_and(|b| b.id() == id));
             // A visible panel can use a tab whose own content is hidden.
             let hidden_tab = w.decoration().bundle.as_ref().is_some_and(|slot| slot.hidden && !slot.panel);
@@ -536,12 +575,61 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
                 self.expose_bundle_window(&next);
             }
             self.focus_window(&next);
-        } else {
+        } else if let Some(keyboard) = self.seat.get_keyboard() {
             if keyboard.is_grabbed() {
                 keyboard.unset_grab(self);
             }
             keyboard.set_focus(self, None, smithay::utils::SERIAL_COUNTER.next_serial());
         }
+    }
+
+    /// An exclusive request takes effect with the first buffer and only
+    /// while the layer is on a live display. Start with the topmost layer.
+    pub(crate) fn exclusive_layers(&self) -> impl Iterator<Item = LayerSurface> + '_ {
+        self.layer_shell_state.layer_surfaces().rev().filter_map(move |layer| {
+            let takes = with_states(layer.wl_surface(), |states| {
+                states.data_map.get::<LayerShown>().is_some_and(|shown| {
+                    let (_, exclusive, _) = shown.0.get();
+                    exclusive
+                })
+            });
+            if !takes {
+                return None;
+            }
+            self.space
+                .outputs()
+                .find_map(|o| {
+                    let map = layer_map_for_output(o);
+                    map.layers().find(|l| l.layer_surface() == &layer).cloned()
+                })
+                .filter(crate::rescue::shows_layer)
+        })
+    }
+
+    fn focus_below_layer(&mut self) {
+        if let Some(layer) = self.keyboard_layer() {
+            let keyboard = self.seat.get_keyboard().unwrap();
+            keyboard.set_focus(self, Some(layer.into()), smithay::utils::SERIAL_COUNTER.next_serial());
+        } else {
+            self.focus_topmost();
+        }
+    }
+
+    /// A client can keep a layer alive after its output has sent Closed.
+    /// Only a layer still showing on a current output can get focus back.
+    pub(crate) fn restore_layer_keyboard(&self, layer: &LayerSurface) -> bool {
+        if !crate::rescue::shows_layer(layer) || !self.space.outputs().any(|o| layer_map_for_output(o).layers().any(|l| l == layer)) {
+            return false;
+        }
+        with_states(layer.wl_surface(), |states| {
+            let current = LayerShown::current(states);
+            let (_, _, wants) = current;
+            if wants {
+                // Restoring focus satisfies even a request made again under lock.
+                states.data_map.get_or_insert(LayerShown::default).0.set(current);
+            }
+            wants
+        })
     }
 
     /// An exclusive layer (the palette, Quick Look's overlay, a window's
@@ -552,22 +640,24 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
     /// screen has a window on every display, and the one the password box
     /// moves to asks for it as the box comes (`olo-greeter`).
     fn focus_shown_layer(&mut self, surface: &WlSurface) {
-        if smithay::wayland::compositor::get_role(surface) != Some(LAYER_SURFACE_ROLE) || self.lock.locked() {
+        if smithay::wayland::compositor::get_role(surface) != Some(LAYER_SURFACE_ROLE) {
             return;
         }
+        let locked = self.lock.locked();
         let (came, takes, released) = with_states(surface, |states| {
-            let shown = states.data_map.get::<RendererSurfaceStateUserData>().is_some_and(|d| d.lock().unwrap().buffer().is_some());
-            let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
-            let c = cached.current();
-            let exclusive = shown && c.keyboard_interactivity == KeyboardInteractivity::Exclusive && matches!(c.layer, Layer::Top | Layer::Overlay);
-            // (Shown and taking the keyboard as it comes or on a click.)
-            let wants = shown && c.keyboard_interactivity != KeyboardInteractivity::None;
-            let (was, was_exclusive, wanted) = states.data_map.get_or_insert(|| LayerShown(std::cell::Cell::new((false, false, false)))).0.replace((shown, exclusive, wants));
+            let (shown, exclusive, wants) = LayerShown::current(states);
+            let last = &states.data_map.get_or_insert(LayerShown::default).0;
+            let (was, was_exclusive, wanted) = last.get();
+            // Record a release even while locked. A new request must wait
+            // for unlock to restore the layer or for its next commit.
+            last.set((shown, exclusive && (!locked || was_exclusive), wants));
             (shown && !was, exclusive && !was_exclusive, wanted && !wants)
         });
-        // A layer that had the keyboard and wants it no more gives it
-        // back to the window in front: made None, from Exclusive or from
-        // OnDemand, or hidden by a commit with no buffer. Deskbar does so
+        if locked {
+            return;
+        }
+        // A layer gives back the keyboard when it asks for None or
+        // hides itself by committing without a buffer. Deskbar does so
         // once it has taken Escape for a drag, Notifications' banners once
         // no card has a reply field, and any other layer that took the
         // keyboard for a while. A menu may already have taken it.
@@ -576,7 +666,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             && let Some(crate::focus::KeyboardFocusTarget::LayerSurface(layer)) = self.seat.get_keyboard().and_then(|k| k.current_focus())
             && layer.wl_surface() == surface
         {
-            self.focus_topmost();
+            self.focus_below_layer();
         }
         if came {
             // (Under the pointer, it has it: Quick Look over Tracker takes
@@ -623,9 +713,7 @@ impl<BackendData: Backend> WlrLayerShellHandler for AnvilState<BackendData> {
             surface.send_close();
             return;
         }
-        // The palette opens on the display in use (the focused window's,
-        // else the pointer's), as shortcuts act there, not on the main one.
-        let asked = asked.or_else(|| OPEN_WHERE_IN_USE.contains(&namespace.as_str()).then(|| self.active_output()).flatten());
+        let asked = layer_output(asked, &namespace, || self.active_output(), || self.space.output_under(self.pointer.current_location()).next().cloned());
         let auto = asked.is_none();
         let Some(output) = asked.or_else(|| self.main_output()) else {
             // No display yet (DRM finds them after the clients are back
@@ -672,9 +760,8 @@ impl<BackendData: Backend> WlrLayerShellHandler for AnvilState<BackendData> {
         if let Some(output) = unmapped_on {
             self.usable_maybe_changed(&[output]);
         }
-        // It had the keyboard (the palette, Quick Look's overlay…): give
-        // it back to the window in front, or nothing would have it and
-        // the next palette would find no window to act on.
+        // Another layer may still want the keyboard. Otherwise the
+        // window in front gets it back as soon as this layer goes away.
         let keyboard = self.seat.get_keyboard().unwrap();
         let had_focus = match keyboard.current_focus() {
             Some(crate::focus::KeyboardFocusTarget::LayerSurface(l)) => l.layer_surface() == &surface,
@@ -682,7 +769,7 @@ impl<BackendData: Backend> WlrLayerShellHandler for AnvilState<BackendData> {
             None => true,
         };
         if had_focus && !self.lock.locked() {
-            self.focus_topmost();
+            self.focus_below_layer();
         }
     }
 }
@@ -757,12 +844,10 @@ pub struct SurfaceData {
 // Window::on_commit refreshes the geometry, so place the resized window
 // after it runs. Use the new size to hold the opposite edges in place.
 fn place_resized_window(space: &mut Space<WindowElement>, surface: &WlSurface, window: &WindowElement) {
-    let resize = with_states(surface, |states| {
-        match states.data_map.get::<RefCell<SurfaceData>>()?.borrow().resize_state {
-            ResizeState::Resizing(data) => Some((data, None)),
-            ResizeState::WaitingForFinalAck(released, _) | ResizeState::WaitingForCommit(released) => Some((released.resize, Some(released.location))),
-            ResizeState::NotResizing => None,
-        }
+    let resize = with_states(surface, |states| match states.data_map.get::<RefCell<SurfaceData>>()?.borrow().resize_state {
+        ResizeState::Resizing(data) => Some((data, None)),
+        ResizeState::WaitingForFinalAck(released, _) | ResizeState::WaitingForCommit(released) => Some((released.resize, Some(released.location))),
+        ResizeState::NotResizing => None,
     });
     let Some((resize, anchored_at)) = resize else { return };
     let Some(loc) = space.element_location(window) else { return };
@@ -906,10 +991,20 @@ fn keep_on_screen(space: &mut Space<WindowElement>, surface: &WlSurface, window:
     }
 }
 
-/// Whether a layer surface had a buffer at its last commit, whether it
-/// then asked for the keyboard as it came, and whether it took the
-/// keyboard at all, as it came or on a click (`focus_shown_layer`).
+/// Whether a layer has a buffer, has had its exclusive request served,
+/// and accepts the keyboard at all, immediately or on a click.
+#[derive(Default)]
 struct LayerShown(std::cell::Cell<(bool, bool, bool)>);
+
+impl LayerShown {
+    fn current(states: &smithay::wayland::compositor::SurfaceData) -> (bool, bool, bool) {
+        let shown = buffer_in(states);
+        let mut cached = states.cached_state.get::<LayerSurfaceCachedState>();
+        let c = cached.current();
+        let exclusive = shown && c.keyboard_interactivity == KeyboardInteractivity::Exclusive && matches!(c.layer, Layer::Top | Layer::Overlay);
+        (shown, exclusive, shown && c.keyboard_interactivity != KeyboardInteractivity::None)
+    }
+}
 
 /// Whether a window whose app gives it these least and most sizes is of
 /// one size both ways (an alert; a most of 0 is none), so can't be
@@ -1107,15 +1202,14 @@ pub(crate) fn cascade_area(space: &Space<WindowElement>, output: &Output) -> Opt
     Some(Rectangle::new(geo.loc + zone.loc, zone.size))
 }
 
-/// The cascade's first step in `area` no window in `taken` sits on (the
-/// first again when all are).
-pub(crate) fn cascade_step(area: Rectangle<i32, Logical>, taken: &[Point<i32, Logical>]) -> Point<i32, Logical> {
-    // BeOS-style cascade: the first diagonal slot no other window sits on.
+/// Skip `reserved` free steps for windows behind this one. When the
+/// diagonal fills up, the cascade starts again at the first step.
+pub(crate) fn cascade_step(area: Rectangle<i32, Logical>, taken: &[Point<i32, Logical>], reserved: usize) -> Point<i32, Logical> {
     const STEP: i32 = 24;
     const ORIGIN: Point<i32, Logical> = Point::new(48, 40);
     let slots = ((area.size.h / 3) / STEP).max(1);
     let at = |i: i32| area.loc + ORIGIN + Point::from((i * STEP, i * STEP));
-    let n = (0..slots).find(|&i| !taken.contains(&at(i))).unwrap_or(0);
+    let n = (0..slots).filter(|&i| !taken.contains(&at(i))).nth(reserved).unwrap_or(0);
     at(n)
 }
 
@@ -1135,7 +1229,7 @@ fn place_new_window(space: &mut Space<WindowElement>, pointer_location: Point<f6
     }
 
     let taken: Vec<Point<i32, Logical>> = space.elements().filter(|w| *w != window).filter_map(|w| space.element_location(w)).collect();
-    let at = cascade_step(output_geometry, &taken);
+    let at = cascade_step(output_geometry, &taken, 0);
     space.map_element(window.clone(), at, activate);
 }
 
@@ -1240,10 +1334,15 @@ fn close_gaps(rects: &mut [Rectangle<i32, Logical>]) {
     }
 }
 
-/// Layer surfaces (by namespace) that, naming no output, open on the
-/// display in use rather than the main one: called up from the keyboard
-/// to work there.
-const OPEN_WHERE_IN_USE: &[&str] = &["palette"];
+/// An explicit Wayland output always wins. The palette follows keyboard
+/// shortcuts. Quick Terminal can follow the pointer independently.
+fn layer_output<T>(asked: Option<T>, namespace: &str, active: impl FnOnce() -> Option<T>, pointer: impl FnOnce() -> Option<T>) -> Option<T> {
+    asked.or_else(|| match namespace {
+        "palette" | "rex-quick-terminal-active" => active(),
+        "rex-quick-terminal-pointer" => pointer(),
+        _ => None,
+    })
+}
 
 /// Marks a layer surface placed on the main display because it didn't
 /// name an output.
@@ -1378,6 +1477,18 @@ mod arrange_tests {
 
     fn out(name: &str, w: i32, h: i32) -> (String, Size<i32, Logical>) {
         (name.into(), (w, h).into())
+    }
+
+    #[test]
+    fn quick_terminal_distinguishes_the_pointer_from_the_active_display() {
+        let output = |name| layer_output(None, name, || Some(1), || Some(2));
+        assert_eq!(output("rex-quick-terminal-active"), Some(1));
+        assert_eq!(output("rex-quick-terminal-pointer"), Some(2));
+        assert_eq!(output("rex-quick-terminal"), None);
+        assert_eq!(output("palette"), Some(1));
+        assert_eq!(output("deskbar"), None);
+        assert_eq!(layer_output(Some(3), "rex-quick-terminal-pointer", || panic!(), || panic!()), Some(3));
+        assert_eq!(layer_output(None, "rex-quick-terminal-pointer", || Some(1), || None), None);
     }
 
     #[test]

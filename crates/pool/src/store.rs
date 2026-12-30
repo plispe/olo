@@ -233,9 +233,9 @@ fn read_checked(path: &Path, private: bool) -> Result<Option<Vec<u8>>, Result<St
     let file = match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Ok(format!("Couldn’t read Token Manager’s accounts: {e}"))),
+        Err(e) => return Err(Ok(format!(/* words */ "Couldn’t read Token Manager’s accounts: {e}"))),
     };
-    let meta = file.metadata().map_err(|e| Ok(format!("Couldn’t read Token Manager’s accounts: {e}")))?;
+    let meta = file.metadata().map_err(|e| Ok(format!(/* words */ "Couldn’t read Token Manager’s accounts: {e}")))?;
     // Check the open file. A rename after a pathname check could swap it.
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if private && (meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() }) {
@@ -252,7 +252,7 @@ fn read_checked(path: &Path, private: bool) -> Result<Option<Vec<u8>>, Result<St
         return Err(too_big());
     }
     let mut b = Vec::new();
-    file.take(MOST + 1).read_to_end(&mut b).map_err(|e| Ok(format!("Couldn’t read Token Manager’s accounts: {e}")))?;
+    file.take(MOST + 1).read_to_end(&mut b).map_err(|e| Ok(format!(/* words */ "Couldn’t read Token Manager’s accounts: {e}")))?;
     if b.len() as u64 > MOST {
         return Err(too_big());
     }
@@ -275,10 +275,11 @@ pub(crate) fn set_aside(path: &Path) -> Result<PathBuf, String> {
     Err(format!("Couldn’t set aside the unreadable {name}"))
 }
 
-/// `from` renamed `to`, never over what's there (`AlreadyExists` then):
-/// `renameat2`'s `RENAME_NOREPLACE`, or where a filesystem hasn't that, a
-/// second link made and the first taken away.
-pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(fail) = tests::RENAME_FAILURE.take() {
+        return Err(std::io::Error::from_raw_os_error(fail(from, to)));
+    }
     use std::os::unix::ffi::OsStrExt as _;
     let f = std::ffi::CString::new(from.as_os_str().as_bytes())?;
     let t = std::ffi::CString::new(to.as_os_str().as_bytes())?;
@@ -286,24 +287,16 @@ pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
     if unsafe { libc::renameat2(libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
         return Ok(());
     }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() != Some(libc::EINVAL) {
-        return Err(e);
-    }
-    std::fs::hard_link(from, to)?;
-    // (`from` replaced between the two by another writer: its file left
-    // where it is, never unlinked for the one linked; Astra's second
-    // review, #40.)
-    let same = |a: &Path, b: &Path| -> std::io::Result<bool> {
-        use std::os::unix::fs::MetadataExt as _;
-        let (a, b) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
-        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
-    };
-    if !same(from, to)? {
-        let _ = std::fs::remove_file(to);
-        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "it was replaced as it was moved"));
-    }
-    std::fs::remove_file(from)
+    Err(std::io::Error::last_os_error())
+}
+
+/// Move the vault without overwriting another file. A hard link followed
+/// by unlink could remove a replacement at either name.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_no_replace(from, to).map_err(|e| match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => std::io::Error::new(std::io::ErrorKind::Unsupported, "the file system can’t move the file without risking an overwrite"),
+        _ => e,
+    })
 }
 
 /// Beside the store, put there by a backup imported on another computer
@@ -355,7 +348,7 @@ pub fn new_uuid() -> String {
 /// The key: from the key `file` ([`keyfile`]) or the login keyring; made
 /// (and kept) when there is none and nothing sealed yet.
 fn key(file: Option<PathBuf>, sealed_exists: bool) -> Result<Zeroizing<[u8; 32]>, String> {
-    let missing = || "Token Manager’s key is missing from the login keyring, so its accounts can’t be opened.".to_owned();
+    let missing = || /* words */ "Token Manager’s key is missing from the login keyring, so its accounts can’t be opened.".to_owned();
     let mut bytes = match file {
         Some(file) => match read_key(&file) {
             Ok(b) => b,
@@ -381,7 +374,7 @@ fn key(file: Option<PathBuf>, sealed_exists: bool) -> Result<Zeroizing<[u8; 32]>
             Err(e) => return Err(format!("Couldn’t reach the login keyring: {e}")),
         },
     };
-    let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| "Token Manager’s key is damaged.".to_owned())?;
+    let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| /* words */ "Token Manager’s key is damaged.".to_owned())?;
     bytes.zeroize();
     Ok(Zeroizing::new(key))
 }
@@ -403,6 +396,15 @@ fn read_key(file: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
 
 /// Write `bytes` to `path` readable only by us, replacing it whole.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_private(path, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// Keep a repair copy that someone may already have moved into place.
+pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_private(path, bytes, rename_new)
+}
+
+fn publish_private(path: &Path, bytes: &[u8], publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
     use std::{
         io::Write,
         os::unix::fs::OpenOptionsExt,
@@ -422,7 +424,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = publish(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -449,7 +451,7 @@ fn open(key: &[u8; 32], bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 fn open_as(magic: &[u8; 4], key: &[u8; 32], bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    let damaged = || "Token Manager’s file is damaged.".to_owned();
+    let damaged = || /* words */ "Token Manager’s file is damaged.".to_owned();
     if bytes.len() < 5 + 24 || &bytes[..4] != magic || bytes[4] != FORMAT {
         return Err(damaged());
     }
@@ -458,7 +460,7 @@ fn open_as(magic: &[u8; 4], key: &[u8; 32], bytes: &[u8]) -> Result<Zeroizing<Ve
     XChaCha20Poly1305::new(key.into())
         .decrypt(&XNonce::try_from(nonce).map_err(|_| damaged())?, Payload { msg: sealed, aad: header })
         .map(Zeroizing::new)
-        .map_err(|_| "Token Manager’s file can’t be opened with its key.".to_owned())
+        .map_err(|_| /* words */ "Token Manager’s file can’t be opened with its key.".to_owned())
 }
 
 /// The sealed store, with its key (opened once).
@@ -579,14 +581,14 @@ impl Store {
         }
         match later {
             None => match std::fs::remove_file(self.later_path()) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Couldn’t save Token Manager’s accounts: {e}")),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!(/* words */ "Couldn’t save Token Manager’s accounts: {e}")),
                 _ => {}
             },
-            Some(sealed) => write_private(&self.later_path(), &sealed).map_err(|e| format!("Couldn’t save Token Manager’s accounts: {e}"))?,
+            Some(sealed) => write_private(&self.later_path(), &sealed).map_err(|e| format!(/* words */ "Couldn’t save Token Manager’s accounts: {e}"))?,
         }
-        write_private(&self.path, &base).map_err(|e| format!("Couldn’t save Token Manager’s accounts: {e}"))?;
+        write_private(&self.path, &base).map_err(|e| format!(/* words */ "Couldn’t save Token Manager’s accounts: {e}"))?;
         let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("Couldn’t sync Token Manager’s folder: {e}"))?;
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!(/* words */ "Couldn’t sync Token Manager’s folder: {e}"))?;
         Ok(())
     }
 
@@ -605,7 +607,7 @@ impl Store {
     fn read_base(&self) -> Result<Saved, String> {
         let Some(bytes) = read_file(&self.path).map_err(|e| e.unwrap_or_else(|e| e))? else { return Ok(Saved::default()) };
         let plain = open(&self.key, &bytes)?;
-        serde_json::from_slice(&plain).map_err(|_| "Token Manager’s file is damaged.".to_owned())
+        serde_json::from_slice(&plain).map_err(|_| /* words */ "Token Manager’s file is damaged.".to_owned())
     }
 
     /// The sidecar beside the vault ([`LATER`]).
@@ -635,7 +637,7 @@ impl Store {
     fn read_later(&self) -> Result<Later, Result<String, String>> {
         let Some(bytes) = read_file(&self.later_path())? else { return Ok(Later::default()) };
         let plain = open_as(LATER_MAGIC, &self.key, &bytes).map_err(Err)?;
-        serde_json::from_slice(&plain).map_err(|_| Err("Token Manager’s file is damaged.".to_owned()))
+        serde_json::from_slice(&plain).map_err(|_| Err(/* words */ "Token Manager’s file is damaged.".to_owned()))
     }
 
     /// Account `id`'s sign-in `renewed` (from `prior`, of the sign-in made
@@ -783,6 +785,24 @@ mod tests {
     thread_local! {
         pub(super) static WRITE_ERRORS: std::cell::RefCell<Vec<std::io::ErrorKind>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(super) static RELEASE_ON_RETRY: std::cell::Cell<Option<std::fs::File>> = const { std::cell::Cell::new(None) };
+        pub(super) static RENAME_FAILURE: std::cell::Cell<Option<fn(&Path, &Path) -> i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_failed_move_leaves_a_replacement_vault_alone() {
+        let dir = scratch();
+        let path = dir.path().join("pool.vault");
+        std::fs::write(&path, b"unreadable").unwrap();
+        RENAME_FAILURE.set(Some(|from, _| {
+            std::fs::rename(from, from.with_extension("old")).unwrap();
+            std::fs::write(from, b"recovered").unwrap();
+            libc::EINVAL
+        }));
+        let result = set_aside(&path);
+        assert!(result.is_err(), "the fallback moved another writer's vault to {result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"recovered");
+        assert_eq!(std::fs::read(path.with_extension("old")).unwrap(), b"unreadable");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[ignore = "live: Token Manager, real processes and sockets"]

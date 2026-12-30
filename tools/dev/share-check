@@ -16,15 +16,19 @@ their display, their PipeWire nor their bus. Then:
    and remote desktops ask for), drawn in (`embedded`) and left out
    (`hidden`). Each must have its PipeWire node within 5 s, and give a
    reader its picture, of the right size and not blank; and then a second
-   reader, come after the first has gone, the same.
+   reader, come after the first has gone, the same. Drag the terminal
+   by its tab while sharing the screen with the pointer apart.
 2. **Through the portal, as Chrome asks** (`olo-portal share-test`, which
    asks for one source, the pointer apart where it is offered, remembered
-   while the app runs): a window, chosen in the picker with Return; the
-   same again at once, which the portal answers without asking (Chrome
-   opens several sessions for one share); then a screen, which it must
-   ask about again. Restore that screen with the portal's token after
+   while the app runs). Return and Escape cancel the picker. Click Share
+   for a window and ask for it again at once. The portal skips the second
+   picker because Chrome opens several sessions for one share. It must
+   ask again for a screen. Restore that screen with the portal's token after
    the repeat interval. Two one-time shares of that screen must each
    get a picker. A one-time window choice must not carry over to Chrome.
+3. **Through Olo's backend**. Refuse remote control with Return. Keep a
+   screen shared across a reload, cancel Open, choose a path in Save
+   and read the original stream again.
 
 What failed before (2026-12-01, from 2026-11-06 on): every window Chrome
 was asked to share. Chrome asks for the pointer apart; app_server follows
@@ -34,28 +38,28 @@ cursor's size, so the stream had no node ("PipeWire gave the stream no
 node", ten seconds on, each time). And a second reader of something still
 had no picture: a session's frames after its first wait for a change.
 
-Needs `jato build -p app_server -p olo-portal -p olo-bus -p olo-terminal`
-(dev), PipeWire, WirePlumber and xdg-desktop-portal. --keep leaves the
-session and its files in olo-share-check-PID under TMPDIR, which defaults
-to /var/tmp for this check.
+Needs `tools/dev/dev-build -p app_server -p olo-session -p olo-portal -p olo-bus -p olo-terminal`
+(dev), PipeWire, WirePlumber, dbus-python and xdg-desktop-portal. With
+--keep, the session stays up and the check prints its folder.
 """
-import json, os, select, shlex, shutil, subprocess, sys, time
+import runpy
+import json, os, select, shlex, shutil, socket, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import dbus
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 N = "share-check"
-_root = os.environ.get("TMPDIR", "/var/tmp")
-if _root == "/tmp" or _root.startswith("/tmp/"):
-    _root = "/var/tmp"
-SCRATCH = os.path.join(_root, f"olo-share-check-{os.getpid()}")
 SCREEN = (1280, 800)
 TSESSION = [sys.executable, os.path.join(ROOT, "tools/dev/tsession")]
 PW = os.path.join(ROOT, "tools/dev/pw-sandbox")
-BIN = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")), os.environ.get("TSESSION_PROFILE", "debug"))
+BIN = str(runpy.run_path(os.path.join(ROOT, "tools/dev/dev-build"))["bin_dir"]())
 PORTAL = os.path.join(BIN, "olo-portal")
 FRONTEND = next((p for p in ("/usr/libexec/xdg-desktop-portal", "/usr/lib/xdg-desktop-portal") if os.path.exists(p)), None)
 BASE = dict(os.environ)
 # Never the person's display, PipeWire or bus.
-for k in ("WAYLAND_DISPLAY", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY"):
+for k in ("WAYLAND_DISPLAY", "PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "OLO_HOME", "OLO_SCREENS_STATE", "OLO_SCREENS_STATE_FOR"):
     BASE.pop(k, None)
 
 failed = []
@@ -84,6 +88,9 @@ def session_env():
             k, v = assignment.split("=", 1)
             env[k] = v
     env["PIPEWIRE_RUNTIME_DIR"] = f"{SCRATCH}/pw/run"
+    env["OLO_LANGUAGE"] = "en"
+    # A picker running on a screen never asks for other Agent Screens.
+    env["OLO_SCREEN"] = N
     return env
 
 
@@ -117,7 +124,7 @@ def picture(path, size=None):
     if size and im.size != size:
         return f"{im.size[0]}×{im.size[1]}, not {size[0]}×{size[1]}"
     if len(im.getcolors(maxcolors=1 << 24) or [0, 0]) < 2:
-        return "one colour all over"
+        return "one color all over"
     return None
 
 
@@ -130,6 +137,56 @@ def read(env, node, out, size):
     if r.returncode:
         return (r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else f"exit {r.returncode}"
     return picture(out, size)
+
+
+def drag(env, node):
+    """A moving window needs pictures even when the pointer moves on every frame."""
+    what = "a screen share keeps updating while the window moves"
+    window = next(w for w in windows() if w["app_id"] == "olo.terminal")
+    tab = window["tab_frame"]
+    x, y = (tab[k] + tab[d] // 2 for k, d in (("x", "width"), ("y", "height")))
+    direction = 1 if x < SCREEN[0] // 4 else -1  # Logical points at 2×.
+    tsession("move", N, str(x), str(y))
+    log = Path(SCRATCH) / "drag.log"
+    reader = spawn([PORTAL, "cursor-test", str(node), "7"], env, log)
+    if not wait("the first cursor", 3, lambda: "cursor at (" in log.read_text()):
+        say(False, what, "no cursor before the drag")
+        return
+    def move(steps):
+        # Count distinct pointer positions delivered with an image during
+        # the drag. A single image after releasing the button isn't enough.
+        before = log.read_text().count(", with frame")
+        for dx in steps:
+            event = dict(type="move", x=x + direction * dx, y=y)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(2)
+                sock.connect(env["OLO_SOCKET"])
+                sock.sendall(json.dumps(dict(type="synthetic", events=[event])).encode() + b"\n")
+                if json.loads(sock.makefile().readline())["type"] != "ok":
+                    raise RuntimeError("app_server refused the drag")
+            time.sleep(0.012)
+        return log.read_text().count(", with frame") - before
+
+    tsession("down", N, str(x), str(y))
+    try:
+        out = move(range(1, 121))
+        moved = next(w for w in windows() if w["id"] == window["id"])
+        back = move(range(119, -1, -1))
+    finally:
+        tsession("up", N)
+    try:
+        reader.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        reader.kill()
+        say(False, what, "cursor-test did not finish")
+        return
+    lines = log.read_text().splitlines()
+    if reader.returncode or not lines or "buffers with only the cursor" not in lines[-1]:
+        say(False, what, "no report from cursor-test")
+        return
+    frames, cursor_only = (int(part.split()[0]) for part in lines[-1].split(",")[:2])
+    changed = abs(moved["frame"]["x"] - window["frame"]["x"]) > 50
+    say(changed and min(out, back) >= 2 and frames > cursor_only, what, f"window moved: {changed}, {out} positions out, {back} back, {lines[-1]}")
 
 
 def stream_case(env, source, name, cursor, size):
@@ -149,6 +206,8 @@ def stream_case(env, source, name, cursor, size):
         for nth in ("a reader", "a second reader, after the first has gone"):
             why = read(env, node, f"{SCRATCH}/{name}-{cursor}-{nth.split()[1]}.png", size)
             say(why is None, f"{what}: {nth} has its picture", why or "")
+        if source == "-" and cursor == "metadata":
+            drag(env, node)
     finally:
         p.kill()
         p.wait()
@@ -165,53 +224,169 @@ def picker():
     return next((w for w in windows() if w["app_id"] == "olo.portal"), None)
 
 
-def portal_case(env, bus, types, what, size, asks, once=False, restore=False):
-    """One share through the portal: the picker comes (or must not), Return
-    shares what it has chosen, and a picture comes."""
+def button(env, name):
+    """Find the enabled button on the front portal window."""
+    window = next((w for w in windows() if w["app_id"] == "olo.portal" and w.get("focused")), None)
+    if not window or not window.get("content") or not window.get("surface") or window.get("settling"):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(os.path.join(env["XDG_RUNTIME_DIR"], f"olo-menus-{window['pid']}.sock"))
+            s.sendall(b'{"tree":true}\n')
+            trees = json.loads(s.makefile().readline() or "[]")
+    except (OSError, ValueError):
+        return None
+    for tree in trees:
+        if tree.get("surface") != window["surface"] or not tree.get("active"):
+            continue
+        if any(tree[d] != window["content"][d] for d in ("width", "height")):
+            continue
+        for node in tree["nodes"]:
+            if node.get("role") == "Button" and node.get("name") == name and node.get("enabled", True) and not node.get("offscreen"):
+                return tuple(str(round(window["content"][k] + node[k] + node[d] / 2)) for k, d in (("x", "width"), ("y", "height")))
+
+
+def portal_case(env, bus, types, what, size, asks, once=False, restore=False, refuse=None):
+    """Drive the picker and check the response from xdg-desktop-portal."""
     out = f"{SCRATCH}/portal-{what.replace(' ', '-')}.png"
     p = share(env, bus, types, out, once, restore)
     started.append(p)
     asked = wait("the picker", 8 if asks else 2, picker)
     if asks:
         say(bool(asked), f"through the portal, {what}: the picker asks")
-        if asked:
-            # (Return: the picker's default button, Share.)
-            time.sleep(0.5)
-            tsession("key", N, "28")
     else:
         say(not asked, f"through the portal, {what}: answered without asking again")
-        if asked:
-            tsession("key", N, "28")
+    if asked:
+        # Check the default action even after the half-second guard expires.
+        target = wait("Share enabled", 5, lambda: button(env, "Share"))
+        if not target:
+            say(False, f"through the portal, {what}: Share becomes available")
+            tsession("key", N, "1")
+        elif refuse:
+            tsession("key", N, refuse)
+        else:
+            tsession("click", N, *target)
     try:
         text, _ = p.communicate(timeout=45)
     except subprocess.TimeoutExpired:
         p.kill()
         text, _ = p.communicate()
         text += "\n(no answer in 45 s)"
-    why = None if p.returncode == 0 else (text.strip().splitlines() or ["no output"])[-1]
-    why = why or picture(out, size)
-    say(why is None, f"through the portal, {what}: the share starts and its picture comes", why or "")
+    if refuse:
+        cancelled = p.returncode != 0 and ("Start: canceled" in text or "Start: cancelled" in text) and not os.path.exists(out)
+        say(cancelled, f"through the portal, {what}: the picker cancels", "" if cancelled else text[-200:])
+    else:
+        why = None if p.returncode == 0 else (text.strip().splitlines() or ["no output"])[-1]
+        why = why or picture(out, size)
+        say(why is None, f"through the portal, {what}: the share starts and its picture comes", why or "")
     wait("the picker gone", 3, lambda: not picker())
+
+
+def dialogs(env, bus):
+    """Keep the frontend's connection and session alive while app_server restarts."""
+    dest = "org.freedesktop.impl.portal.desktop.olo"
+    path = "/org/freedesktop/portal/desktop"
+    app = "olo.share-check"
+    with closing(dbus.bus.BusConnection(bus)) as conn, ThreadPoolExecutor(max_workers=1) as worker:
+        def call(interface, method, signature, *args, at=path):
+            return conn.call_blocking(dest, at, "org.freedesktop.impl.portal." + interface, method, signature, args, timeout=20)
+
+        for mode in ("control", "both", "screen"):
+            session = f"{path}/session/test/{mode}"
+            request = f"{path}/request/test/{mode}"
+            remote = mode != "screen"
+            interface = "RemoteDesktop" if remote else "ScreenCast"
+            call(interface, "CreateSession", "oosa{sv}", request, session, app, {})
+            if remote:
+                call(interface, "SelectDevices", "oosa{sv}", request, session, app, {})
+            if mode != "control":
+                call("ScreenCast", "SelectSources", "oosa{sv}", request, session, app, {})
+            start = worker.submit(call, interface, "Start", "oossa{sv}", request, session, app, "", {})
+            target = wait("the permission dialog", 8, lambda: button(env, "Allow" if remote else "Share"))
+            if not target:
+                say(False, f"{mode}: the permission dialog opens")
+                return
+            if remote:
+                tsession("key", N, "28")
+                code, results = start.result()
+                say(code == 1 and not results, f"{mode}: Return refuses control")
+                call("Session", "Close", "", at=session)
+                wait("the dialog gone", 3, lambda: not picker())
+            else:
+                tsession("click", N, *target)
+                code, results = start.result()
+                if code != 0:
+                    say(False, "the share starts before reload")
+                    return
+                node = results["streams"][0][0]
+
+        # An established connection ends with the old server. The session
+        # keeps the listening socket for its successor.
+        with socket.socket(socket.AF_UNIX) as old:
+            old.settimeout(15)
+            old.connect(env["OLO_SOCKET"])
+            old.sendall(b'{"type":"list_windows"}\n')
+            with old.makefile() as lines:
+                json.loads(lines.readline())
+                tsession("reload", N)
+                if lines.readline():
+                    raise RuntimeError("the old compositor still answers")
+        # Terminal appears in the list before its first buffer arrives.
+        # Let app_server restore its placement and focus before asking
+        # for a new dialog on the reloaded desktop.
+        def restored():
+            return any(w["app_id"] == "olo.terminal" and w.get("focused") and w.get("content") and not w.get("settling") for w in windows())
+
+        if not wait("Terminal after reload", 12, restored):
+            say(False, "Terminal returns after reload")
+            return
+        panel = worker.submit(call, "FileChooser", "OpenFile", "osssa{sv}", path + "/request/test/file", app, "", "Open after reload", {})
+        cancel = wait("a file panel after reload", 8, lambda: button(env, "Cancel"))
+        if cancel:
+            tsession("click", N, *cancel)
+        say(bool(cancel) and panel.result()[0] == 1, "the file panel opens and answers Cancel while sharing after reload")
+        if cancel:
+            # A broken answer channel also cancels. Check that the chosen
+            # path reaches the same caller with its request still open.
+            target = Path(env["HOME"]) / "After reload.txt"
+            options = {"current_file": dbus.ByteArray(os.fsencode(target) + b"\0")}
+            panel = worker.submit(call, "FileChooser", "SaveFile", "osssa{sv}", path + "/request/test/save", app, "", "Save after reload", options)
+            save = wait("Save after reload", 8, lambda: button(env, "Save"))
+            if save:
+                tsession("click", N, *save)
+            code, result = panel.result()
+            say(bool(save) and code == 0 and result.get("uris") == [target.as_uri()], "the Save panel returns the chosen path after reload", str(result))
+        why = read(env, node, f"{SCRATCH}/after-reload.png", SCREEN)
+        say(why is None, "the original share still gives pictures after reload", why or "")
+        call("Session", "Close", "", at=session)
 
 
 def main():
     keep = "--keep" in sys.argv[1:]
-    need = [PORTAL, os.path.join(BIN, "olo-bus"), os.path.join(BIN, "olo-terminal"), os.path.join(BIN, "olo-app-server")]
+    need = [os.path.join(BIN, name) for name in ("olo-portal", "olo-bus", "olo-terminal", "olo-app-server", "olo-session")]
     missing = [p for p in need if not os.path.exists(p)] + [n for n in ("pipewire", "wireplumber") if not shutil.which(n)]
     if missing:
-        sys.exit(f"share-check: missing {', '.join(missing)} (jato build -p app_server -p olo-portal -p olo-bus -p olo-terminal)")
+        sys.exit(f"share-check: missing {', '.join(missing)} (tools/dev/dev-build -p app_server -p olo-session -p olo-portal -p olo-bus -p olo-terminal)")
     os.makedirs(SCRATCH, exist_ok=True)
     try:
-        tsession("stop", N, check=False)
-        print(tsession("start", N, f"{SCREEN[0]}x{SCREEN[1]}", "--owner", str(os.getpid())).strip(), flush=True)
+        print(tsession("start", N, f"{SCREEN[0]}x{SCREEN[1]}", "--session", "--owner", "none" if keep else str(os.getpid())).strip(), flush=True)
         subprocess.run([PW, f"{SCRATCH}/pw", "start"], env=BASE, check=True, stdout=subprocess.DEVNULL)
         env = session_env()
         spawn([os.path.join(BIN, "olo-terminal")], env, f"{SCRATCH}/terminal.log")
         window = wait("the window", 20, lambda: next((w for w in windows() if w["app_id"] == "olo.terminal"), None))
         if not window:
             sys.exit("share-check: the terminal's window didn't come")
-        time.sleep(1.5)  # (Drawn, and still.)
-        window = next(w for w in windows() if w["id"] == window["id"])
+        window_id = window["id"]
+
+        def settled():
+            current = next((w for w in windows() if w["id"] == window_id), None)
+            if current and not current.get("settling") and (size := current.get("content")) and min(size["width"], size["height"]) > 0:
+                return current
+
+        window = wait("the terminal to finish drawing", 20, settled)
+        if not window:
+            sys.exit("share-check: the terminal window did not reach its final size")
         # (Device pixels: the session's screen is SCREEN of them, at 2×.)
         of_window = (window["content"]["width"] * 2, window["content"]["height"] * 2)
         of_screen = SCREEN
@@ -234,6 +409,8 @@ def main():
             time.sleep(1.5)
             spawn([FRONTEND], dict(env, XDG_CURRENT_DESKTOP="Olo", XDG_DESKTOP_PORTAL_DIR=conf), f"{SCRATCH}/xdg-desktop-portal.log")
             time.sleep(2.5)
+            portal_case(env, bus, 1, "Return", of_screen, asks=True, once=True, refuse="28")
+            portal_case(env, bus, 2, "Escape", of_window, asks=True, once=True, refuse="1")
             portal_case(env, bus, 2, "a window", of_window, asks=True)
             portal_case(env, bus, 2, "a window again at once", of_window, asks=False)
             portal_case(env, bus, 1, "a screen and its restore token", of_screen, asks=True, restore=True)
@@ -241,6 +418,8 @@ def main():
             portal_case(env, bus, 1, "another one-time screen", of_screen, asks=True, once=True)
             portal_case(env, bus, 2, "a one-time window", of_window, asks=True, once=True)
             portal_case(env, bus, 2, "a window after a one-time share", of_window, asks=True)
+            print("\n== remote control and a file panel during a share", flush=True)
+            dialogs(env, bus)
             say(backend.poll() is None, "the portal is still running")
             warned = [l for l in open(f"{SCRATCH}/olo-portal.log", errors="replace").read().splitlines() if "WARN" in l or "ERROR" in l]
             say(not warned, "the portal warned of nothing", "; ".join(w[-160:] for w in warned[:3]))
@@ -249,11 +428,10 @@ def main():
             if p.poll() is None:
                 p.kill()
         if keep:
-            print(f"\nkept: tsession {N}, {SCRATCH}")
+            print(f"\nkept: TSESSION_DIR={BASE['TSESSION_DIR']} tsession {N}, {SCRATCH}")
         else:
             subprocess.run([PW, f"{SCRATCH}/pw", "stop"], env=BASE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             tsession("stop", N, check=False)
-            shutil.rmtree(SCRATCH, ignore_errors=True)
     if failed:
         print(f"\nshare-check: {len(failed)} failed")
         sys.exit(1)
@@ -261,4 +439,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with runpy.run_path(os.path.join(ROOT, "tools/dev/tsession-paths"))["check_folders"](N, keep="--keep" in sys.argv[1:]) as folders:
+        SCRATCH = folders.work
+        BASE.update(TSESSION_DIR=os.environ["TSESSION_DIR"], XDG_RUNTIME_DIR=folders.runtime)
+        main()

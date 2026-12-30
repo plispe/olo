@@ -178,8 +178,8 @@ pub struct Conv {
     pub revealed: HashSet<MsgId>,
     pub typing_sent: f64,
     pub focus_field: bool,
-    /// What's under the pointer: a message and what clicking it does.
-    pub hover: Option<(MsgId, Option<Hit>)>,
+    /// The pointer in the scrolling content, including after a wheel turn.
+    pointer: Option<Point<Pixels>>,
     /// The messages as last painted, for the pointer.
     painted: Rc<RefCell<Vec<Painted>>>,
 }
@@ -211,6 +211,7 @@ struct PlanKey {
     unread_from: Option<MsgId>,
     h24: bool,
     today: i32,
+    language: &'static str,
     revealed: usize,
     many: bool,
     width: u32,
@@ -271,7 +272,7 @@ impl Conv {
             revealed: HashSet::new(),
             typing_sent: 0.0,
             focus_field: true,
-            hover: None,
+            pointer: None,
             painted: Rc::default(),
         }
     }
@@ -432,7 +433,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                 status.clone(),
                 style::DETAIL_SIZE,
                 style::ui_font(FontWeight::NORMAL),
-                if live { look.accent } else { style::disabled_text(&p) },
+                if live { look.accent } else { style::secondary_text(&p) },
                 room,
             );
             olo_kit::agent::record(gr, olo_kit::agent::Node::label(status.clone(), s));
@@ -441,7 +442,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
             }
             gr.paint_sector(info.center(), px(8.0 - 0.7), px(8.0 + 0.7), 0.0, std::f32::consts::TAU, ink);
             style::label(gr, info.center().x, info.center().y, Align::Center, "i", 11.0, style::ui_font(FontWeight::BOLD), ink);
-            olo_kit::agent::record(gr, olo_kit::agent::Node::button("Chat Info", info));
+            olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Chat Info"), info));
             style::hline_above(gr, head.origin.x, head.right(), head.bottom(), c(p.shadow).opacity(0.5));
         }));
     }
@@ -530,7 +531,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
     let scale = cx.scale_factor();
     let theme_key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (p.mode as u8, p.document_background, p.keyboard_navigation).hash(&mut h);
+        (p.mode as u8, p.document_background, p.document_text, p.keyboard_navigation).hash(&mut h);
         h.finish()
     };
     let layouts = &mut conv.layouts;
@@ -547,6 +548,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
         unread_from: conv.unread_from,
         h24: *h24,
         today: when::day_number(when::now()),
+        language: olo_kit::words::current().code,
         revealed: conv.revealed.len(),
         many: chat.kind.many(),
         width: col.round() as u32,
@@ -617,19 +619,21 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                 let (Some(msg), Some((_, laid))) = (found, conv.layouts.laid.get(&key)) else { continue };
                 let laid = laid.clone();
                 let mut picture = match &msg.media {
-                    Some(md) if md.visual() && msg.pending.is_none() => pics.get(&Pic::Thumb(msg.chat, msg.id), backend),
+                    Some(md) if md.visual() && msg.pending.is_none() => pics.get(&Pic::Thumb(msg.chat, msg.id, msg.attachment), backend),
                     _ => None,
                 };
                 // An animated sticker: its frame at its device size, once
                 // its file is here (its thumbnail till then).
                 if let (Some(Media::Sticker { animated: true, .. }), Some(r), None) = (&msg.media, laid.media, &msg.pending) {
-                    let key = (msg.chat, msg.id);
-                    let file = Pic::File(msg.chat, msg.id);
+                    let key = (msg.chat, msg.id, msg.attachment);
+                    let file = Pic::File(msg.chat, msg.id, msg.attachment);
                     if pics.file(&file).is_none() {
                         pics.fetch_file(file.clone(), backend);
                     }
                     let size = (((r.w * scale).round() as u16).max(1), ((r.h * scale).round() as u16).max(1));
-                    let hovered = conv.hover.as_ref().is_some_and(|h| h.0 == msg.id);
+                    // A long scroll can expose a sticker outside the previous drawing.
+                    let origin = point(px(MARGIN), px(lift + it.y));
+                    let hovered = conv.pointer.is_some_and(|q| bubble::contains(origin, msg, &laid, q) || bubble::hit_at(origin, msg, &laid, q).is_some());
                     if let Some(frame) = stickers.shown(key, pics.file(&file), size, hovered, now) {
                         picture = Some(frame);
                     }
@@ -644,7 +648,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                     y: it.y,
                     picture,
                     sender_pic,
-                    progress: pics.progress.get(&Pic::File(msg.chat, msg.id)).copied(),
+                    progress: pics.progress.get(&Pic::File(msg.chat, msg.id, msg.attachment)).copied(),
                     read: msg.out && msg.id <= chat.read_outbox,
                     playing,
                     selected: flashing.is_some_and(|f| f.0 == msg.id),
@@ -706,7 +710,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                 Draw::Unread(y) => {
                     let band = style::snap(gr, Bounds { origin: point(b.origin.x, origin.y + px(*y + 3.0)), size: size(b.size.width, px(DAY - 6.0)) });
                     style::fill_rect(gr, band, look2.theirs.opacity(0.85));
-                    style::label(gr, origin.x + px(col / 2.0), band.center().y, Align::Center, "Unread Messages", style::SMALL_SIZE, style::ui_font(FontWeight::BOLD), look2.link);
+                    style::label(gr, origin.x + px(col / 2.0), band.center().y, Align::Center, olo_kit::words::tr("Unread Messages"), style::SMALL_SIZE, style::ui_font(FontWeight::BOLD), look2.link);
                 }
                 Draw::Msg { m, place, laid, y, picture, sender_pic, progress, read, playing, selected } => {
                     let o = point(origin.x, origin.y + px(*y));
@@ -728,15 +732,13 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                     if laid.shape == bubble::Shape::Bubble && laid.avatar {
                         olo_kit::review::own_grid(gr, Bounds { origin: point(o.x, o.y + px(laid.bubble.bottom() - bubble::AVATAR)), size: size(px(bubble::AVATAR), px(bubble::AVATAR)) });
                     }
-                    // Compute local hit bounds once for fast rejection; advertise
-                    // the visible message body (`bubble::item_bounds`) to agents
-                    // so `bounds.center()` always hits even on narrow stickers,
-                    // large emoji, or short bubbles with wide reaction rows.
                     let local_o = point(px(MARGIN), px(lift + *y));
                     let local_whole = message_bounds(local_o, laid);
-                    let who = if m.out { "You".to_owned() } else { m.from.as_ref().map_or_else(String::new, |f| f.name.clone()) };
-                    let said = if who.is_empty() { m.summary() } else { format!("{who}: {}", m.summary()) };
-                    crate::seen(gr, olo_kit::agent::Node { role: "ListItem", name: Some(said.into()), bounds: bubble::item_bounds(o, m, laid), enabled: true, clickable: true, ..Default::default() });
+                    if let Some(bounds) = bubble::item_bounds(o, m, laid, gr.content_mask().bounds) {
+                        let who = if m.out { "You".to_owned() } else { m.from.as_ref().map_or_else(String::new, |f| f.name.clone()) };
+                        let said = if who.is_empty() { m.summary() } else { format!("{who}: {}", m.summary()) };
+                        olo_kit::agent::record(gr, olo_kit::agent::Node { role: "ListItem", name: Some(said.into()), bounds, enabled: true, clickable: true, ..Default::default() });
+                    }
                     // Where the pointer's moves matter: across each painted hit
                     // sub-rect edge (without duplicating rects already added by
                     // `hit_rects` below) so animated stickers stop the moment
@@ -754,6 +756,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
     .w_full()
     .h(px(content.max(view_h)));
     let (t_move, t_click, t_menu, t_out) = (me.clone(), me.clone(), me.clone(), me.clone());
+    let conv = tg.conv.as_ref().expect("a conversation");
     let scroller = div()
         .id("conv-messages")
         .w_full()
@@ -762,16 +765,28 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
         // (Heard only across the edges the drawing notes: messages', and
         // those of what a click acts on, where the pointer's a hand.)
         .moves_matter_at_edges()
+        .on_scroll_of(
+            &conv.scroll,
+            cx.listener(|tg: &mut Tg, _: &Point<Pixels>, cx| {
+                if let Some(c) = tg.conv.as_mut()
+                    && c.pointer.is_some()
+                {
+                    c.pointer = Some(cx.mouse_position() - cx.listener_bounds().origin);
+                }
+                cx.invalidate();
+            }),
+        )
         .on_mouse_move(move |e: &MouseMoveEvent, cx| {
             let local = e.position - cx.listener_bounds().origin;
             t_move.update(cx, move |tg, cx| {
                 let Some(c) = tg.conv.as_mut() else { return };
+                let was = c.pointer.and_then(|q| c.hit_at(q));
                 let now = c.hit_at(local);
                 // (Onto an animated sticker or off one: it plays or stops.)
                 let sticker = |h: &Option<(MsgId, Option<Hit>)>| h.as_ref().is_some_and(|h| tg.stickers.is_shown((c.chat, h.0)));
-                let moved = now.as_ref().map(|h| h.0) != c.hover.as_ref().map(|h| h.0);
-                let redraw = moved && (sticker(&now) || sticker(&c.hover));
-                c.hover = now;
+                let moved = now.as_ref().map(|h| h.0) != was.as_ref().map(|h| h.0);
+                let redraw = moved && (sticker(&now) || sticker(&was));
+                c.pointer = Some(local);
                 if redraw {
                     cx.invalidate();
                 }
@@ -781,7 +796,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
             if !*on {
                 t_out.update(cx, move |tg, cx| {
                     let Some(c) = tg.conv.as_mut() else { return };
-                    let was = c.hover.take();
+                    let was = c.pointer.take().and_then(|q| c.hit_at(q));
                     if was.is_some_and(|h| tg.stickers.is_shown((c.chat, h.0))) {
                         cx.invalidate();
                     }
@@ -819,14 +834,16 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                 });
             });
         });
-    let conv = tg.conv.as_ref().expect("a conversation");
-    let list_el =
-        div().absolute().left(list.origin.x).top(list.origin.y).w(list.size.width).h(list.size.height).child(
-            ScrollView::new(&conv.scroll).border(false).background(rgba(look.ground)).auto_hide(true).on_scroll(cx.listener(|_: &mut Tg, _: &Point<Pixels>, cx| cx.invalidate())).child(scroller),
-        );
+    let list_el = div()
+        .absolute()
+        .left(list.origin.x)
+        .top(list.origin.y)
+        .w(list.size.width)
+        .h(list.size.height)
+        .child(ScrollView::new(&conv.scroll).border(false).background(rgba(look.ground)).auto_hide(true).child(scroller));
     let mut overlay: Vec<Element> = Vec::new();
     if !loaded || empty {
-        let (text, dim) = (if !loaded { "Loading messages…" } else { "No messages here yet." }, look.dim);
+        let (text, dim) = (olo_kit::words::tr(if !loaded { "Loading messages…" } else { "No messages here yet." }), look.dim);
         overlay.push(
             canvas(move |gr, b| {
                 let at = style::label(gr, b.center().x, b.center().y, Align::Center, text, style::PLAIN_SIZE, style::ui_font(FontWeight::NORMAL), dim);
@@ -855,7 +872,7 @@ pub fn render(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                 if unread > 0 {
                     style::pill(gr, cc.x - px(10.0), b.origin.y - px(2.0), &unread.to_string(), 9.5, style::ui_font(FontWeight::BOLD), look.accent, white());
                 }
-                olo_kit::agent::record(gr, olo_kit::agent::Node::button("Scroll to Newest", b));
+                olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Scroll to Newest"), b));
             })
             .absolute()
             .left(b.origin.x)
@@ -981,10 +998,12 @@ fn subtitle(chat: &olo_tg::Chat, store: &crate::store::Store, topic: Option<MsgI
     }
     match chat.kind {
         ChatKind::Saved => olo_kit::words::tr("your cloud storage").into(),
-        ChatKind::Bot => "bot".into(),
+        ChatKind::Bot => olo_kit::words::tr("bot").into(),
         ChatKind::User => chat.seen.as_ref().map_or_else(|| olo_kit::words::tr("last seen recently").into(), |s| s.describe(when::now())),
-        ChatKind::Channel => chat.members.map_or_else(|| "channel".into(), |n| format!("{} subscribers", bubble::short_count(n))),
-        ChatKind::Group | ChatKind::Forum => chat.members.map_or_else(|| "group".into(), |n| format!("{n} members")),
+        ChatKind::Channel => {
+            chat.members.map_or_else(|| olo_kit::words::tr("channel").into(), |n| olo_kit::words::formatted_count(n.into(), "{n} subscriber", "{n} subscribers", &bubble::short_count(n)))
+        }
+        ChatKind::Group | ChatKind::Forum => chat.members.map_or_else(|| olo_kit::words::tr("group").into(), |n| olo_kit::words::grouped_count(n.into(), "{n} member", "{n} members")),
     }
 }
 
@@ -1139,17 +1158,17 @@ pub fn composer(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                     bar.size.width - px(80.0),
                 );
                 close_mark(gr, x.center(), if x_hot { c(p.panel_text) } else { style::disabled_text(&p) });
-                olo_kit::agent::record(gr, olo_kit::agent::Node::button("Cancel Reply", x));
+                olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Cancel Reply"), x));
             }
             for (t, hot) in files.clone().into_iter().zip(file_hots.clone()) {
                 paint_tile(gr, &t, hot);
             }
             if rec.is_some() {
                 close_mark(gr, attach.center(), if attach_hot { c(p.panel_text) } else { style::disabled_text(&p) });
-                olo_kit::agent::record(gr, olo_kit::agent::Node::button("Cancel Recording", attach));
+                olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Cancel Recording"), attach));
             } else {
                 paperclip(gr, attach.center(), if attach_hot { look.accent } else { style::disabled_text(&p) });
-                olo_kit::agent::record(gr, olo_kit::agent::Node::button("Attach Files", attach));
+                olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Attach Files"), attach));
             }
             let well = style::snap(gr, well);
             gr.paint_quad(olo_kit::quad(well, px(18.0), c(p.document_background), style::hairline(gr), c(olo_kit::palette::mix(p.panel_background, p.panel_text, 0.22)), olo_kit::BorderStyle::Solid));
@@ -1160,17 +1179,17 @@ pub fn composer(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                     let red = c(p.failure);
                     disc(gr, send.center(), 17.0, if send_hot { red } else { red.opacity(0.45) });
                     microphone(gr, send.center(), white());
-                    olo_kit::agent::record(gr, olo_kit::agent::Node::button("Send Voice Message", send));
+                    olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Send Voice Message"), send));
                 }
                 Some((false, ..)) => {
                     disc(gr, send.center(), 17.0, if send_hot { bubble::blend(look.accent, black(), 0.1) } else { look.accent });
                     plane(gr, send.center(), white());
-                    olo_kit::agent::record(gr, olo_kit::agent::Node::button("Send Voice Message", send));
+                    olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Send Voice Message"), send));
                 }
                 None if mic => {
                     disc(gr, send.center(), 17.0, if send_hot { bubble::blend(look.accent, black(), 0.1) } else { look.accent });
                     microphone(gr, send.center(), white());
-                    olo_kit::agent::record(gr, olo_kit::agent::Node::button("Record Voice Message", send));
+                    olo_kit::agent::record(gr, olo_kit::agent::Node::button(olo_kit::words::tr("Record Voice Message"), send));
                 }
                 None => {
                     let face = if can_send { look.accent } else { look.accent.opacity(0.35) };
@@ -1179,7 +1198,14 @@ pub fn composer(tg: &mut Tg, rect: Bounds<Pixels>, cx: &mut Cx<Tg>) -> Element {
                     plane(gr, send.center(), white());
                     olo_kit::agent::record(
                         gr,
-                        olo_kit::agent::Node { role: "Button", name: Some(if editing { "Save" } else { "Send" }.into()), bounds: send, enabled: can_send, clickable: can_send, ..Default::default() },
+                        olo_kit::agent::Node {
+                            role: "Button",
+                            name: Some(olo_kit::words::tr(if editing { "Save" } else { "Send" }).into()),
+                            bounds: send,
+                            enabled: can_send,
+                            clickable: can_send,
+                            ..Default::default()
+                        },
                     );
                 }
             }
@@ -1299,7 +1325,7 @@ fn voice_strip(gr: &mut Painter, well: Bounds<Pixels>, held: bool, send_hot: boo
     let right = well.right() - px(16.0);
     let hint_w = if hint.is_empty() { px(0.0) } else { style::text_width(hint, style::DETAIL_SIZE, font.clone()).ceil() + px(12.0) };
     if !hint.is_empty() {
-        style::label(gr, right, mid, Align::Right, hint, style::DETAIL_SIZE, font, style::disabled_text(&p));
+        style::label(gr, right, mid, Align::Right, hint, style::DETAIL_SIZE, font, style::secondary_on(&p, p.document_background));
     }
     // Bars: 2 points wide, 4 apart, as loud as each 100 ms was (from
     // -50 dB to the top).
@@ -1381,7 +1407,7 @@ fn paint_tile(gr: &mut Painter, t: &Tile, hot: bool) {
             olo_kit::icons::paint(gr, style::snap_centred(gr, point(at.origin.x + px(26.0), at.center().y), 32.0, 32.0), icon);
             let x = at.origin.x + px(52.0);
             style::label(gr, x, at.center().y - px(8.0), Align::Left, name.clone(), style::DETAIL_SIZE, style::ui_font(FontWeight::NORMAL), c(p.panel_text));
-            style::label(gr, x, at.center().y + px(9.0), Align::Left, size.clone(), style::DETAIL_SIZE, style::ui_font(FontWeight::NORMAL), style::disabled_text(p));
+            style::label(gr, x, at.center().y + px(9.0), Align::Left, size.clone(), style::DETAIL_SIZE, style::ui_font(FontWeight::NORMAL), style::secondary_on(p, p.document_background));
             if *name != t.whole {
                 olo_kit::cut::note(gr, t.whole.clone(), Bounds::from_corners(point(x, at.origin.y), at.bottom_right()));
             }

@@ -95,8 +95,8 @@ impl IntoElement for AlertFrame {
         // frame is as tall as it needs: a window that follows what it
         // shows, `WindowOptions::fits_content`, grows with a form's
         // fields. In a taller window it fills it.)
-        // (Its margins are boxes of their own, not padding: taffy counts
-        // a flex item's padding twice in the least it may be.)
+        // Keep the stripe behind the icon and the text in its own
+        // column, including when this frame starts lower on a page.
         let gap = |w: f32, h: f32| div().w(px(w)).h(px(h)).flex_shrink_0();
         let column = div().flex_1().min_w_0().flex().flex_col().child(gap(0.0, m::WINDOW_INSET + lower)).children(self.children).child(gap(0.0, m::WINDOW_INSET));
         div().relative().size_full().flex().child(backdrop).child(gap(ALERT_TEXT_X, 0.0)).child(column).child(gap(m::WINDOW_INSET, 0.0))
@@ -121,9 +121,10 @@ pub fn button_row() -> Element {
     div().flex().flex_row().justify_end().items_center().gap(px(m::SPACING + 2.0))
 }
 
-/// An alert's title: one line, bold.
+/// A bold title with the capitals level with the icon's first visible
+/// row, as in an ordinary alert. A wrapped heading starts there too.
 pub fn alert_title(text: impl Into<SharedString>) -> super::StringView {
-    super::StringView::new(text).bold(true).height(m::LABEL_ROW)
+    super::StringView::new(text).bold(true).height(m::LABEL_ROW).raised(MESSAGE_RISE)
 }
 
 /// What a password alert can be answered with besides typing, said under
@@ -188,17 +189,20 @@ impl Conversation {
 
     /// The field's label: PAM's prompt, ending in a colon.
     pub fn label(&self) -> String {
-        self.prompt.as_ref().map_or("Password:".to_owned(), |(t, _)| {
-            let t = t.trim();
-            if t.ends_with(':') { t.to_owned() } else { format!("{t}:") }
-        })
+        self.prompt.as_ref().map_or_else(
+            || crate::words::tr("Password:").to_owned(),
+            |(t, _)| {
+                let t = t.trim();
+                if t.ends_with(':') { t.to_owned() } else { format!("{t}:") }
+            },
+        )
     }
 
     /// What shows under the field: Checking…, an error, or PAM's message,
     /// and whether it's an error.
     pub fn note(&self) -> Option<(String, bool)> {
         if self.checking {
-            Some(("Checking…".to_owned(), false))
+            Some((crate::words::tr("Checking…").to_owned(), false))
         } else if !self.error.is_empty() {
             Some((self.error.clone(), true))
         } else if !self.info.is_empty() {
@@ -250,7 +254,7 @@ impl IntoElement for ConversationField {
         }
         col = col.child(self.field);
         if let Some((note, error)) = self.note {
-            let color = if error { style::c(p.failure) } else { style::disabled_text(&p) };
+            let color = if error { style::failure_ink(&p, p.panel_background) } else { style::disabled_text(&p) };
             col = col.child(StringView::new(note).wrap(true).color(color));
         }
         col
@@ -327,6 +331,20 @@ fn explanation_height(text: &str, width: f32) -> f32 {
     (lines as f32 * style::PLAIN_SIZE * style::LINE_HEIGHT + gaps as f32 * QUESTION_GAP).ceil()
 }
 
+/// A question in bold, wrapped to the width it's given: the first part of a [`message`], and
+/// the title of a dialog that sets its own text out where that is too long for the one line
+/// of [`alert_title`].
+pub fn question(text: impl Into<SharedString>) -> Element {
+    div().relative().w_full().line_height(olo_interface::relative(style::LINE_HEIGHT)).font_weight(FontWeight::BOLD).child(text.into())
+}
+
+/// The height of [`question`] wrapped to `width`.
+pub fn question_height(text: &str, width: f32) -> f32 {
+    let mut wrapper = olo_interface::text_system().line_wrapper(style::ui_font(FontWeight::BOLD), px(style::PLAIN_SIZE));
+    let lines: usize = text.split('\n').map(|line| 1 + wrapper.wrap_line(&[olo_interface::LineFragment::text(line)], px(width)).count()).sum();
+    (lines as f32 * style::PLAIN_SIZE * style::LINE_HEIGHT).ceil()
+}
+
 /// An alert's message: where it is a question and what it means, a blank
 /// line between ("Restart the Window Server?\n\nThe screen goes blank
 /// …"), the question in bold and the rest under it, [`QUESTION_GAP`]
@@ -338,14 +356,14 @@ fn explanation_height(text: &str, width: f32) -> f32 {
 pub fn message(text: impl Into<SharedString>) -> Element {
     let text: SharedString = crate::words::of(text);
     match text.split_once("\n\n") {
-        Some((question, rest)) => div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(div().relative().w_full().line_height(olo_interface::relative(style::LINE_HEIGHT)).font_weight(FontWeight::BOLD).child(question.to_owned()))
-            .child(div().h(px(QUESTION_GAP)).flex_shrink_0())
-            .child(explanation(rest))
-            .into_element(),
+        Some((asked, rest)) => {
+            // The word report saw the whole alert before layout split it.
+            if crate::words::was_said(&text) {
+                crate::words::said(asked);
+                crate::words::said(rest);
+            }
+            div().w_full().flex().flex_col().child(question(asked.to_owned())).child(div().h(px(QUESTION_GAP)).flex_shrink_0()).child(explanation(rest)).into_element()
+        }
         None => explanation(&text),
     }
 }
@@ -353,11 +371,7 @@ pub fn message(text: impl Into<SharedString>) -> Element {
 /// The height of [`message`] wrapped to `width`.
 pub fn message_height(text: &str, width: f32) -> f32 {
     match text.split_once("\n\n") {
-        Some((question, rest)) => {
-            let mut wrapper = olo_interface::text_system().line_wrapper(style::ui_font(FontWeight::BOLD), px(style::PLAIN_SIZE));
-            let lines: usize = question.split('\n').map(|line| 1 + wrapper.wrap_line(&[olo_interface::LineFragment::text(line)], px(width)).count()).sum();
-            (lines as f32 * style::PLAIN_SIZE * style::LINE_HEIGHT).ceil() + QUESTION_GAP + explanation_height(rest, width)
-        }
+        Some((asked, rest)) => question_height(asked, width) + QUESTION_GAP + explanation_height(rest, width),
         None => explanation_height(text, width),
     }
 }
@@ -687,7 +701,15 @@ pub fn open_alert(cx: &mut WindowCx, title: &str, icon: &str, message: &str, but
 /// Opens a BAlert as [`open_alert`] does whose button `keeps` answers and leaves it open
 /// (Copy Link, beside the OK that closes it: copied, the alert still says what it was
 /// about). `on_choose` hears that button each time it is pressed.
-pub fn open_alert_keeping(cx: &mut WindowCx, title: &str, icon: &str, message: &str, buttons: &[&str], keeps: usize, on_choose: impl Fn(&Option<usize>, &mut WindowCx) + 'static) -> Option<LocalWindow<Alert>> {
+pub fn open_alert_keeping(
+    cx: &mut WindowCx,
+    title: &str,
+    icon: &str,
+    message: &str,
+    buttons: &[&str],
+    keeps: usize,
+    on_choose: impl Fn(&Option<usize>, &mut WindowCx) + 'static,
+) -> Option<LocalWindow<Alert>> {
     let (options, mut alert) = alert(title, icon, message, buttons, None, Chosen::Owner(cx.window_id(), Rc::new(on_choose)));
     alert.keeps = Some(keeps);
     // (Escape takes the default, the button that closes it: the first, as it is elsewhere,
@@ -1090,7 +1112,16 @@ impl Drop for Opening {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn open_app(title: &str, icon: &str, message: &str, buttons: &[&str], place: Option<crate::RaisePlace>, on_choose: Arc<dyn Fn(Option<usize>) + Send + Sync>, chain: Option<AlertChain>, no_parent: bool) -> WindowHandle<Alert> {
+fn open_app(
+    title: &str,
+    icon: &str,
+    message: &str,
+    buttons: &[&str],
+    place: Option<crate::RaisePlace>,
+    on_choose: Arc<dyn Fn(Option<usize>) + Send + Sync>,
+    chain: Option<AlertChain>,
+    no_parent: bool,
+) -> WindowHandle<Alert> {
     let (title, icon, message) = (title.to_owned(), icon.to_owned(), message.to_owned());
     let buttons: Vec<String> = buttons.iter().map(|b| b.to_string()).collect();
     // (Sized here: text is measured on any thread.)
@@ -1125,6 +1156,16 @@ fn open_app(title: &str, icon: &str, message: &str, buttons: &[&str], place: Opt
 /// to something that can't be taken back ("Delete", then "Deny": both
 /// keys deny, the click deletes).
 pub fn open_app_alert_escaping(title: &str, icon: &str, message: &str, buttons: &[&str], escape: usize, on_choose: impl Fn(Option<usize>) + Send + Sync + 'static) -> WindowHandle<Alert> {
+    app_choice(title, icon, message, buttons, escape, false, on_choose)
+}
+
+/// Ask the person to approve a permission. The alert has no agent commands.
+/// Put Cancel last so both Return and Escape leave permissions unchanged.
+pub fn open_protected_alert(title: &str, icon: &str, message: &str, buttons: &[&str], on_choose: impl Fn(Option<usize>) + Send + Sync + 'static) -> WindowHandle<Alert> {
+    app_choice(title, icon, message, buttons, buttons.len().saturating_sub(1), true, on_choose)
+}
+
+fn app_choice(title: &str, icon: &str, message: &str, buttons: &[&str], escape: usize, protected: bool, on_choose: impl Fn(Option<usize>) + Send + Sync + 'static) -> WindowHandle<Alert> {
     let (title, icon, message) = (title.to_owned(), icon.to_owned(), message.to_owned());
     let buttons: Vec<String> = buttons.iter().map(|b| b.to_string()).collect();
     let on_choose: Arc<dyn Fn(Option<usize>) + Send + Sync> = Arc::new(on_choose);
@@ -1132,6 +1173,9 @@ pub fn open_app_alert_escaping(title: &str, icon: &str, message: &str, buttons: 
     let (options, _) = alert(&title, &icon, &message, &labels, None, Chosen::App(on_choose.clone()));
     crate::open_window(options, move |cx| {
         cx.activate_window();
+        if protected {
+            crate::agent::protect(cx, true);
+        }
         let labels: Vec<&str> = buttons.iter().map(String::as_str).collect();
         let mut alert = alert(&title, &icon, &message, &labels, None, Chosen::App(on_choose)).1;
         alert.escape = escape;
@@ -1234,6 +1278,91 @@ pub fn ask_to_save(cx: &mut WindowCx, app: &str, name: &str, leaving: Leaving, t
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "lint")]
+    #[test]
+    fn the_word_report_keeps_translated_alert_paragraphs_together() {
+        use super::{AlertFrame, Cx, Element, IntoElement as _, ParentElement as _, View, message};
+        use crate::{WindowOptions, lint, open_window};
+
+        let dir = crate::test_dir::new("alert-words-");
+        let report = dir.path().join("unasked");
+        if lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+            child.env("OLO_DATA", concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).env("OLO_WORDS_UNSEEN", &report);
+        })
+        .is_some()
+        {
+            let log = std::fs::read_to_string(report).unwrap();
+            assert!(log.lines().any(|line| line.ends_with("\tA separate runtime paragraph.")), "{log}");
+            assert!(!log.contains("Das letzte Terminal") && !log.contains("Dabei werden auch"), "{log}");
+            return;
+        }
+        struct Notice(String);
+        impl View for Notice {
+            type Message = ();
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                AlertFrame::new("warning").child(message(self.0.clone())).child(message(String::from("A separate runtime question?\n\nA separate runtime paragraph."))).into_element()
+            }
+        }
+        let _lint = lint::Lint::new();
+        crate::words::set("de");
+        let text = crate::tr!(
+            "The last terminal in “{}” on “{}” exited. Close the empty session?\n\nClosing a session stops any programs another client starts there before the server receives the request.",
+            "Garden",
+            "Cedar"
+        );
+        assert!(text.contains("„Garden“") && text.contains("„Cedar“"), "{text}");
+        let window = open_window(WindowOptions::alert("Rex", 740., 260.), move |_| Notice(text));
+        let lines = lint::drawn(&window, |cx| crate::agent::tree(cx).nodes).into_iter().filter(|n| !n.offscreen).flat_map(|n| [n.name, n.value]).flatten().collect::<Vec<_>>();
+        for beginning in ["Das letzte Terminal", "Dabei werden auch", "A separate runtime"] {
+            assert!(lines.iter().any(|line| line.starts_with(beginning)), "{beginning}: {lines:?}");
+        }
+        window.close();
+    }
+
+    #[cfg(feature = "lint")]
+    #[test]
+    fn password_alerts_translate_their_own_words_and_keep_pams_prompt() {
+        if crate::lint::own_program(std::thread::current().name().unwrap()).is_some() {
+            return;
+        }
+        crate::words::set("de");
+        let mut conversation = super::Conversation::default();
+        conversation.ask("Password:".into(), false);
+        assert_eq!(conversation.label(), "Password:");
+        conversation.sent();
+        assert_eq!(conversation.label(), "Passwort:");
+        assert_eq!(conversation.note(), Some(("Wird geprüft …".into(), false)));
+    }
+
+    #[cfg(feature = "lint")]
+    #[test]
+    fn a_titled_alert_starts_its_capitals_level_with_the_icon_art() {
+        use super::{AlertFrame, Cx, Element, IntoElement as _, ParentElement as _, View, alert_title, m, style};
+        use crate::{WindowOptions, lint, open_window, review};
+
+        struct Approval;
+        impl View for Approval {
+            type Message = ();
+            fn body(&mut self, _: &mut Cx<Self>) -> Element {
+                AlertFrame::new("warning").child(alert_title("Approve access")).into_element()
+            }
+        }
+        let _lint = lint::Lint::new();
+        let window = open_window(WindowOptions::alert("Approval", 380., 120.), |_| Approval);
+        let mut gaps = Vec::new();
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            lint::drawn(&window, move |cx| cx.set_headless_scale(scale));
+            lint::until_drawn(&window, "the scaled alert", move |_, cx| cx.scale_factor() == scale);
+            let lines = lint::drawn(&window, review::drawn_text);
+            let title = lines.first().expect("the heading was clipped");
+            let top = title.baseline - title.size * style::CAP_HEIGHT;
+            // AlertFrame aligns the icon's first visible row with the window inset.
+            gaps.push((scale, top - m::WINDOW_INSET));
+        }
+        window.close();
+        assert!(gaps.iter().all(|(_, gap)| gap.abs() <= 1.), "capitals below icon art in points at each scale: {gaps:?}");
+    }
+
     /// The stripe is darker than the panel in both looks, by about as
     /// much contrast in each (Opus's look, 2026-11-29: by night it was
     /// lighter, and nearly gone).

@@ -77,7 +77,7 @@ const SENT: u16 = 60;
 /// Window (seconds) within which an outgoing message appearing in MAP `sent`
 /// with the same text is treated as the same reply we already recorded when
 /// sending from Olo (in case the phone assigned a new handle moving outbox → sent).
-const OUTGOING_DEDUP_SECS: i64 = 180;
+const OUTGOING_DEDUP_SECS: u64 = 180;
 /// How often a phone that hasn't allowed this computer is tried.
 const ALLOW_EVERY: Duration = Duration::from_secs(10);
 /// How long the phone's owner is waited for so (and, an iPhone,
@@ -175,6 +175,32 @@ fn unstick_backoff(tries: usize) -> u64 {
     UNSTICK_BACKOFF[tries.saturating_sub(1).min(UNSTICK_BACKOFF.len() - 1)]
 }
 
+fn message_note(name: &str, text: Option<&str>, code: bool) -> Note {
+    olo_kit::words::choose();
+    let mut note = Note::new(name).style(NoteStyle::Message).icon("phone").action("read", olo_kit::words::tr("Mark as Read")).reply(olo_kit::words::tr("Reply"));
+    note = note.body(text.unwrap_or_else(|| olo_kit::words::tr("New message")));
+    if code {
+        note = note.action("copy", olo_kit::words::tr("Copy Code"));
+    }
+    note
+}
+
+fn code_question(screen: &str, host: &str, from: &str) -> Note {
+    olo_kit::words::choose();
+    Note::new(olo_kit::tr!("Agent Screen “{}” is waiting for a code", screen))
+        .body(olo_kit::tr!("At {}. Give it the code from {}?", host, from))
+        .icon("phone")
+        .kind(olo_kit_base::notify::NoteKind::Important)
+        .sticky(true)
+        .action("give", olo_kit::words::tr("Give Code"))
+        .action("no", olo_kit::words::tr("Not Now"))
+}
+
+fn failed_reply_note(why: &str) -> Note {
+    olo_kit::words::choose();
+    Note::new(olo_kit::words::tr("Not sent")).body(olo_kit::words::of_said(why)).kind(olo_kit_base::notify::NoteKind::Error)
+}
+
 fn first_party(s: &str) -> &str {
     s.split(';').map(str::trim).find(|p| !p.is_empty()).unwrap_or("")
 }
@@ -183,17 +209,27 @@ fn counterpart<'a>(row: &'a Listed, outgoing: bool) -> (&'a str, &'a str) {
     if outgoing { (first_party(&row.recipient), first_party(&row.recipient_name)) } else { (row.sender.trim(), row.sender_name.trim()) }
 }
 
-fn matches_existing_outgoing(existing: &Message, text: &str, at: i64, subject_may_be_cut: bool) -> bool {
-    if !existing.outgoing || (existing.at - at).abs() > OUTGOING_DEDUP_SECS {
+/// Two different replies can have the same first 24 characters. Keep
+/// both previews until the phone supplies the bodies, even if one
+/// preview matches a complete reply sent from Olo.
+fn merge_sent(messages: &mut Vec<Message>, i: usize, whole: &HashSet<String>, android: bool) -> bool {
+    let complete = |m: &Message| m.handle.is_empty() || whole.contains(&m.handle) || !may_be_cut_for(&m.text, android);
+    let message = &messages[i];
+    if !message.outgoing || !complete(message) {
         return false;
     }
-    let a = existing.text.trim();
-    let b = text.trim();
-    if a == b {
-        return true;
+    let Some(j) =
+        messages.iter().position(|old| old.outgoing && old.handle != message.handle && old.at.abs_diff(message.at) <= OUTGOING_DEDUP_SECS && old.text.trim() == message.text.trim() && complete(old))
+    else {
+        return false;
+    };
+    if messages[j].handle.is_empty() {
+        messages[j].handle = message.handle.clone();
     }
-    subject_may_be_cut && !b.is_empty() && a.starts_with(b)
+    messages.remove(i);
+    true
 }
+
 /// A failure the same as the last is logged again after this, with how
 /// many times it has been (else a service that keeps trying, and keeps
 /// failing alike, says nothing: its log read as if it had stopped).
@@ -385,6 +421,10 @@ impl Drop for Pending {
     }
 }
 
+fn contact_numbers(contacts: &[pbap::Contact]) -> impl Iterator<Item = &str> + Clone {
+    contacts.iter().flat_map(|c| c.phones.iter().map(String::as_str))
+}
+
 /// What a notification of ours is about.
 #[derive(Clone)]
 enum About {
@@ -547,6 +587,9 @@ struct Service {
     seen: HashSet<String>,
     /// The messages whose text is known whole (`kept::Kept::whole`).
     whole: HashSet<String>,
+    /// Some until we check a cache from before replies were compared
+    /// in full. Keys identify the sent messages awaiting their bodies.
+    old_replies: Option<HashMap<String, Listed>>,
     codes: Vec<Pending>,
     next_code: u64,
     browsers: HashMap<u64, Browser>,
@@ -792,18 +835,8 @@ fn watch(limit: Duration, stuck: impl Fn() + Send + 'static) -> mpsc::Sender<boo
     tx
 }
 
-pub fn run() -> ! {
-    let (tx, rx) = mpsc::channel::<Ev>();
-    let to = tx.clone();
-    let _watch = olo_kit_base::watch::watch([PhoneSettings::path()], move |_| {
-        let _ = to.send(Ev::Settings);
-    });
-    let to = tx.clone();
-    let notes = Notifier::with_events("Phone", "olo-phone", move |e| {
-        let _ = to.send(Ev::Note(e));
-    });
-    serve(tx.clone());
-    let mut s = Service {
+fn service(tx: mpsc::Sender<Ev>, notes: Notifier, settings: PhoneSettings) -> Service {
+    Service {
         profiles: None,
         profiles_at: None,
         solicit: None,
@@ -853,13 +886,14 @@ pub fn run() -> ! {
         le_ask_at: None,
         contacts_at: None,
         contacts_tries: 0,
-        settings: PhoneSettings::load(),
-        state: PhoneState { pid: std::process::id(), ..Default::default() },
+        settings,
+        state: PhoneState { pid: std::process::id(), start: olo_protocol::program::started(std::process::id() as i32).ok().flatten().unwrap_or_default(), ..Default::default() },
         published: None,
         contacts: Vec::new(),
         threads: Vec::new(),
         seen: HashSet::new(),
         whole: HashSet::new(),
+        old_replies: None,
         codes: Vec::new(),
         next_code: 0,
         browsers: HashMap::new(),
@@ -868,7 +902,21 @@ pub fn run() -> ! {
         notes,
         about: Vec::new(),
         tx,
-    };
+    }
+}
+
+pub fn run() -> ! {
+    let (tx, rx) = mpsc::channel::<Ev>();
+    let to = tx.clone();
+    let _watch = olo_kit_base::watch::watch([PhoneSettings::path()], move |_| {
+        let _ = to.send(Ev::Settings);
+    });
+    let to = tx.clone();
+    let notes = Notifier::with_events("Phone", "olo-phone", move |e| {
+        let _ = to.send(Ev::Note(e));
+    });
+    serve(tx.clone());
+    let mut s = service(tx, notes, PhoneSettings::load());
     let beat = watchdog();
     let _ = beat.send(true);
     s.register();
@@ -924,6 +972,38 @@ fn le_ask_due(le_ask_at: Option<Instant>, others_open: bool, others_since: Optio
 }
 
 impl Service {
+    /// Stop the old phone's session before loading the next phone.
+    fn leave_phone(&mut self, phone: Option<&link::Phone>) {
+        // A retry can keep its queue, a different phone cannot. The
+        // old notice can still be answered from the notification center.
+        if self.phone.as_ref().is_some_and(|previous| phone.is_none_or(|p| p.address.is_empty() || p.address != previous.address)) {
+            for held in std::mem::take(&mut self.held) {
+                self.fail_held(held);
+            }
+            self.about.retain(|(id, about)| {
+                if matches!(about, About::Message(..)) {
+                    self.notes.close(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.end_session();
+        self.others_end();
+        (self.others_since, self.others_at, self.others_fails, self.le_ask_at) = (None, None, 0, None);
+        (self.tries, self.busy, self.hangs, self.silent, self.refused) = (0, 0, 0, 0, 0);
+        (self.retry_at, self.paged_at, self.unstuck_at) = (None, None, None);
+        self.lost_at = phone.filter(|p| !p.bredr_connected.unwrap_or(p.connected)).map(|_| Instant::now());
+        (self.unstick, self.unstick_tries, self.let_go, self.report_retries) = (false, 0, false, false);
+        self.state.trouble.clear();
+        (self.threads, self.contacts, self.seen, self.whole) = (Vec::new(), Vec::new(), HashSet::new(), HashSet::new());
+        self.old_replies = None;
+        self.codes.clear();
+        (self.state.conversations, self.state.unread, self.state.contacts, self.state.code_at) = (0, 0, false, None);
+        self.keep_at = None;
+    }
+
     /// What the loop wakes for, each by name: a round of asking ending, a
     /// code getting too old, a try of the phone again, a link's answer
     /// due.
@@ -1108,20 +1188,8 @@ impl Service {
             // (Its owner is waited for afresh each time it comes.)
             self.allow_since = None;
         }
-        if phone.as_ref().map(|p| &p.path) != self.phone.as_ref().map(|p| &p.path) {
-            // Another phone, or none: what the last one had is let go.
-            self.end_session();
-            self.others_end();
-            (self.others_since, self.others_at, self.others_fails, self.le_ask_at) = (None, None, 0, None);
-            (self.tries, self.busy, self.hangs, self.silent, self.refused) = (0, 0, 0, 0, 0);
-            (self.retry_at, self.paged_at, self.unstuck_at) = (None, None, None);
-            self.lost_at = phone.as_ref().filter(|p| !p.bredr_connected.unwrap_or(p.connected)).map(|_| Instant::now());
-            (self.unstick, self.unstick_tries, self.let_go, self.report_retries) = (false, 0, false, false);
-            self.state.trouble.clear();
-            (self.threads, self.contacts, self.seen, self.whole) = (Vec::new(), Vec::new(), HashSet::new(), HashSet::new());
-            self.codes.clear();
-            (self.state.conversations, self.state.unread, self.state.contacts, self.state.code_at) = (0, 0, false, None);
-            self.keep_at = None;
+        if phone.as_ref().map(|p| (&p.path, &p.address)) != self.phone.as_ref().map(|p| (&p.path, &p.address)) {
+            self.leave_phone(phone.as_ref());
             match &phone {
                 // What was kept of it when the service last ran: there
                 // at once, before the phone has been asked anything.
@@ -1131,6 +1199,7 @@ impl Service {
                         self.threads = kept.threads;
                         self.seen = kept.seen.into_iter().collect();
                         self.whole = kept.whole.into_iter().collect();
+                        self.old_replies = (!kept.replies_checked).then(HashMap::new);
                         self.contacts = kept.contacts.into_iter().map(|c| pbap::Contact { name: c.name, phones: c.phones, emails: c.emails }).collect();
                         // (Named as the contacts are read now: what was
                         // kept may be from before a number in two cards
@@ -1603,6 +1672,7 @@ impl Service {
             threads: self.threads.clone(),
             seen,
             whole,
+            replies_checked: self.old_replies.is_none(),
             contacts: self.contacts.iter().map(|c| Person { name: c.name.clone(), phones: c.phones.clone(), emails: c.emails.clone() }).collect(),
         };
         if let Err(e) = crate::kept::save(&kept) {
@@ -1638,7 +1708,19 @@ impl Service {
         }
         let (tx, generation, path) = (self.tx.clone(), self.generation, phone.path.clone());
         let let_go = std::mem::take(&mut self.let_go);
-        let unstick = std::mem::take(&mut self.unstick);
+        // A call can start in the three seconds between BlueZ's busy
+        // reply and this retry. Count a reset only when we request it.
+        let unstick = std::mem::take(&mut self.unstick) && self.call_here.is_none();
+        if unstick {
+            self.unstick_tries += 1;
+            self.unstuck_at = Some(Instant::now());
+            tracing::info!(
+                "phone: Bluetooth has said it's busy with the phone {} times running ({}): told to let go of what it's stuck on, and asked again (attempt {})",
+                self.busy,
+                if phone.connected { "connected" } else { "not connected" },
+                self.unstick_tries
+            );
+        }
         self.opening_until = Some(Instant::now() + OPEN_ANSWER + if unstick { Duration::from_secs(15) } else { Duration::ZERO });
         let _ = std::thread::Builder::new().name("phone-open".into()).spawn(move || {
             if unstick && let Err(e) = profiles.unstick(&path, paced(UNSTICK_SETTLE)) {
@@ -1852,14 +1934,7 @@ impl Service {
                 let stuck = conn_busy && self.busy >= UNSTICK_AFTER && self.call_here.is_none();
                 let unstick_wait = paced(Duration::from_secs(unstick_backoff(self.unstick_tries)));
                 if stuck && self.unstuck_at.is_none_or(|at| at.elapsed() >= unstick_wait) {
-                    self.unstick_tries += 1;
-                    tracing::info!(
-                        "phone: Bluetooth has said it's busy with the phone {} times running ({}): told to let go of what it's stuck on, and asked again (attempt {})",
-                        self.busy,
-                        if connected { "connected" } else { "not connected" },
-                        self.unstick_tries
-                    );
-                    (self.unstick, self.unstuck_at) = (true, Some(Instant::now()));
+                    self.unstick = true;
                 }
                 let wait = if busy && (self.busy <= BUSY_SOON || self.unstick) { 3 } else { self.away_wait() };
                 self.tries += 1;
@@ -1912,6 +1987,7 @@ impl Service {
                         let _ = cmds.send(Cmd::Send { to: h.to, text: h.text, note: h.note, answer: h.answer });
                     }
                 }
+                self.check_old_replies(&sent);
                 self.take_listed(inbox, false);
                 self.take_listed(sent, true);
                 // Its contacts (names for numbers): asked for now, and
@@ -1936,6 +2012,9 @@ impl Service {
                 self.check_at = (!self.told).then(|| Instant::now() + paced(CHECK_UNTOLD));
             }
             FromSession::SentListed(sent) => {
+                if self.old_replies.as_ref().is_some_and(HashMap::is_empty) {
+                    self.check_old_replies(&sent);
+                }
                 self.take_listed(sent, true);
                 self.count();
             }
@@ -2001,7 +2080,7 @@ impl Service {
                     self.keep_for_next_run();
                 }
                 if let (Err(why), Some(note)) = (&done, note) {
-                    self.notes.show(Some(note), Note::new("Not sent").body(why.clone()).kind(olo_kit_base::notify::NoteKind::Error));
+                    self.notes.show(Some(note), failed_reply_note(why));
                 }
                 if let Some(answer) = answer {
                     let _ = answer.send(Reply { ok: done.is_ok(), error: done.err(), ..Default::default() });
@@ -2081,16 +2160,70 @@ impl Service {
         }
     }
 
-    /// A message's text, whole: in place of its beginning (asked for
-    /// once, whatever came of it).
-    fn whole_came(&mut self, handle: String, text: Option<String>) {
-        if let Some(text) = text.filter(|t| !t.is_empty())
-            && let Some(m) = self.threads.iter_mut().flat_map(|t| &mut t.messages).find(|m| m.handle == handle)
-            && m.text != text
-        {
-            m.text = text;
+    /// Older versions could discard a sent reply on a prefix match.
+    /// Leave the seen set alone. It also covers rejected messages.
+    /// Ask only about handles missing from every conversation and
+    /// still listed in this phone's sent folder with the old match.
+    fn check_old_replies(&mut self, sent: &[Listed]) {
+        let Some(cmds) = &self.session else { return };
+        let Some(missing) = &mut self.old_replies else { return };
+        missing.clear();
+        if sent.is_empty() {
+            return;
         }
-        self.whole.insert(handle);
+        let android = self.state.kind == Kind::Android;
+        missing.extend(
+            sent.iter()
+                .filter(|row| self.seen.contains(&row.handle) && self.whole.contains(&row.handle) && may_be_cut_for(&row.subject, android) && !row.subject.trim().is_empty())
+                .map(|row| (row.handle.clone(), row.clone())),
+        );
+        for m in self.threads.iter().flat_map(|t| &t.messages) {
+            if missing.is_empty() {
+                break;
+            }
+            missing.remove(&m.handle);
+        }
+        missing.retain(|_, row| {
+            let Some(at) = when(&row.datetime) else { return false };
+            let key = crate::conversation_key(&self.threads, counterpart(row, true).0, contact_numbers(&self.contacts));
+            if key.is_empty() {
+                return false;
+            }
+            let Some(thread) = self.threads.iter().find(|t| t.key == key) else { return false };
+            thread.messages.iter().any(|m| m.outgoing && m.at.abs_diff(at) <= OUTGOING_DEDUP_SECS && m.text.trim().starts_with(row.subject.trim()))
+        });
+        for handle in missing.keys() {
+            let _ = cmds.send(Cmd::Whole(handle.clone()));
+        }
+        if missing.is_empty() {
+            self.old_replies = None;
+            self.keep_at.get_or_insert(Instant::now() + KEEP_AFTER);
+        }
+    }
+
+    /// Replace a preview with the full text. A reply that looked like
+    /// another reply can now be compared, even if the preview was exact.
+    fn whole_came(&mut self, handle: String, text: Option<String>) {
+        if let Some(pending) = &mut self.old_replies
+            && let Some(row) = pending.remove(&handle)
+        {
+            if pending.is_empty() {
+                self.old_replies = None;
+                self.keep_at.get_or_insert(Instant::now() + KEEP_AFTER);
+            }
+            if let Some(text) = text.filter(|t| t.trim().starts_with(row.subject.trim())) {
+                self.keep(&row, text, true);
+            }
+            return;
+        }
+        self.whole.insert(handle.clone());
+        let Some(text) = text.filter(|t| !t.is_empty()) else { return };
+        for thread in &mut self.threads {
+            let Some(i) = thread.messages.iter().position(|m| m.handle == handle) else { continue };
+            thread.messages[i].text = text;
+            merge_sent(&mut thread.messages, i, &self.whole, self.state.kind == Kind::Android);
+            break;
+        }
     }
 
     /// Ask BlueZ for a channel to the phone's contacts; and, until they
@@ -2127,7 +2260,7 @@ impl Service {
     /// The conversation with `address` (made if there's none), named by
     /// the contacts, else as `named`, else by the address itself.
     fn thread_for(&mut self, address: &str, named: &str) -> usize {
-        let key = pbap::key(address);
+        let key = crate::conversation_key(&self.threads, address, contact_numbers(&self.contacts));
         if let Some(i) = self.threads.iter().position(|t| t.key == key) {
             return i;
         }
@@ -2147,20 +2280,12 @@ impl Service {
         let ti = self.thread_for(&addr, &named);
         let at = when(&row.datetime).unwrap_or_else(|| now() as i64);
         let t = &mut self.threads[ti];
-        if outgoing {
-            let cut = may_be_cut_for(&text, self.state.kind == Kind::Android);
-            if let Some(existing) = t.messages.iter_mut().find(|m| matches_existing_outgoing(m, &text, at, cut)) {
-                if existing.handle.is_empty() && !row.handle.is_empty() {
-                    existing.handle = row.handle.clone();
-                }
-                if !row.handle.is_empty() {
-                    self.whole.insert(row.handle.clone());
-                }
-                return None;
-            }
-        }
         let mi = t.messages.iter().position(|m| m.at > at).unwrap_or(t.messages.len());
         t.messages.insert(mi, Message { handle: row.handle.clone(), text, at, outgoing, read: outgoing || row.read });
+        if merge_sent(&mut t.messages, mi, &self.whole, self.state.kind == Kind::Android) {
+            self.whole.insert(row.handle.clone());
+            return None;
+        }
         Some((ti, mi))
     }
 
@@ -2196,12 +2321,7 @@ impl Service {
             self.next_code
         });
         if self.settings.notify == Notify::Messages {
-            olo_kit::words::choose();
-            let mut note = Note::new(thread.name.clone()).style(NoteStyle::Message).icon("phone").action("read", olo_kit::words::tr("Mark as Read")).reply(olo_kit::words::tr("Reply"));
-            note = note.body(if self.settings.show_text { message.text.clone() } else { olo_kit::words::tr("New message").into() });
-            if id.is_some() {
-                note = note.action("copy", "Copy Code");
-            }
+            let note = message_note(&thread.name, self.settings.show_text.then_some(message.text.as_str()), id.is_some());
             let key = thread.key.clone();
             let note_id = self.notes.show(None, note);
             self.remember(note_id, About::Message(key, id));
@@ -2214,12 +2334,16 @@ impl Service {
     /// Send `text` to `to`: a conversation's key, or a number or an
     /// address.
     fn send(&mut self, to: &str, text: String, note: Option<NoteId>, answer: Option<mpsc::Sender<Reply>>) {
-        let to = self.threads.iter().find(|t| t.key == to).map_or_else(|| to.trim().to_owned(), |t| t.address.clone());
         let refuse = |why: &str, answer: Option<mpsc::Sender<Reply>>| {
             if let Some(answer) = answer {
                 let _ = answer.send(Reply { ok: false, error: Some(why.to_owned()), ..Default::default() });
             }
         };
+        if note.is_none() && crate::needs_country_code(&self.threads, to, contact_numbers(&self.contacts)) {
+            return refuse(olo_kit::words::en("Use the full phone number, including the country code."), answer);
+        }
+        let to = self.threads.iter().find(|t| t.key == to).map_or_else(|| to.trim(), |t| t.address.as_str());
+        let to = pbap::number(to).unwrap_or_else(|| to.to_owned());
         match &self.session {
             Some(cmds) if self.state.link == Link::Ready => {
                 if let Err(mpsc::SendError(Cmd::Send { answer, .. })) = cmds.send(Cmd::Send { to, text, note, answer }) {
@@ -2237,7 +2361,7 @@ impl Service {
             }
             _ => {
                 if let Some(note) = note {
-                    self.notes.show(Some(note), Note::new("Not sent").body("The phone isn’t connected.").kind(olo_kit_base::notify::NoteKind::Error));
+                    self.notes.show(Some(note), failed_reply_note("The phone isn’t connected."));
                 }
                 refuse("The phone isn’t connected.", answer);
             }
@@ -2322,10 +2446,7 @@ impl Service {
                     } else {
                         self.report_retries = true;
                         self.unstick_tries = 0;
-                        if self.busy > 0 && self.call_here.is_none() {
-                            self.unstick = true;
-                            self.unstuck_at = Some(Instant::now());
-                        }
+                        self.unstick = self.busy > 0 && self.call_here.is_none();
                         if self.session.is_none() && !self.opening {
                             self.open();
                         }
@@ -2561,15 +2682,7 @@ impl Service {
             How::Fill => self.send_code(id, browser, &tab, true),
             How::Ask => {
                 let screen = with_screens[i].0.clone().unwrap_or_default();
-                let from = c.from.clone();
-                olo_kit::words::choose();
-                let note = Note::new(olo_kit::tr!("Agent Screen “{}” is waiting for a code", screen))
-                    .body(olo_kit::tr!("At {}. Give it the code from {}?", tab.host, from))
-                    .icon("phone")
-                    .kind(olo_kit_base::notify::NoteKind::Important)
-                    .sticky(true)
-                    .action("give", "Give Code")
-                    .action("no", "Not Now");
+                let note = code_question(&screen, &tab.host, &c.from);
                 let note_id = self.notes.show(None, note);
                 self.remember(note_id, About::Agent(id));
                 if let Some(c) = self.codes.iter_mut().find(|c| c.id == id) {
@@ -2661,6 +2774,15 @@ impl Service {
         }
     }
 
+    fn fail_held(&self, h: Held) {
+        if let Some(note) = h.note {
+            self.notes.show(Some(note), failed_reply_note("The phone isn’t connected."));
+        }
+        if let Some(answer) = h.answer {
+            let _ = answer.send(Reply { ok: false, error: Some(olo_kit::words::en("The phone isn’t connected.").into()), ..Default::default() });
+        }
+    }
+
     /// Rounds that have waited long enough are decided; codes too old
     /// go; a phone out of reach is tried again when it's time.
     fn tick(&mut self) {
@@ -2707,12 +2829,7 @@ impl Service {
             let (late, held): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.until <= t);
             self.held = held;
             for h in late {
-                if let Some(note) = h.note {
-                    self.notes.show(Some(note), Note::new("Not sent").body("The phone isn’t connected.").kind(olo_kit_base::notify::NoteKind::Error));
-                }
-                if let Some(answer) = h.answer {
-                    let _ = answer.send(Reply { ok: false, error: Some(olo_kit::words::en("The phone isn’t connected.").into()), ..Default::default() });
-                }
+                self.fail_held(h);
             }
         }
         // Its other notifications, tried again; the phone asked again
@@ -2978,7 +3095,153 @@ fn serve(tx: mpsc::Sender<Ev>) {
 }
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_dir.rs"]
+mod test_dir;
+
+#[cfg(test)]
 mod tests {
+    // A conversations request publishes olo-phone.json before it replies.
+    fn in_private_runtime() -> bool {
+        let mut runtime = None;
+        olo_kit::lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+            let dir = runtime.insert(super::test_dir::new("phone-runtime-"));
+            child.env("XDG_RUNTIME_DIR", dir.path());
+        })
+        .is_none()
+    }
+
+    #[test]
+    fn a_contact_without_messages_disambiguates_the_first_local_message() {
+        use super::*;
+        if !in_private_runtime() {
+            return;
+        }
+        let mut service = service(mpsc::channel().0, Notifier::unconnected(), PhoneSettings::default());
+        service.threads = vec![Conversation { key: "2025550111".into(), address: "+12025550111".into(), ..Default::default() }];
+        service.contacts = vec![pbap::Contact { name: "Jun".into(), phones: vec!["+442025550111".into()], ..Default::default() }];
+        let (commands, sent) = mpsc::channel();
+        service.session = Some(commands);
+        service.state.link = Link::Ready;
+        let (answer, rejected) = mpsc::channel();
+        service.ask(Request::Send { to: "2025550111".into(), text: "A".into() }, false, answer);
+        assert!(sent.try_recv().is_err());
+        assert!(!rejected.try_recv().unwrap().ok);
+        service.from_session(FromSession::Listed {
+            inbox: vec![Listed { handle: "B".into(), sender: "2025550111".into(), read: true, datetime: "20261118T120000Z".into(), ..Default::default() }],
+            sent: vec![],
+        });
+        let (tx, rows) = mpsc::channel();
+        service.ask(Request::Conversations, false, tx);
+        let rows = rows.try_recv().unwrap().conversations.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|t| t.address == "+12025550111" && t.messages.is_empty()));
+        assert!(rows.iter().any(|t| t.address == "2025550111" && t.messages.len() == 1));
+    }
+
+    #[test]
+    fn a_saved_international_conversation_keeps_its_key_and_only_its_own_messages() {
+        use super::*;
+        if !in_private_runtime() {
+            return;
+        }
+        let mut service = service(mpsc::channel().0, Notifier::unconnected(), PhoneSettings::default());
+        // An older saved address had a ten-digit key, also the end
+        // of another recipient's number.
+        let old: crate::kept::Kept = serde_json::from_value(serde_json::json!({
+            "phone": "private-a",
+            "threads": [{"key":"2025550111", "name":"Jun", "address":"+44 20 2555 0111", "messages":[{"handle":"01","read":true}]}]
+        }))
+        .unwrap();
+        service.threads = old.threads;
+        let incoming = |handle: &str, sender: &str| Listed { handle: handle.into(), sender: sender.into(), read: true, datetime: "20261118T120000Z".into(), ..Default::default() };
+        service.from_session(FromSession::Listed { inbox: vec![incoming("03", "+442025550111"), incoming("02", "+12025550111")], sent: vec![] });
+        let (tx, rx) = mpsc::channel();
+        service.ask(Request::Conversations, false, tx);
+        let rows = rx.try_recv().unwrap().conversations.unwrap();
+        assert_eq!(rows.len(), 2);
+        let uk = rows.iter().find(|t| t.key == "2025550111").unwrap();
+        assert_eq!(uk.address, "+44 20 2555 0111");
+        assert_eq!(uk.messages.iter().map(|m| m.handle.as_str()).collect::<Vec<_>>(), ["01", "03"]);
+        let other = rows.iter().find(|t| t.key != uk.key).unwrap();
+        assert_eq!(other.address, "+12025550111");
+        assert_eq!(other.messages.len(), 1);
+        assert_eq!(other.messages[0].handle, "02");
+
+        let (commands, sent) = mpsc::channel();
+        service.session = Some(commands);
+        service.state.link = Link::Ready;
+        let (answer, rejected) = mpsc::channel();
+        service.ask(Request::Send { to: "2025550111".into(), text: "A".into() }, false, answer);
+        assert!(sent.try_recv().is_err());
+        assert!(!rejected.try_recv().unwrap().ok);
+        for number in ["+442025550111", "+12025550111"] {
+            service.ask(Request::Send { to: number.into(), text: "A".into() }, false, mpsc::channel().0);
+            assert!(matches!(sent.try_recv(), Ok(Cmd::Send { to, .. }) if to == number));
+        }
+    }
+
+    #[test]
+    fn a_held_send_and_a_notification_reply_stay_with_the_original_phone() {
+        use super::*;
+        let phone = |name: &str| link::Phone {
+            address: name.into(),
+            path: format!("/test/{name}"),
+            name: name.into(),
+            kind: link::Kind::Other,
+            connected: false,
+            bredr_connected: None,
+            contacts: false,
+            battery: None,
+        };
+        for changed in [false, true] {
+            let notes = Notifier::unconnected();
+            let note = notes.new_id();
+            let mut service = service(mpsc::channel().0, notes, PhoneSettings::default());
+            service.phone = Some(phone("first"));
+            service.state.link = Link::Connecting;
+            service.opening = true;
+            service.remember(note, About::Message("2025550111".into(), None));
+            let (tx, reply) = mpsc::channel();
+            service.ask(Request::Send { to: "+12025550111".into(), text: "A".into() }, false, tx);
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            if changed {
+                let next = phone("second");
+                service.leave_phone(Some(&next));
+                service.phone = Some(next);
+            }
+            let (out, received) = mpsc::channel();
+            service.session = Some(out);
+            service.from_session(FromSession::Up { inbox: vec![Listed { handle: "a1".into(), sender: "+12025550111".into(), read: true, ..Default::default() }], sent: Vec::new() });
+            service.note(NoteEvent::Replied { id: note, text: "B".into() });
+            let sent = received.try_iter().filter(|cmd| matches!(cmd, Cmd::Send { .. })).count();
+            assert_eq!(sent, if changed { 0 } else { 2 });
+            if changed {
+                assert!(!reply.try_recv().unwrap().ok);
+            }
+        }
+    }
+
+    #[test]
+    fn phone_banners_keep_names_messages_and_actions_in_german() {
+        crate::test_language::in_locale("de", "UTC", &[("OLO_SOCKET", "/dev/null")], || {
+            let note = super::message_note("O'Neil", Some("Open"), true);
+            assert_eq!(note.summary, "O'Neil");
+            assert_eq!(note.body, "Open");
+            assert_eq!(note.actions, [("read".to_owned(), "Als gelesen markieren".to_owned()), ("copy".to_owned(), "Code kopieren".to_owned())]);
+            let ask = super::code_question("Screen 2", "example.invalid", "O'Neil");
+            assert_eq!(ask.summary, "Agenten-Bildschirm „Screen 2“ wartet auf einen Code");
+            assert_eq!(ask.body, "Bei example.invalid. Ihm den Code von O'Neil geben?");
+            assert_eq!(ask.actions, [("give".to_owned(), "Code weitergeben".to_owned()), ("no".to_owned(), "Nicht jetzt".to_owned())]);
+            let failure = super::failed_reply_note("The phone isn’t connected.");
+            assert_eq!(failure.summary, "Nicht gesendet");
+            assert_eq!(failure.body, "Das Telefon ist nicht verbunden.");
+            assert_eq!(super::failed_reply_note("OBEX 0x53").body, "OBEX 0x53");
+            let busy = super::no_channel_says("O'Neil", "", true, true, 0, false);
+            assert_eq!(busy, "Bluetooth is busy with “O'Neil”. Reconnecting automatically…");
+            assert_eq!(olo_kit::words::of_said(&busy), "Bluetooth ist mit „O'Neil“ beschäftigt. Die Verbindung wird automatisch wiederhergestellt…");
+        });
+    }
+
     #[test]
     #[ignore]
     fn history_fix1_phone_log_child() {
@@ -3260,11 +3523,16 @@ mod tests {
         assert_eq!(counterpart(&row, false), ("+15550000000", "Me"));
 
         let sent_from_olo = Message { handle: String::new(), text: "See you at the lake house on Saturday around noon!".into(), at: 1_786_528_800, outgoing: true, read: true };
-        let incoming = Message { outgoing: false, ..sent_from_olo.clone() };
-        assert!(matches_existing_outgoing(&sent_from_olo, "See you at the lake house on Saturday around noon!", 1_786_528_820, false));
-        assert!(matches_existing_outgoing(&sent_from_olo, "See you at the lake house", 1_786_528_820, true));
-        assert!(!matches_existing_outgoing(&sent_from_olo, "See you at the lake house", 1_786_528_820, false));
-        assert!(!matches_existing_outgoing(&sent_from_olo, "See you at the lake house on Saturday around noon!", 1_786_529_500, false));
-        assert!(!matches_existing_outgoing(&incoming, "See you at the lake house on Saturday around noon!", 1_786_528_800, false));
+        let copy = Message { handle: row.handle.clone(), at: sent_from_olo.at + 20, ..sent_from_olo.clone() };
+        let mut replies = vec![sent_from_olo, copy.clone()];
+        let whole = HashSet::from([row.handle.clone()]);
+        assert!(!merge_sent(&mut replies, 1, &HashSet::new(), true), "unconfirmed preview");
+        assert!(merge_sent(&mut replies, 1, &whole, true));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].handle, row.handle);
+        replies.push(Message { handle: "30000002".into(), at: copy.at + 700, ..copy.clone() });
+        assert!(!merge_sent(&mut replies, 1, &whole, false), "sent again much later");
+        replies.push(Message { handle: "30000003".into(), outgoing: false, ..copy });
+        assert!(!merge_sent(&mut replies, 2, &whole, false), "incoming");
     }
 }

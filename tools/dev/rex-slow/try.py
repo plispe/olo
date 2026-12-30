@@ -23,7 +23,7 @@
                                               be opened: the click arrived, with the address)
     try.py copy                               a program in the terminal copies by OSC 52, a few words and then
                                               300 kB: what the session's clipboard then holds (olo-pbpaste,
-                                              built in dev: cargo build -p olo-pb)
+                                              built in dev: tools/dev/dev-build -p olo-pb)
     try.py timed [DELAY_MS] [--helper]        letters typed a tenth of a second apart into the far side by itself
                                               (no app: the client crate's own measurement, tests/host.rs), each
                                               letter's echo timed, one write at a time and each sent as typed;
@@ -65,6 +65,7 @@
                                               was asked for that host by Rex, and with the permission taken back
                                               nothing answers there
 
+For prebuilt programs, set CARGO_TARGET_DIR to the target directory and TSESSION_PROFILE to the profile.
 PROGRAM: shell, box, box-nosync, line (tui.py's stand-ins), or a command line."""
 import contextlib, glob, os, shutil, signal, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -72,7 +73,9 @@ import rig
 from rig import *
 what, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
 program = next((a for a in args if not a.isdigit() and not a.startswith("--")), "shell")
-if what == "typed":
+if what in ("--help", "-h"):
+    print(__doc__)
+elif what == "typed":
     ahead = "--off" not in args
     delay = int(next((a for a in args if a.isdigit()), "600"))
     with Rig(program, delay=delay, type_ahead=ahead) as r:
@@ -155,7 +158,7 @@ elif what == "copy":
             if "=" in line:
                 k, v = line.split("=", 1); env[k] = v.strip("'\"")
         def pasted():
-            ran = subprocess.run([f"{R3}/target/debug/olo-pbpaste"], env=env, capture_output=True, text=True, timeout=20)
+            ran = subprocess.run([f"{DEV}/olo-pbpaste"], env=env, capture_output=True, text=True, timeout=20)
             if ran.returncode != 0: print("olo-pbpaste:", ran.returncode, ran.stderr.strip()[:200])
             return ran.stdout
         # (Each at a line typed: what is copied with nobody connected is nobody's to take.)
@@ -171,9 +174,12 @@ elif what == "timed":
     try:
         sock = r.host()
         env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "OLO_SOCKET")}
-        env.update(OLO_REX_TEST_HOST=f"unix://{sock}", JATO_CACHE_TESTS="0")
-        builder = "jato" if shutil.which("jato") else "cargo"
-        out = subprocess.run([builder, "test", "-q", "-p", "olo-rex-client", "--test", "host", "typing_over_the_link_is_timed", "--", "--ignored", "--nocapture"], cwd=R3, env=env, capture_output=True, text=True, timeout=900)
+        # Time the test directly so Jato's observer is outside the measurement.
+        built = BUILD["artifacts"](["test", "-p", "olo-rex-client", "--test", "host", "--no-run"], env=env)
+        test, = (m for m in built if m["profile"]["test"])
+        env.update(OLO_REX_TEST_HOST=f"unix://{sock}")
+        out = subprocess.run([test["executable"], "typing_over_the_link_is_timed", "--ignored", "--nocapture"],
+                             cwd=os.path.dirname(test["manifest_path"]), env=env, capture_output=True, text=True, timeout=900)
         print("\n".join(l for l in (out.stdout + out.stderr).splitlines() if l and not l.startswith(("warning", "package:", "workspace:", "running", "test "))))
         if out.returncode:
             sys.exit(out.returncode)
@@ -322,7 +328,7 @@ elif what in ("claude", "codex", "agy") and args[:1] == ["agents-one"]:
             r.ts("move", r.name, *at(dx, dy))
         if agent != "agy":
             r.ts("wheel", r.name, "-1")
-        answered = r.wait(lambda: "answer:[]" in read(), 15)
+        answered = r.wait(lambda: "selection:[1]\nanswer:[]" in read(), 15)
         check(f"{agent}: answered Yes (Return) once its time came, the pointer moved" + (" and the wheel turned" if agent != "agy" else "") + " over it meanwhile", answered, read())
         told_of_the_mouse = r.wait(lambda: reports() > was, 3) if agent != "agy" else reports() == 0
         check(f"{agent}: " + ("its program was told of the pointer (so the above is of a pane that hears it)" if agent != "agy" else "which asks for no mouse, was told of none"), told_of_the_mouse, reports())
@@ -349,7 +355,7 @@ elif what in ("claude", "codex", "agy") and args[:1] == ["agents-one"]:
         time.sleep(6)
         check(f"{agent}: and not answered for the person, well past its time", answers() == 1 and not counting(), read())
         r.ts("key", r.name, "28")
-        theirs = r.wait(lambda: answers() == 2, 5)
+        theirs = r.wait(lambda: answers() == 2 and "selection:[" in read().partition("question:[two]")[2], 5)
         check(f"{agent}: answered by the person's own Return", theirs, read())
         # At its prompt, quiet: told to keep going, the pointer moving over the pane all the while (the pointer
         # is not typing here either: each move began the quiet again, so an agent under a moving pointer was
@@ -785,7 +791,7 @@ elif what == "tracker":
         def app_nodes(pid, title_prefix=None):
             s = socklib.socket(socklib.AF_UNIX); s.settimeout(4)
             try:
-                s.connect(f"/run/user/{os.getuid()}/olo-menus-{pid}.sock")
+                s.connect(f"{RUNTIME}/olo-menus-{pid}.sock")
                 s.sendall(b'{"tree":true}\n')
                 t = json.loads(s.makefile().readline() or "[]")
             except (OSError, ValueError):
@@ -809,7 +815,7 @@ elif what == "tracker":
         def app_invoke(pid, cmd):
             s = socklib.socket(socklib.AF_UNIX); s.settimeout(6)
             try:
-                s.connect(f"/run/user/{os.getuid()}/olo-menus-{pid}.sock")
+                s.connect(f"{RUNTIME}/olo-menus-{pid}.sock")
                 s.sendall((json.dumps({"invoke": cmd}) + "\n").encode())
                 return json.loads(s.makefile().readline() or "null")
             except (OSError, ValueError) as e:
@@ -820,7 +826,7 @@ elif what == "tracker":
         ready = r.wait(lambda: os.path.exists(files_sock) and any(h.get("label") == "far" and h.get("state") == "connected" for h in rpc({"op": "hosts"}).get("hosts", [])), 30, every=0.2)
         check("rex files socket lists connected far host", ready, rpc({"op": "hosts"}) if os.path.exists(files_sock) else "no socket")
         # 1. Open Tracker directly on `rex://far/<work>` via --reveal (same path Open in Tracker uses).
-        r.ts("run", r.name, f"OLO_REX_FILES_SOCKET={files_sock}", f"{R3}/target/debug/olo-tracker", "--reveal", f"rex://far{work}")
+        r.ts("run", r.name, f"OLO_REX_FILES_SOCKET={files_sock}", f"{DEV}/olo-tracker", "--reveal", f"rex://far{work}")
         tracker_win = r.wait(lambda: next((w for w in r.windows() if "tracker-far" in w.get("title", "")), None), 25, every=0.25)
         tpid = tracker_win["pid"] if tracker_win else None
         listed_ui = r.wait(lambda: tpid and any("readme.txt" in str(n.get("name") or "") for n in app_nodes(tpid, "tracker-far")), 20, every=0.25)
@@ -945,10 +951,10 @@ elif what == "run":
         check("denied: exits 126 without running command", d and d.returncode == 126 and "should-not-run" not in d.stdout and "denied" in d.stderr, d and (d.returncode, d.stdout, d.stderr))
 
         # 3. Asked & Allowed -> runs on desktop with --cwd, clean env (no FAR_SECRET_LEAK), exact exit status!
-        cwd_dir = "/var/tmp/olo-rex-slow/run-cwd"
+        cwd_dir = f"{D}/run-cwd"
         os.makedirs(cwd_dir, exist_ok=True)
         def run_allow():
-            res_box["allow"] = far_run_cmd(f"run --cwd {cwd_dir} -- sh -c 'pwd; echo leak=${{FAR_SECRET_LEAK:-clean}}; echo err_line >&2; exit 7'")
+            res_box["allow"] = far_run_cmd(f"run --cwd {shlex.quote(cwd_dir)} -- sh -c 'pwd; echo leak=${{FAR_SECRET_LEAK:-clean}}; echo err_line >&2; exit 7'")
         t = threading.Thread(target=run_allow, daemon=True); t.start()
         click_alert_btn(r, "Allow")
         t.join(timeout=15)
@@ -960,10 +966,10 @@ elif what == "run":
         )
 
         # 4. Long command streamed live & cancelled on SIGINT -> desktop child dies cleanly!
-        marker = "/var/tmp/olo-rex-slow/run-cancel-pid"
+        marker = f"{D}/run-cancel-pid"
         if os.path.exists(marker): os.remove(marker)
         proc = subprocess.Popen(
-            ["sh", "-c", f"{olo_cmd} run -- sh -c 'echo $$ > {marker}; echo tick1; sleep 30'"],
+            ["sh", "-c", f"{olo_cmd} run -- sh -c 'echo $$ > \"$1\"; echo tick1; sleep 30' sh {shlex.quote(marker)}"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
@@ -1004,7 +1010,7 @@ elif what == "pool":
     # Rex carries), its line there following; its own window ("Token Manager on far": the app's, for the host)
     # opened and read; and taken away again, nothing of it left. The far host's pool listens on ports of the
     # rig's (farhost.py), the person's own pool being on this computer too, and asks a provider that isn't
-    # there. Needs: jato build -p olo-pool -p olo-rex (olo-pool's build carries the host's program).
+    # there. Needs: tools/dev/dev-build -p olo-pool -p olo-rex (olo-pool's build carries the host's program).
     with Rig("shell", delay=0, far=True) as r:
         def said(window):
             return [str(n.get("name") or n.get("value") or "") for n in r.nodes(window) if n.get("role") in ("Text", "Label", "StaticText", "Heading") and (n.get("name") or n.get("value"))]
@@ -1022,7 +1028,7 @@ elif what == "pool":
         import glob, shutil
         home = f"{D}/desk"; shutil.rmtree(home, ignore_errors=True); os.makedirs(home)
         r.ts("run", r.name, f"HOME={home}", f"XDG_CONFIG_HOME={home}/.config", f"XDG_STATE_HOME={D}/state", f"CLAUDE_CONFIG_DIR={home}/.claude", f"CODEX_HOME={home}/.codex", "PATH=/usr/bin:/bin",
-             "OLO_POOL_PORT=27991", "OLO_POOL_PROXY_PORT=27992", f"OLO_POOL_KEYFILE={home}/pool.key", "OLO_POOL_UPSTREAM=http://127.0.0.1:9", f"{R3}/target/debug/olo-pool", "--service")
+             "OLO_POOL_PORT=27991", "OLO_POOL_PROXY_PORT=27992", f"OLO_POOL_KEYFILE={home}/pool.key", "OLO_POOL_UPSTREAM=http://127.0.0.1:9", f"{DEV}/olo-pool", "--service")
         def desk(ask):
             path = r.wait(lambda: next(iter(glob.glob(f"{D}/state/**/pool.sock", recursive=True)), None), 20)
             s = socket.socket(socket.AF_UNIX); s.settimeout(15)
@@ -1230,7 +1236,7 @@ echo "Installed {name} {version}"
                   {"row": rows().get("Agent sessions"), "s1": (s1 or "")[:120], "same time": same_time, "old one there": os.path.exists(f"{project_there}/s3.jsonl")})
             # A turn added to the 30 MB transcript here: copied again, the host's helper keeping it in step, only the
             # new line goes (written in place there: the same file), not the transcript again.
-            engine = "Rex: sessions copied by the engine" in open(f"/var/tmp/olo-dev/{r.name}/olo-rex.log", errors="replace").read()
+            engine = "Rex: sessions copied by the engine" in open(f"{DESKS}/{r.name}/olo-rex.log", errors="replace").read()
             inode = os.stat(f"{project_there}/s2.jsonl").st_ino
             with open(f"{project_here}/s2.jsonl", "a") as f: f.write(json.dumps({"n": "one more", "text": "y" * 200}) + "\n")
             r.invoke("host.sessions.days:7")
@@ -1529,7 +1535,7 @@ elif what == "quic":
     import re, subprocess
     def run(env, label):
         with Rig("shell", delay=0, far=True, env=["RUST_LOG=info", *env]) as r:
-            log = f"/var/tmp/olo-dev/{r.name}/olo-rex.log"
+            log = f"{DESKS}/{r.name}/olo-rex.log"
             said = lambda: re.sub(r"\x1b\[[0-9;]*m", "", open(log, errors="replace").read())
             linked = r.wait(lambda: next((l for l in said().splitlines() if "link over UDP" in l or "own link (UDP)" in l), None), 25)
             mark = f"quic{int(time.time()) % 100000}"
@@ -1562,7 +1568,7 @@ elif what == "behind":
             elif time.monotonic() - since >= 4.0: break
         shot = r.shot("behind")
         print(f"{rate:,} bytes a second, {lines} lines: the far link was quiet again {since - t0:.1f} s after the flood began ({last['down'] - b0['down']:,} bytes came down); pictured in {shot}", flush=True)
-    said = subprocess.run(["grep", "-a", "-E", "caught up|catching", f"/var/tmp/olo-dev/{r.name}/olo-rex.log"], capture_output=True, text=True).stdout
+    said = subprocess.run(["grep", "-a", "-E", "caught up|catching", f"{DESKS}/{r.name}/olo-rex.log"], capture_output=True, text=True).stdout
     print(re.sub(r"(block|session):[0-9a-f-]+", r"\1:…", re.sub(r"\x1b\[[0-9;]*m", "", said))[-600:] or "(the app said nothing of catching up)")
 elif what == "connect":
     import re

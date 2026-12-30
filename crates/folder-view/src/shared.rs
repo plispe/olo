@@ -19,6 +19,7 @@ use olo_kit::{
     ClipboardData, ClipboardEntry, ClipboardItem, DragAction, Dropped, Menu, WindowCx, menu, places,
     widgets::{open_alert, open_app_alert},
 };
+use olo_kit_base::promise::Unkept;
 use olo_sync::Mutex;
 
 use crate::{
@@ -41,8 +42,32 @@ pub struct Leftovers {
 
 /// What Paste takes from the clipboard, best first: files (as file
 /// managers copy them), a picture, text.
-pub const PASTEABLE: &[&str] =
-    &[olo_kit_base::clipboard::FILES[0], olo_kit_base::clipboard::FILES[1], "image/png", "image/jpeg", "image/webp", "image/gif", "image/", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+pub const PASTEABLE: &[&str] = &[
+    olo_kit_base::promise::MIME,
+    olo_kit_base::clipboard::FILES[0],
+    olo_kit_base::clipboard::FILES[1],
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/",
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+];
+
+/// A host's items promised (`data`, a drag's or the clipboard's [`olo_kit_base::promise`]
+/// offer) claimed for folder `dir`: the app that reaches the host makes them there, with
+/// its own progress. On a worker; why not, said by the app.
+pub fn claim_promise(data: &[u8], dir: &Path) {
+    let Some(offer) = olo_kit_base::promise::Offer::read(data) else { return };
+    let dir = dir.to_owned();
+    std::thread::spawn(move || match olo_kit_base::promise::claim(&offer, &dir) {
+        Ok(()) => {}
+        Err(Unkept::Said(why)) => ask(FolderAsk::Said(olo_kit::tr!("Couldn’t copy from {}: {}", offer.from, why))),
+        Err(Unkept::Gone) => ask(FolderAsk::Said(olo_kit::tr!("Couldn’t copy from {}. Copy the items there again.", offer.from))),
+    });
+}
 
 /// Whether Paste would find something to take.
 pub fn can_paste() -> bool {
@@ -94,6 +119,7 @@ impl WinInfo {
 /// never waits for the disk.
 struct PlacesCache {
     places: Arc<places::Places>,
+    standard: Arc<Vec<(String, PathBuf)>>,
     read: Option<Instant>,
     reading: bool,
 }
@@ -117,7 +143,7 @@ pub fn shared() -> &'static Shared {
         hidden: AtomicBool::new(false),
         show_navigator: AtomicBool::new(true),
         undo: Mutex::new([("Undo".into(), false), ("Redo".into(), false)]),
-        places: Mutex::new(PlacesCache { places: Arc::new(places::Places::default()), read: None, reading: false }),
+        places: Mutex::new(PlacesCache { places: Arc::default(), standard: Arc::new(vec![("Home".into(), fs::home())]), read: None, reading: false }),
         infos: Mutex::new(HashMap::new()),
     })
 }
@@ -150,19 +176,60 @@ pub fn undo_names() -> [(String, bool); 2] {
     shared().undo.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub(crate) fn settings_file(name: &str) -> PathBuf {
+    olo_xdg::state_dir().join(if crate::holder().hosted() { "otalk-tracker" } else { "tracker" }).join(name)
+}
+
+// Keep a hosted window's recent folders and favorites out of Tracker's
+// file panels. Only workers call this, including the first read.
+fn hosted_places<T>(edit: impl FnOnce(&mut places::Places) -> T) -> T {
+    static LOCAL: Mutex<Option<places::Places>> = Mutex::new(None);
+    let mut guard = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    edit(guard.get_or_insert_with(|| olo_kit::store::load(&settings_file("places.json")).unwrap_or_default()))
+}
+
+pub fn visited(path: &Path) {
+    if !crate::holder().hosted() {
+        return places::visited(path);
+    }
+    hosted_places(|p| {
+        if p.recent.first().is_some_and(|dir| dir == path) {
+            return;
+        }
+        p.recent.retain(|dir| dir != path);
+        p.recent.insert(0, path.to_owned());
+        p.recent.truncate(8);
+        olo_kit::store::save(settings_file("places.json"), p);
+    });
+}
+
+pub(crate) fn set_favorite(path: &Path, on: bool) {
+    if !crate::holder().hosted() {
+        return places::set_favorite(path, on);
+    }
+    hosted_places(|p| {
+        p.favorites.retain(|dir| dir != path);
+        if on {
+            p.favorites.push(path.to_owned());
+        }
+        olo_kit::store::save(settings_file("places.json"), p);
+    });
+}
+
 pub fn places() -> Arc<places::Places> {
     let mut c = shared().places.lock().unwrap_or_else(|e| e.into_inner());
     let stale = c.read.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) && !c.reading;
     if stale {
         c.reading = true;
         std::thread::spawn(|| {
-            let mut p = places::load();
+            let mut p = if crate::holder().hosted() { hosted_places(|p| p.clone()) } else { places::load() };
             // Only folders that are there.
             p.favorites.retain(|d| d.is_dir());
             p.recent.retain(|d| d.is_dir());
+            let standard = places::standard();
             let mut c = shared().places.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = *c.places != p;
-            *c = PlacesCache { places: Arc::new(p), read: Some(Instant::now()), reading: false };
+            let changed = *c.places != p || *c.standard != standard;
+            *c = PlacesCache { places: Arc::new(p), standard: Arc::new(standard), read: Some(Instant::now()), reading: false };
             drop(c);
             if changed {
                 ask(FolderAsk::Refresh);
@@ -172,17 +239,27 @@ pub fn places() -> Arc<places::Places> {
     c.places.clone()
 }
 
+/// The Go menu always has Home, even before its first disk read finishes.
+pub(crate) fn standard_places() -> Arc<Vec<(String, PathBuf)>> {
+    shared().places.lock().unwrap_or_else(|e| e.into_inner()).standard.clone()
+}
+
 /// The places were changed here (a favourite added): read again.
 pub fn places_changed() {
     shared().places.lock().unwrap_or_else(|e| e.into_inner()).read = None;
     ask(FolderAsk::Refresh);
 }
 
-/// Copies `clip` (each form's type and data) to the clipboard. Its first
+/// Copies `clip` to the clipboard ([`clip_item`]).
+pub fn copy_clip(clip: olo_kit_base::clipboard::Clip) {
+    olo_kit::clipboard::write(clip_item(clip));
+}
+
+/// `clip` (each form's type and data) as the clipboard holds it. Its first
 /// text form, with the others that share its data, goes as one text,
 /// offered as those types again, so a field of Tracker's own pastes it as
 /// another program's does.
-pub fn copy_clip(clip: olo_kit_base::clipboard::Clip) {
+pub fn clip_item(clip: olo_kit_base::clipboard::Clip) -> ClipboardItem {
     let mut text: Option<(std::sync::Arc<[u8]>, Option<String>)> = None;
     let mut entries = Vec::new();
     for (mime, bytes) in clip {
@@ -195,7 +272,7 @@ pub fn copy_clip(clip: olo_kit_base::clipboard::Clip) {
         entries.push(ClipboardEntry::Data(ClipboardData { mime, bytes }));
     }
     entries.extend(text.and_then(|(_, t)| t).map(|t| ClipboardEntry::String(olo_kit::ClipboardString::new(t))));
-    olo_kit::clipboard::write(ClipboardItem::from_entries(entries));
+    ClipboardItem::from_entries(entries)
 }
 
 /// Open With ▸ an app (`open-with:ID`; Always: and make it the kind's,
@@ -212,8 +289,21 @@ pub fn open_with(cmd: &str, entries: &[Entry]) {
         if let Some(why) = fs::cannot_open_text(&unopened) {
             fs::cannot_open(why);
         }
-        if !fine.is_empty() {
-            olo_kit::open_with::run(&cmd, kind, fine.into_iter().map(|e| e.path).collect());
+        let mut paths = Vec::with_capacity(fine.len());
+        for e in fine {
+            let Some(remote) = fs::rex_path(&e.path) else {
+                paths.push(e.path);
+                continue;
+            };
+            // Open With and its Other… chooser hand local paths to
+            // applications. Use the same cached copy as Open.
+            match crate::remote::read_to_cache(&remote) {
+                Ok(local) => paths.push(local),
+                Err(why) => ask(FolderAsk::Said(olo_kit::tr!("Couldn’t open “{}”: {}", e.label(), why))),
+            }
+        }
+        if !paths.is_empty() {
+            olo_kit::open_with::run(&cmd, kind, paths);
         }
     });
 }
@@ -221,6 +311,9 @@ pub fn open_with(cmd: &str, entries: &[Entry]) {
 /// Empty Trash, asked over the window it was chosen in (`origin`: what it
 /// couldn't remove is said over that window too).
 pub fn confirm_empty_trash(cx: &mut WindowCx, origin: u64) {
+    if !olo_kit::tracker::can_empty_trash() {
+        return;
+    }
     let _ = open_alert(cx, "Empty Trash", "trash-full", "Are you sure you want to permanently remove all items from the Trash?", &["Cancel", "Empty Trash"], move |choice, _| {
         if *choice == Some(1) {
             ask(FolderAsk::Job { kind: JobKind::EmptyTrash, sources: Vec::new(), dest: None, origin: Some(origin) });
@@ -423,6 +516,10 @@ fn prepare_remote_drop(mime: &str, data: Vec<u8>) -> Option<PendingRemoteSave> {
 /// Owned version of [`dropped_into`] so folder drops move `drop.data` into a
 /// background remote save job with zero UI-thread payload copy.
 pub fn dropped_into_owned(mut drop: Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: Option<u64>, cx: &mut WindowCx) -> Result<Vec<String>, String> {
+    if drop.mime == olo_kit_base::promise::MIME {
+        claim_promise(&drop.data, &dest);
+        return Ok(Vec::new());
+    }
     let wants_link = drop.types.iter().any(|t| t == olo_kit::dnd::LINK_TYPE);
     let is_deskbar_app_link = wants_link && drop.mime == "text/uri-list" && drop.action != DragAction::Ask;
     if !is_deskbar_app_link && (drop.mime != "text/uri-list" || paths.is_empty()) && fs::is_remote(&dest) {
@@ -441,7 +538,23 @@ pub fn dropped_into_owned(mut drop: Dropped, paths: Vec<PathBuf>, dest: PathBuf,
 /// link to it; a picture, a link or text, a file of it. The links made
 /// (their names), or why it couldn't be done.
 pub fn dropped_into(drop: &Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: Option<u64>, cx: &mut WindowCx) -> Result<Vec<String>, String> {
-    let job = move |kind: JobKind, sources: Vec<PathBuf>, dest: PathBuf| ask(FolderAsk::Job { kind, sources, dest: Some(dest), origin });
+    dropped_into_with_job(drop, paths, dest, origin, cx, move |kind, sources, dest| ask(FolderAsk::Job { kind, sources, dest: Some(dest), origin }))
+}
+
+/// Handle a drop as in [`dropped_into`], letting the desktop reserve
+/// icon positions when a copy or move starts, including from the menu.
+pub fn dropped_into_with_job(
+    drop: &Dropped,
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    origin: Option<u64>,
+    cx: &mut WindowCx,
+    start: impl Fn(JobKind, Vec<PathBuf>, PathBuf) + 'static,
+) -> Result<Vec<String>, String> {
+    if drop.mime == olo_kit_base::promise::MIME {
+        claim_promise(&drop.data, &dest);
+        return Ok(Vec::new());
+    }
     let wants_link = drop.types.iter().any(|t| t == olo_kit::dnd::LINK_TYPE);
     // An application dragged out of Deskbar: a link to it, named as
     // the application is.
@@ -452,7 +565,7 @@ pub fn dropped_into(drop: &Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: 
             match fs::app_link_into(p, &dest) {
                 Ok(to) => names.extend(to.file_name().map(|n| n.to_string_lossy().into_owned())),
                 Err(e) => {
-                    failed = Some(olo_kit::tr!("Couldn't create a link: {}", e));
+                    failed = Some(olo_kit::tr!("Couldn’t create a link: {}", e));
                     break;
                 }
             }
@@ -486,16 +599,26 @@ pub fn dropped_into(drop: &Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: 
                 ask(FolderAsk::ReloadAll);
                 Ok(Vec::new())
             }
-            Some(Err(e)) => Err(olo_kit::tr!("Couldn't save what was dropped: {}", e)),
+            Some(Err(e)) => Err(olo_kit::tr!("Couldn’t save what was dropped: {}", e)),
             None => Ok(Vec::new()),
         };
     }
     // Nothing goes into itself.
     if let Some(p) = paths.iter().find(|p| (fs::is_remote(p) || p.is_dir()) && fs::starts_with_dir(&dest, p)) {
         let name = fs::leaf_name(p);
-        return Err(olo_kit::tr!("“{}” can't go inside itself.", name));
+        return Err(olo_kit::tr!("“{}” can’t go inside itself.", name));
     }
     let any_remote = fs::is_remote(&dest) || paths.iter().any(|p| fs::is_remote(p));
+    let job = move |kind: JobKind, mut paths: Vec<PathBuf>, dest: PathBuf| {
+        // Both Move Here and a direct move leave files already in this
+        // folder out of the job and its desktop placement.
+        if kind == JobKind::Move {
+            paths.retain(|p| fs::parent_of(p).as_deref() != Some(dest.as_path()));
+        }
+        if !paths.is_empty() {
+            start(kind, paths, dest);
+        }
+    };
     match drop.action {
         DragAction::Ask => {
             // The menu for a secondary-button drop, where it fell.
@@ -516,7 +639,7 @@ pub fn dropped_into(drop: &Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: 
                             match fs::link_into(p, &dest) {
                                 Ok(l) => made.push(l),
                                 Err(e) => {
-                                    let _ = open_app_alert("Tracker", "about", &olo_kit::tr!("Couldn't create a link: {}", e), &["OK"], |_| {});
+                                    let _ = open_app_alert("Tracker", "about", &olo_kit::tr!("Couldn’t create a link: {}", e), &["OK"], |_| {});
                                     break;
                                 }
                             }
@@ -528,13 +651,7 @@ pub fn dropped_into(drop: &Dropped, paths: Vec<PathBuf>, dest: PathBuf, origin: 
                 }
             });
         }
-        DragAction::Move => {
-            // Already there: nothing to move.
-            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| fs::parent_of(p).as_deref() != Some(dest.as_path())).collect();
-            if !paths.is_empty() {
-                job(JobKind::Move, paths, dest);
-            }
-        }
+        DragAction::Move => job(JobKind::Move, paths, dest),
         DragAction::Copy => job(JobKind::Copy, paths, dest),
     }
     Ok(Vec::new())

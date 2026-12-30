@@ -1,8 +1,9 @@
 //! Run the Phone service tests on a private bus with stand-in phones,
-//! mail and browsers. Build the BlueZ stand-in beside olo-phone with
-//! `jato build -p olo-system --bin phone-standin`. Set `OLO_TEST_BUS`
-//! to the private bus address for this command only.
-//! `jato test -p olo-phone --test service -- --ignored --skip a_browser`.
+//! mail and browsers. The live checks in `tools/dev/test-changed` build
+//! `phone-standin` and provide it in the test's private helper folder.
+//! For a direct test, put that program in `$OLO_LIVE_TARGET/debug` and
+//! set `OLO_TEST_BUS` to the private bus address for this command only.
+//! `jato dev test -p olo-phone --test service -- --ignored --skip a_browser`.
 //!
 //! Each browser runs in a separate process so the service can tell
 //! which screen it belongs to from its `OLO_SCREEN` environment variable.
@@ -19,6 +20,8 @@ use serde_json::{Value, json};
 
 #[path = "../../../tools/dev/test_dir.rs"]
 pub mod test_dir;
+#[path = "../../../tools/dev/test_live.rs"]
+mod test_live;
 
 fn home() -> tempfile::TempDir {
     let scratch = test_dir::with_limit("phone-", 107 - "/run/olo-phone.sock".len());
@@ -35,7 +38,7 @@ fn test_bus() -> Option<String> {
 }
 
 fn phone_standin(phone: &Path) -> Option<PathBuf> {
-    let path = phone.with_file_name("phone-standin");
+    let path = test_live::sibling(phone, "phone-standin");
     if !path.is_file() {
         eprintln!("not tried: {} is missing", path.display());
         return None;
@@ -128,6 +131,83 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
         assert!(start.elapsed() < Duration::from_secs(10), "{what}");
         std::thread::sleep(Duration::from_millis(30));
     }
+}
+
+#[test]
+fn commands_never_guess_between_people_or_turn_an_email_into_a_number() {
+    use std::os::unix::net::UnixListener;
+    let folder = home();
+    let runtime = folder.path().join("run");
+    let server = UnixListener::bind(runtime.join("olo-phone.sock")).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let threads = json!([
+        {"key":"2025550111","name":"Mira","address":"+12025550111"},
+        {"key":"3035550111","name":"Mira","address":"+13035550111"},
+        {"key":"2045550132","name":"Jun","address":"+44 20 4555 0132"},
+        {"key":"address:2045550132","name":"Pat","address":"2045550132"},
+        {"key":"alex@example.invalid","name":"Alex","address":"alex@example.invalid"}
+    ]);
+    let command = |args: &[&str]| {
+        let mut child = Ended(
+            Command::new(env!("CARGO_BIN_EXE_olo-phone"))
+                .env_clear()
+                .env("HOME", folder.path())
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("OLO_PHONE_DIR", &runtime)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", "disabled:")
+                .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut target = None;
+        wait_for("the command or its private service request", || {
+            match server.accept() {
+                Ok((mut accepted, _)) => {
+                    accepted.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&accepted).read_line(&mut line).unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match request["do"].as_str().unwrap() {
+                        "conversations" => json!({"ok":true,"conversations":threads}),
+                        "send" | "mark-read" => {
+                            target = Some(request["to"].as_str().or_else(|| request["key"].as_str()).unwrap().to_owned());
+                            json!({"ok":true})
+                        }
+                        other => panic!("unexpected request {other}"),
+                    };
+                    writeln!(accepted, "{reply}").unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("private service: {e}"),
+            }
+            child.0.try_wait().unwrap().is_some()
+        });
+        (child.0.wait().unwrap().success(), target)
+    };
+    for address in ["alias2025550111@example.invalid", "50111", "+442025550111"] {
+        assert_eq!(command(&["--send", address, "Hello"]), (true, Some(address.to_owned())));
+    }
+    for args in [&["--send", "Mira", "Hello"][..], &["--reply", "Mira", "Hello"], &["--mark-read", "Mira"], &["--read", "Mira"], &["--read", "50111"], &["--read", "alias2025550111@example.invalid"]] {
+        assert_eq!(command(args), (false, None), "{args:?}");
+    }
+    assert_eq!(command(&["--send", "Alex", "Hello"]), (true, Some("alex@example.invalid".into())));
+    // Older services take a key before an address. A local number
+    // resolved from a name or another key could select Jun there.
+    for verb in ["--send", "--reply"] {
+        for who in ["2045550132", "address:2045550132", "Pat"] {
+            assert_eq!(command(&[verb, who, "A"]), (false, None), "{verb} {who}");
+        }
+        assert_eq!(command(&[verb, "Jun", "A"]), (true, Some("+442045550132".into())));
+    }
+    for key in ["2045550132", "address:2045550132"] {
+        assert_eq!(command(&["--mark-read", key]), (true, Some(key.to_owned())));
+    }
+    assert_eq!(command(&["--mark-read", "3035550111"]), (true, Some("3035550111".into())));
+    assert_eq!(command(&["--read", "+1 (303) 555-0111", "--json"]), (true, None));
 }
 
 /// Codes sent by mail (Ben, 2026-11-17): a page's code field comes up,
@@ -644,6 +724,206 @@ fn messages_and_a_code_to_the_tab_waiting_for_it() {
     drop(bluez);
 }
 
+/// An isolated Phone service and its stand-in BlueZ. The children exit
+/// before their private folders and bus reservation go away.
+struct Connected {
+    _service: Ended,
+    _bluez: Ended,
+    _scratch: tempfile::TempDir,
+    _one: std::sync::MutexGuard<'static, ()>,
+    address: String,
+    standin: PathBuf,
+    run: PathBuf,
+}
+
+impl Connected {
+    fn start(android: bool) -> Option<Self> {
+        Self::with_history(android, |_| None)
+    }
+
+    fn with_history(android: bool, prepare: impl FnOnce(&str) -> Option<Value>) -> Option<Self> {
+        let address = test_bus()?;
+        let one = BUS.lock().unwrap_or_else(|e| e.into_inner());
+        let standin = phone_standin(Path::new(env!("CARGO_BIN_EXE_olo-phone")))?;
+        let scratch = home();
+        let dir = scratch.path();
+        let run = dir.join("run");
+        let mut device = Command::new(&standin);
+        device.args(["--address", &address]);
+        if android {
+            device.arg("--android");
+        }
+        let bluez = Ended(device.spawn().unwrap());
+        wait_for("the stand-in never took its name", || {
+            zbus::blocking::connection::Builder::address(address.as_str())
+                .and_then(|b| b.build())
+                .and_then(|c| zbus::blocking::fdo::DBusProxy::new(&c).and_then(|d| Ok(d.name_has_owner("org.bluez".try_into().unwrap())?)))
+                .unwrap_or(false)
+        });
+        let kept = run.join("kept.json");
+        if let Some(history) = prepare(&address) {
+            std::fs::write(&kept, serde_json::to_vec(&history).unwrap()).unwrap();
+        }
+        let service = Ended(
+            Command::new(env!("CARGO_BIN_EXE_olo-phoned"))
+                .env_clear()
+                .env("HOME", dir)
+                .env("XDG_RUNTIME_DIR", &run)
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_STATE_HOME", dir.join("state"))
+                .env("DBUS_SESSION_BUS_ADDRESS", &address)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
+                .env("OLO_PHONE_BLUEZ", &address)
+                .env("OLO_PHONE_TELEPHONY", &address)
+                .env("OLO_PHONE_DIR", &run)
+                .env("OLO_PHONE_SETTINGS", run.join("phone.json"))
+                .env("OLO_PHONE_KEPT", &kept)
+                .env("OLO_PHONE_PACE", "30")
+                .env("TZ", "UTC")
+                .stderr(std::fs::File::create(dir.join("phoned.log")).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let connected = Connected { _service: service, _bluez: bluez, _scratch: scratch, _one: one, address, standin, run };
+        let start = Instant::now();
+        while connected.published()["link"] != "ready" || connected.published()["contacts"] != true {
+            assert!(start.elapsed() < Duration::from_secs(25), "stand-in never connected: {}", connected.published());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Some(connected)
+    }
+
+    fn tell(&self, words: &[&str]) -> String {
+        let out = Command::new(&self.standin).args(["--address", &self.address, "--tell"]).args(words).output().unwrap();
+        assert!(out.status.success(), "{words:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn published(&self) -> Value {
+        std::fs::read_to_string(self.run.join("olo-phone.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    }
+
+    fn phone(&self, args: &[&str]) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_olo-phone")).args(args).env("OLO_PHONE_DIR", &self.run).env_remove("OLO_SCREEN").output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+}
+
+#[ignore = "live: the phone, a real service"]
+#[test]
+fn an_older_cache_recovers_only_collapsed_sent_replies_and_keeps_them_on_reload() {
+    const FIRST: &str = "Meet at the north entrance before lunch.";
+    const LOST: &str = "Meet at the north entrance after lunch.";
+    const LOCAL: &str = "Kept only on this computer.";
+    const MIRA: &str = "+15550100142";
+    let Some(phone) = Connected::with_history(true, |address| {
+        let control = zbus::blocking::connection::Builder::address(address).unwrap().build().unwrap();
+        let put = |method: &str, number: &str, text: &str| {
+            control.call_method(Some("org.bluez"), "/org/bluez", Some("org.olo.PhoneStandin"), method, &("Mira", number, text)).unwrap().body().deserialize::<String>().unwrap()
+        };
+        let first = put("Reply", MIRA, FIRST);
+        let lost = put("Reply", MIRA, LOST);
+        let other = put("Reply", "+15550100117", "Meet at the north entrance near the fountain.");
+        let rejected = put("Reply", MIRA, "Not a match for any earlier reply.");
+        let incoming = put("Receive", MIRA, "Your bank confirmation code is 654321.");
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 10;
+        // Older versions marked discarded previews as whole without
+        // recording a message. Unrelated handles can lack a row too.
+        let handles = json!([first, lost, other, rejected, incoming, "30001ABC"]);
+        Some(json!({
+            "phone": "02:00:00:00:F0:01", "seen": handles, "whole": handles, "contacts": [],
+            "threads": [{"key": "5550100142", "name": "Mira", "address": MIRA, "messages": [
+                {"handle": "", "text": LOCAL, "at": at - 1000, "outgoing": true, "read": true},
+                {"handle": first, "text": FIRST, "at": at, "outgoing": true, "read": true}
+            ]}]
+        }))
+    }) else {
+        return;
+    };
+    let check = |phone: &Connected| {
+        let (ok, text) = phone.phone(&["--read", MIRA, "--json"]);
+        assert!(ok, "{text}");
+        let thread: Value = serde_json::from_str(&text).unwrap();
+        let messages = thread["messages"].as_array().unwrap();
+        let sent: Vec<_> = messages.iter().filter(|m| m["outgoing"] == true).map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(sent, [LOCAL, FIRST, LOST]);
+        assert_eq!(phone.published()["unread"], 0);
+        assert_eq!(phone.published()["codes"], 0);
+        assert_eq!(phone.published()["conversations"], 2, "an unrelated handle was replayed");
+    };
+    wait_for("the reply discarded by the old service never came back", || phone.phone(&["--read", MIRA]).1.contains(LOST));
+    check(&phone);
+    let kept = phone.run.join("kept.json");
+    wait_for("the recovered reply was never saved", || std::fs::read_to_string(&kept).is_ok_and(|s| s.contains(LOST)));
+    let saved = serde_json::from_slice(&std::fs::read(kept).unwrap()).unwrap();
+    drop(phone);
+    // The replacement service starts with the updated cache. The new
+    // stand-in now has no sent folder entries to supply.
+    let restarted = Connected::with_history(true, |_| Some(saved)).unwrap();
+    check(&restarted);
+}
+
+#[ignore = "live: the phone, a real service"]
+#[test]
+fn one_page_survives_device_announcements_and_try_again() {
+    let Some(phone) = Connected::start(false) else { return };
+    let count = |key: &str| phone.tell(&[key]).parse::<u32>().unwrap();
+    let initial = count("asked");
+    phone.tell(&["set", "hold-page", "yes"]);
+    phone.tell(&["set", "connected", "no"]);
+    wait_for("the phone never went out of reach", || phone.published()["link"] == "away");
+    wait_for("no page while the phone was away", || count("asked") > initial);
+    phone.tell(&["set", "nearby", "yes"]);
+    assert!(phone.phone(&["--reconnect"]).0);
+    wait_for("Try Again didn't show the pending connection", || phone.published()["link"] == "connecting");
+    assert_eq!(count("asked"), initial + 1, "Try Again started a second page");
+
+    // Low energy comes back first. Drop it four times per second while
+    // the original request for the message channel is still pending.
+    phone.tell(&["set", "connected", "yes"]);
+    phone.tell(&["set", "notifications", "yes"]);
+    phone.tell(&["set", "low-energy", "yes"]);
+    wait_for("the notification link never came up", || phone.published()["others"] == true);
+    for _ in 0..8 {
+        phone.tell(&["set", "low-energy", "no"]);
+        phone.tell(&["set", "low-energy", "yes"]);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(phone.published()["link"], "connecting");
+    assert_eq!(count("asked"), initial + 1, "a notification drop restarted the page");
+    assert!(count("acquired") <= 10, "Phone subscribed again on every drop");
+    phone.tell(&["set", "hold-page", "no"]);
+    wait_for("the original page didn't open the message channel", || phone.published()["link"] == "ready");
+    wait_for("notifications never recovered", || phone.published()["others"] == true);
+    assert!(count("acquired") > 2, "the notification link never dropped");
+    assert_eq!(count("asked"), initial + 1);
+}
+
+#[ignore = "live: the phone, a real service"]
+#[test]
+fn a_call_started_during_scheduled_recovery_is_not_disconnected() {
+    let Some(phone) = Connected::start(false) else { return };
+    let asked = || phone.tell(&["asked"]).parse::<u32>().unwrap();
+    let initial = asked();
+    phone.tell(&["set", "hands-free", "yes"]);
+    phone.tell(&["set", "stuck-failed", "yes"]);
+    phone.tell(&["hang-up"]);
+    // Three failed pages schedule a device disconnect on the next try.
+    wait_for("Bluetooth didn't reach the recovery threshold", || asked() == initial + 3 && phone.published()["link"] == "away");
+    phone.tell(&["call", "+15550100142", "Mira"]);
+    wait_for("the incoming call never rang", || phone.published()["call"] == "ringing");
+    assert!(phone.phone(&["--answer"]).0);
+    wait_for("the call wasn't answered", || phone.published()["call"] == "active");
+    wait_for("no retry during the call", || asked() > initial + 3);
+    assert_eq!(phone.tell(&["unstuck"]), "0", "Bluetooth disconnected during the active call");
+    assert_eq!(phone.published()["call"], "active");
+    phone.tell(&["hung-up"]);
+    wait_for("the call never ended", || phone.published()["call"].is_null());
+    assert!(phone.phone(&["--reconnect"]).0);
+    wait_for("messages didn't recover after the call ended", || phone.published()["link"] == "ready");
+    assert_eq!(phone.tell(&["unstuck"]), "1");
+}
+
 /// Replies sent directly on the phone sync into Olo's conversations (both live
 /// via MAP Notification Server events in `TELECOM/MSG/SENT` and on connect/sync
 /// from the MAP `sent` folder), appear as outgoing & read without firing unread
@@ -652,48 +932,11 @@ fn messages_and_a_code_to_the_tab_waiting_for_it() {
 #[ignore = "live: the phone, a real service"]
 #[test]
 fn outgoing_replies_sent_from_the_phone() {
-    let Some(address) = test_bus() else { return };
-    let _one = BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let phone = PathBuf::from(env!("CARGO_BIN_EXE_olo-phone"));
-    let Some(standin) = phone_standin(&phone) else { return };
-    let scratch = home();
-    let dir = scratch.path();
-    let (run, state, socket) = (dir.join("run"), dir.join("state"), dir.join("run/olo-phone.sock"));
-    let tell = |words: &[&str]| {
-        let out = Command::new(&standin).args(["--address", &address, "--tell"]).args(words).output().unwrap();
-        assert!(out.status.success(), "{words:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-    let _bluez = Ended(Command::new(&standin).args(["--address", &address, "--android"]).spawn().unwrap());
-    wait_for("the android stand-in never took its name", || {
-        zbus::blocking::connection::Builder::address(address.as_str())
-            .and_then(|b| b.build())
-            .and_then(|c| zbus::blocking::fdo::DBusProxy::new(&c).and_then(|d| Ok(d.name_has_owner("org.bluez".try_into().unwrap())?)))
-            .unwrap_or(false)
-    });
-    let _service = Ended(
-        Command::new(env!("CARGO_BIN_EXE_olo-phoned"))
-            .env("DBUS_SESSION_BUS_ADDRESS", &address)
-            .env("OLO_PHONE_BLUEZ", &address)
-            .env("OLO_PHONE_DIR", &run)
-            .env("OLO_PHONE_SETTINGS", run.join("phone.json"))
-            .env("OLO_PHONE_PACE", "30")
-            .env("XDG_STATE_HOME", &state)
-            .env_remove("OLO_SCREEN")
-            .stderr(std::fs::File::create(dir.join("phoned.log")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let published = || std::fs::read_to_string(run.join("olo-phone.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-    let olo_phone = |args: &[&str]| {
-        let out = Command::new(&phone).args(args).env("OLO_PHONE_DIR", &run).env_remove("OLO_SCREEN").stderr(Stdio::piped()).output().unwrap();
-        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    let start = Instant::now();
-    while published()["link"] != "ready" || published()["contacts"] != true {
-        assert!(start.elapsed() < Duration::from_secs(25), "android stand-in never connected: {}", published());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let Some(phone) = Connected::start(true) else { return };
+    let socket = phone.run.join("olo-phone.sock");
+    let tell = |words: &[&str]| phone.tell(words);
+    let olo_phone = |args: &[&str]| phone.phone(args);
+    let published = || phone.published();
 
     // 1. Live reply typed on the phone (including text that resembles an OTP
     //    code): delivered via MNS TELECOM/MSG/SENT, appears as outgoing & read,
@@ -718,22 +961,30 @@ fn outgoing_replies_sent_from_the_phone() {
     wait_for("long sent reply never synced whole on reconnect", || olo_phone(&["--read", "Mira Kovač"]).1.contains(long_reply));
     assert_eq!(published()["unread"].as_u64(), Some(0));
 
-    // 3. Reply sent from Olo on Android (where Put outbox also adds to `sent`):
-    //    must appear ONCE even after a reconnect/re-sync of `sent`.
+    // The quiet reply proves the service read Android's sent folder
+    // again. A reply sent from Olo must still appear only once.
     assert_eq!(olo_phone(&["--send", "Mira Kovač", "Sent from Olo desktop"]).0, true);
+    tell(&["reply", "Mira Kovač", "+15550100142", "Back on the phone."]);
     tell(&["hang-up"]);
-    let start = Instant::now();
-    while published()["link"] != "ready" {
-        assert!(start.elapsed() < Duration::from_secs(20), "never reconnected after hang-up");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // Wait briefly for `sent` listing to settle.
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for("the sent folder never synced again", || olo_phone(&["--read", "Mira Kovač"]).1.contains("Back on the phone."));
     let (_, read_json) = olo_phone(&["--read", "Mira Kovač", "--json"]);
     let read_val: Value = serde_json::from_str(&read_json).unwrap();
     let matches = read_val["messages"].as_array().unwrap().iter().filter(|m| m["text"].as_str() == Some("Sent from Olo desktop")).count();
     assert_eq!(matches, 1, "message sent from Olo must not be duplicated by sent sync: {read_json}");
 
-    drop(_service);
-    drop(_bluez);
+    // Android lists the same 24 characters for all four replies.
+    // Compare the full bodies and merge only the exact repeat.
+    let replies = ["Meet at the north entrance around noon by the fountain.", "Meet at the north entrance after lunch near the cafe.", "Meet at the north entrance"];
+    for body in [replies[0], replies[1], replies[2], replies[0]] {
+        tell(&["reply", "Mira Kovač", "+15550100142", body]);
+    }
+    assert!(olo_phone(&["--reconnect"]).0);
+    wait_for("lost a sent message with the same preview", || {
+        let (_, read) = olo_phone(&["--read", "Mira Kovač", "--json"]);
+        let Ok(thread) = serde_json::from_str::<Value>(&read) else { return false };
+        let Some(messages) = thread["messages"].as_array() else { return false };
+        let sent: Vec<_> = messages.iter().filter_map(|m| m["text"].as_str()).filter(|s| s.starts_with("Meet at the north")).collect();
+        sent.len() == replies.len() && replies.iter().all(|s| sent.contains(s))
+    });
+    assert_eq!(published()["unread"], 0);
 }

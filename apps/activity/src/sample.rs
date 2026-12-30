@@ -9,7 +9,7 @@
 //! I/O) and network connections while someone looks at them.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -45,16 +45,13 @@ impl Unit {
         match self {
             Unit::Percent => style::percent(v, 1),
             Unit::Bytes => olo_kit::files::format_size(v.max(0.0) as u64),
-            // Under a kilobyte reads as part of one, not in bytes.
-            Unit::Rate if v <= 0.0 => "0 KB/s".into(),
-            Unit::Rate if v < 1024.0 => "<1 KB/s".into(),
-            Unit::Rate => format!("{}/s", olo_kit::files::format_size(v.max(0.0) as u64)),
+            Unit::Rate => olo_kit::files::format_rate(v),
             Unit::Count => style::fixed(v, 0),
-            Unit::PerSecond => format!("{}/s", style::fixed(v, 0)),
-            Unit::Watts => format!("{} W", style::fixed(v, 1)),
+            Unit::PerSecond => olo_kit::tr!("{}/s", style::fixed(v, 0)),
+            Unit::Watts => olo_kit::tr!("{} W", style::fixed(v, 1)),
             Unit::Celsius => format!("{} °C", style::fixed(v, 1)),
-            Unit::Rpm => format!("{} rpm", style::fixed(v, 0)),
-            Unit::Megahertz => format!("{} MHz", style::fixed(v, 0)),
+            Unit::Rpm => olo_kit::tr!("{} rpm", style::fixed(v, 0)),
+            Unit::Megahertz => olo_kit::tr!("{} MHz", style::fixed(v, 0)),
             Unit::Load => style::fixed(v, 2),
         }
     }
@@ -171,6 +168,29 @@ pub struct Gpu {
     /// Asleep (runtime-suspended): nothing is using it, and it isn't asked.
     #[serde(default)]
     pub asleep: bool,
+    /// The driver gave no readings and the card didn't report sleep.
+    #[serde(default)]
+    pub unavailable: bool,
+}
+
+impl Gpu {
+    /// Use one reading for the card and the eight series sent to the graphs.
+    fn nvidia(&mut self, device: &Path, bus: &str) -> [f64; 8] {
+        match crate::gpus::nvidia_now(device, bus) {
+            Some(n) => {
+                (self.memory_used, self.memory_limit) = (n.memory_used, n.memory_total);
+                [n.total(), n.busy, n.encode, n.decode, n.watts, n.celsius, n.mhz, n.memory_used as f64]
+            }
+            None if crate::gpus::asleep(device) => {
+                self.asleep = true;
+                [0.0, 0.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0]
+            }
+            None => {
+                self.unavailable = true;
+                [f64::NAN; 8]
+            }
+        }
+    }
 }
 
 /// A cpufreq policy: cores that change frequency together (a cluster:
@@ -299,7 +319,7 @@ pub struct System {
     pub privileged: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Sample {
     /// When (seconds since the sampler started).
     pub at: f64,
@@ -340,6 +360,8 @@ pub struct Control {
     pub want_gpu_clients: Arc<AtomicBool>,
     /// Stop sampling here (the helper measures instead).
     pub paused: Arc<AtomicBool>,
+    /// The owner closed its view while its host is still running.
+    pub stopped: Arc<AtomicBool>,
 }
 
 /// [`Control`]'s settings as a value (what the helper is sent).
@@ -395,7 +417,7 @@ pub const TUNABLES: &[(&str, &str)] = &[
     ("vm.overcommit_memory", "Memory overcommit (0 guess, 1 always, 2 never)"),
     ("vm.page-cluster", "Pages read from swap at once (2ⁿ)"),
     ("vm.min_free_kbytes", "Memory kept free (KB)"),
-    ("kernel.sched_autogroup_enabled", "Group a session's tasks for fairness"),
+    ("kernel.sched_autogroup_enabled", "Group a session’s tasks for fairness"),
     ("kernel.pid_max", "The highest process ID"),
     ("kernel.threads-max", "The most threads at once"),
     ("fs.file-max", "The most open files at once"),
@@ -422,10 +444,13 @@ struct Sensor {
 /// Everything the machine can report, found once at start.
 struct Probe {
     sources: Vec<Source>,
-    cpus: usize,
+    /// The processors there are, by the kernel's numbers: one that is
+    /// offline is missing, and the others keep theirs.
+    cpus: Vec<usize>,
     sensors: Vec<Sensor>,
     battery: Option<PathBuf>,
-    freq: Vec<PathBuf>,
+    /// Where each of those that says it says how fast it runs.
+    freq: Vec<(usize, PathBuf)>,
     disks: Vec<String>,
     interfaces: Vec<String>,
     gpus: Vec<crate::gpus::Probe>,
@@ -471,7 +496,8 @@ fn probe() -> Probe {
     add("threads", tr("Threads"), Unit::Count, Hue::Blue, None, Group::Main);
     add("load", tr("Load average"), Unit::Load, Hue::Purple, None, Group::Main);
 
-    let freq: Vec<PathBuf> = (0..1024).map(|i| PathBuf::from(format!("/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq"))).take_while(|p| p.exists()).collect();
+    let cpus: Vec<usize> = cpu_lines(&read("/proc/stat")).into_keys().flatten().collect();
+    let freq: Vec<(usize, PathBuf)> = cpus.iter().map(|&n| (n, PathBuf::from(format!("/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq")))).filter(|(_, p)| p.exists()).collect();
     if !freq.is_empty() {
         add("cpu-freq", tr("CPU frequency"), Unit::Megahertz, Hue::Orange, None, Group::Main);
     }
@@ -486,12 +512,13 @@ fn probe() -> Probe {
         add("battery-power", tr("Battery power"), Unit::Watts, Hue::Yellow, None, Group::Main);
     }
 
-    let cpus = read("/proc/stat").lines().filter(|l| l.starts_with("cpu") && !l.starts_with("cpu ")).count();
-    for i in 0..cpus {
-        add(&format!("cpu{i}"), &format!("CPU {}", i + 1), Unit::Percent, SPREAD[i % SPREAD.len()], Some(100.0), Group::Cpus);
+    // (Each by its own number, from 1: Preferences and Doctor say the same
+    // ones, `olo_system::cores::activity_numbers`.)
+    for &n in &cpus {
+        add(&format!("cpu{n}"), &format!("CPU {}", n + 1), Unit::Percent, SPREAD[n % SPREAD.len()], Some(100.0), Group::Cpus);
     }
-    for i in 0..freq.len() {
-        add(&format!("freq{i}"), &olo_kit::tr!("CPU {} frequency", i + 1), Unit::Megahertz, SPREAD[i % SPREAD.len()], None, Group::Frequencies);
+    for (n, _) in &freq {
+        add(&format!("freq{n}"), &olo_kit::tr!("CPU {} frequency", n + 1), Unit::Megahertz, SPREAD[n % SPREAD.len()], None, Group::Frequencies);
     }
     for (res, name, hue) in [("cpu", "CPU pressure", Hue::Blue), ("memory", "Memory pressure", Hue::Red), ("io", "I/O pressure", Hue::Orange)] {
         if Path::new("/proc/pressure").join(res).exists() {
@@ -629,7 +656,7 @@ fn mem_kb(meminfo: &str, key: &str) -> u64 {
 /// Counters that become rates.
 #[derive(Default, Clone)]
 struct Counters {
-    cpu: Vec<CpuTimes>,
+    cpu: CpuLines,
     rx: u64,
     tx: u64,
     read: u64,
@@ -669,23 +696,29 @@ struct CpuTimes {
     iowait: u64,
 }
 
-/// (busy, total) jiffies for "cpu" and each "cpuN".
-#[cfg(test)]
-fn cpu_times(stat: &str) -> Vec<(u64, u64)> {
-    cpu_lines(stat).into_iter().map(|c| (c.busy, c.total)).collect()
-}
+/// Each processor's line by its number, and by None that of them all.
+type CpuLines = BTreeMap<Option<usize>, CpuTimes>;
 
-fn cpu_lines(stat: &str) -> Vec<CpuTimes> {
+fn cpu_lines(stat: &str) -> CpuLines {
     stat.lines()
-        .filter(|l| l.starts_with("cpu"))
-        .map(|l| {
-            let f: Vec<u64> = l.split_whitespace().skip(1).map(num).collect();
+        .filter_map(|l| {
+            let (which, rest) = l.strip_prefix("cpu")?.split_once(' ')?;
+            let which = if which.is_empty() { None } else { Some(which.parse().ok()?) };
+            let f: Vec<u64> = rest.split_whitespace().map(num).collect();
             let g = |i: usize| f.get(i).copied().unwrap_or(0);
             let total: u64 = f.iter().take(8).sum();
             let idle = g(3) + g(4);
-            CpuTimes { busy: total - idle.min(total), total, user: g(0) + g(1), system: g(2) + g(5) + g(6), iowait: g(4) }
+            Some((which, CpuTimes { busy: total - idle.min(total), total, user: g(0) + g(1), system: g(2) + g(5) + g(6), iowait: g(4) }))
         })
         .collect()
+}
+
+/// How much of processor `which`'s time between two looks went to `kind`,
+/// in %. NaN for one that wasn't there at both.
+fn cpu_share(now: &CpuLines, before: Option<&CpuLines>, which: Option<usize>, kind: fn(&CpuTimes) -> u64) -> f64 {
+    let (Some(now), Some(before)) = (now.get(&which), before.and_then(|lines| lines.get(&which))) else { return f64::NAN };
+    let all = now.total.saturating_sub(before.total);
+    if all == 0 { 0.0 } else { kind(now).saturating_sub(kind(before)) as f64 / all as f64 * 100.0 }
 }
 
 /// `\040`-style escapes in /proc/self/mounts.
@@ -1008,7 +1041,7 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
         model: machine_model(),
         uptime: read("/proc/uptime").split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
         boot: read("/proc/stat").lines().find_map(|l| l.strip_prefix("btime ")).map_or(0, num),
-        cores: probe.cpus,
+        cores: probe.cpus.len(),
         ..Default::default()
     };
     let load: Vec<f64> = read("/proc/loadavg").split_whitespace().take(3).filter_map(|v| v.parse().ok()).collect();
@@ -1090,7 +1123,7 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
     }
     for g in &probe.gpus {
         use crate::gpus::Kind;
-        let asleep = crate::gpus::asleep(&g.device);
+        let asleep = !matches!(g.kind, Kind::Nvidia { .. }) && crate::gpus::asleep(&g.device);
         let (mut used, mut limit, mut jobs) = (0, 0, 0);
         match &g.kind {
             Kind::Agx => {
@@ -1100,19 +1133,14 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
                 jobs = read(g.device.join("agx_stats")).lines().find_map(|l| l.strip_prefix("jobs ")).map_or(0, num);
             }
             Kind::Amd => (used, limit) = (num(&read(g.device.join("mem_info_vram_used"))), num(&read(g.device.join("mem_info_vram_total")))),
-            Kind::Nvidia { bus } => {
-                if let Some(n) = crate::gpus::nvidia_now(&g.device, bus) {
-                    (used, limit) = (n.memory_used, n.memory_total);
-                }
-            }
-            Kind::Xe { .. } => {}
+            Kind::Nvidia { .. } | Kind::Xe { .. } => {}
         }
         // (Asahi's GPU by the Mac's chip.)
         let name = match (&g.kind, apple_chip(&s.model)) {
             (Kind::Agx, Some(chip)) => olo_kit::tr!("Apple {} GPU", chip),
             _ => g.name.clone(),
         };
-        s.gpus.push(Gpu { prefix: g.prefix.clone(), name, driver: g.driver.clone(), memory_used: used, memory_limit: limit, jobs, asleep });
+        s.gpus.push(Gpu { prefix: g.prefix.clone(), name, driver: g.driver.clone(), memory_used: used, memory_limit: limit, jobs, asleep, unavailable: false });
     }
     s.cooling = cooling();
     s.tunables = TUNABLES.iter().map(|(k, _)| ((*k).to_owned(), read(sysctl_path(k)).trim().to_owned())).filter(|(_, v)| !v.is_empty()).collect();
@@ -1121,21 +1149,20 @@ fn system(probe: &Probe, mi: &str, static_disks: &[Disk], disk_rates: &HashMap<S
     s
 }
 
-/// The idle states cpu0 has: (index, name, what it is, wake latency µs).
-fn idle_states(cpus: usize) -> Vec<(usize, String, String, u64)> {
-    if cpus == 0 {
-        return Vec::new();
-    }
+/// The idle states the first processor has: (index, name, what it is, wake
+/// latency µs).
+fn idle_states(cpus: &[usize]) -> Vec<(usize, String, String, u64)> {
+    let Some(first) = cpus.first() else { return Vec::new() };
     (0..16)
-        .map(|i| (i, PathBuf::from(format!("/sys/devices/system/cpu/cpu0/cpuidle/state{i}"))))
+        .map(|i| (i, PathBuf::from(format!("/sys/devices/system/cpu/cpu{first}/cpuidle/state{i}"))))
         .take_while(|(_, d)| d.exists())
         .map(|(i, d)| (i, read(d.join("name")).trim().to_owned(), read(d.join("desc")).trim().to_owned(), num(&read(d.join("latency")))))
         .collect()
 }
 
 /// µs all cores spent in idle state `i`.
-fn idle_time(cpus: usize, i: usize) -> u64 {
-    (0..cpus).map(|c| num(&read(format!("/sys/devices/system/cpu/cpu{c}/cpuidle/state{i}/time")))).sum()
+fn idle_time(cpus: &[usize], i: usize) -> u64 {
+    cpus.iter().map(|c| num(&read(format!("/sys/devices/system/cpu/cpu{c}/cpuidle/state{i}/time")))).sum()
 }
 
 /// The disks' fixed facts (model, size, kind).
@@ -1177,8 +1204,8 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
             // files were last read for it.
             let mut owners: (HashMap<u64, i32>, Option<Instant>) = (HashMap::new(), None);
             let mut health_at: Option<(Instant, Vec<Health>)> = None;
-            let idle_names = idle_states(probe.cpus);
-            loop {
+            let idle_names = idle_states(&probe.cpus);
+            while !control.stopped.load(Ordering::Relaxed) {
                 if control.paused.load(Ordering::Relaxed) {
                     // The helper measures; start afresh when it stops.
                     prev = None;
@@ -1197,18 +1224,12 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
 
                 let stat = read("/proc/stat");
                 c.cpu = cpu_lines(&stat);
-                let share = |i: usize, f: fn(&CpuTimes) -> u64| match p.and_then(|p| p.cpu.get(i)) {
-                    Some(b) => {
-                        let a = c.cpu.get(i).copied().unwrap_or(*b);
-                        let dt = a.total.saturating_sub(b.total);
-                        if dt == 0 { 0.0 } else { f(&a).saturating_sub(f(b)) as f64 / dt as f64 * 100.0 }
-                    }
-                    None => f64::NAN,
-                };
-                values.push(share(0, |t| t.busy));
-                values.push(share(0, |t| t.user));
-                values.push(share(0, |t| t.system));
-                values.push(share(0, |t| t.iowait));
+                let lines = c.cpu.clone();
+                let share = |which: Option<usize>, kind: fn(&CpuTimes) -> u64| cpu_share(&lines, p.map(|p| &p.cpu), which, kind);
+                values.push(share(None, |t| t.busy));
+                values.push(share(None, |t| t.user));
+                values.push(share(None, |t| t.system));
+                values.push(share(None, |t| t.iowait));
 
                 let mi = read("/proc/meminfo");
                 let kb = |k| mem_kb(&mi, k) as f64 * 1024.0;
@@ -1268,16 +1289,18 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                 values.push(threads as f64);
                 values.push(loadavg.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(f64::NAN));
 
-                let freqs: Vec<f64> = probe.freq.iter().map(|f| num(&read(f)) as f64 / 1000.0).collect();
+                // (One that has gone offline since says nothing.)
+                let freqs: Vec<f64> = probe.freq.iter().map(|(_, f)| read(f).trim().parse::<f64>().map_or(f64::NAN, |khz| khz / 1000.0)).collect();
                 if !freqs.is_empty() {
-                    values.push(freqs.iter().sum::<f64>() / freqs.len() as f64);
+                    let now: Vec<f64> = freqs.iter().copied().filter(|f| f.is_finite()).collect();
+                    values.push(now.iter().sum::<f64>() / now.len() as f64);
                 }
                 if let Some(b) = &probe.battery {
                     values.push(num(&read(b.join("capacity"))) as f64);
                     values.push(num(&read(b.join("power_now"))) as f64 / 1e6);
                 }
-                for i in 0..probe.cpus {
-                    values.push(share(i + 1, |t| t.busy));
+                for &n in &probe.cpus {
+                    values.push(share(Some(n), |t| t.busy));
                 }
                 values.extend(freqs.iter().copied());
                 for res in ["cpu", "memory", "io"] {
@@ -1312,7 +1335,8 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                     values.push(rate(rx, was.map(|w| w.0)));
                     values.push(rate(tx, was.map(|w| w.1)));
                 }
-                for g in &probe.gpus {
+                let mut system = Box::new(system(&probe, &mi, &facts, &disk_rates, &links));
+                for (g, gpu) in probe.gpus.iter().zip(&mut system.gpus) {
                     use crate::gpus::Kind;
                     let x = &g.prefix;
                     match &g.kind {
@@ -1361,11 +1385,7 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                             }
                             values.push(render.map_or(f64::NAN, |gt| crate::gpus::xe_mhz(gt)));
                         }
-                        Kind::Nvidia { bus } => match crate::gpus::nvidia_now(&g.device, bus) {
-                            Some(n) => values.extend([n.total(), n.busy, n.encode, n.decode, n.watts, n.celsius, n.mhz, n.memory_used as f64]),
-                            // Asleep: nothing runs on it, and it draws next to nothing.
-                            None => values.extend([0.0, 0.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0]),
-                        },
+                        Kind::Nvidia { bus } => values.extend(gpu.nvidia(&g.device, bus)),
                     }
                 }
                 for s in &probe.sensors {
@@ -1400,7 +1420,6 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                 if want_connections && connections.is_none() {
                     connections = processes.as_deref().map(self::connections);
                 }
-                let mut system = Box::new(system(&probe, &mi, &facts, &disk_rates, &links));
                 // Volumes every few seconds: they change rarely, and a
                 // slow disk can make statvfs wait.
                 if volumes_at.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
@@ -1423,9 +1442,9 @@ pub fn start(control: Control, send_sources: impl FnOnce(Vec<Source>) + Send + '
                     ));
                 }
                 system.health = health_at.as_ref().map(|(_, h)| h.clone()).unwrap_or_default();
-                c.idle = idle_names.iter().map(|(i, ..)| idle_time(probe.cpus, *i)).collect();
+                c.idle = idle_names.iter().map(|(i, ..)| idle_time(&probe.cpus, *i)).collect();
                 if let (Some(p), Some(e)) = (p, elapsed) {
-                    let all = e * 1e6 * probe.cpus.max(1) as f64;
+                    let all = e * 1e6 * probe.cpus.len().max(1) as f64;
                     system.idle_states = idle_names
                         .iter()
                         .zip(&c.idle)
@@ -1476,11 +1495,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvidia_samples_distinguish_a_sleeping_card_from_a_failed_one() {
+        let device = crate::test_dir::new("activity-gpu-");
+        std::fs::create_dir(device.path().join("power")).unwrap();
+        let sample = |status| {
+            std::fs::write(device.path().join("power/runtime_status"), status).unwrap();
+            let mut sample = Sample::default();
+            let mut gpu = Gpu::default();
+            sample.values.extend(gpu.nvidia(device.path(), "00000000:ff:1f.7"));
+            sample.system.gpus.push(gpu);
+            serde_json::to_value(sample).unwrap()
+        };
+        let sleeping = sample("suspended\n");
+        assert_eq!(sleeping["system"]["gpus"][0]["asleep"], true);
+        assert_eq!(sleeping["system"]["gpus"][0]["unavailable"], false);
+        assert_eq!(sleeping["values"][0], 0.0);
+        let failed = sample("error\n");
+        assert_eq!(failed["system"]["gpus"][0]["asleep"], false);
+        assert_eq!(failed["system"]["gpus"][0]["unavailable"], true);
+        assert_eq!(failed["values"], serde_json::json!([null, null, null, null, null, null, null, null]));
+    }
+
+    #[test]
     fn cpu_lines_read() {
         let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 60 0 20 400 20 0 0 0 0 0\nintr 1\n";
-        assert_eq!(cpu_times(stat), [(150, 1000), (80, 500)]);
-        let all = cpu_lines(stat);
-        assert_eq!((all[0].user, all[0].system, all[0].iowait), (100, 50, 50));
+        let lines = cpu_lines(stat);
+        let all = lines[&None];
+        assert_eq!((all.busy, all.total, all.user, all.system, all.iowait), (150, 1000, 100, 50, 50));
+        assert_eq!((lines[&Some(0)].busy, lines[&Some(0)].total), (80, 500));
+    }
+
+    /// The second processor goes offline: the third's figures stay its own.
+    #[test]
+    fn a_processor_offline_moves_no_others_figures() {
+        let before = cpu_lines("cpu0 0 0 0 0\ncpu1 0 0 0 0\ncpu2 0 0 0 0\n");
+        let now = cpu_lines("cpu0 100 0 0 900\ncpu2 300 0 0 700\n");
+        let busy = |n| cpu_share(&now, Some(&before), Some(n), |t| t.busy);
+        assert_eq!((busy(0), busy(2)), (10.0, 30.0));
+        assert!(busy(1).is_nan());
     }
 
     #[test]
@@ -1524,6 +1576,21 @@ mod tests {
     }
 
     #[test]
+    fn russian_rates_keep_the_smallest_values_and_promote_at_the_boundary() {
+        crate::test_language::in_language("ru", || {
+            assert_eq!(Unit::Rate.format(0.0), "0 КБ/с");
+            assert_eq!(Unit::Rate.format(0.5), "<1 КБ/с");
+            assert_eq!(Unit::Rate.format(300.0), "<1 КБ/с");
+            assert_eq!(Unit::Rate.format(1536.0), "1,5 КБ/с");
+            assert_eq!(Unit::Rate.format(1_048_064.0), "1,0 МБ/с");
+            assert_eq!(Unit::PerSecond.format(42.0), "42/с");
+            assert_eq!(Unit::Watts.format(12.5), "12,5 Вт");
+            assert_eq!(Unit::Megahertz.format(950.0), "950 МГц");
+            assert_eq!(Unit::Rpm.format(800.0), "800 об/мин");
+        });
+    }
+
+    #[test]
     fn units() {
         assert_eq!(Unit::Percent.format(12.345), "12.3%");
         assert_eq!(Unit::Rate.format(2048.0), "2.0 KB/s");
@@ -1536,8 +1603,11 @@ mod tests {
     #[test]
     fn probes_this_machine() {
         let p = probe();
-        assert!(p.cpus >= 1);
-        assert_eq!(p.sources.iter().filter(|s| s.group == Group::Cpus).count(), p.cpus);
+        // Every processor online, by the numbers Preferences and Doctor
+        // use too.
+        let named: Vec<&str> = p.sources.iter().filter(|s| s.group == Group::Cpus).map(|s| s.name.as_str()).collect();
+        let online = olo_system::cores::activity_numbers(&olo_system::cores::online());
+        assert_eq!(named, online.iter().map(|n| format!("CPU {n}")).collect::<Vec<_>>());
         // Every key is unique (settings refer to sources by key).
         let mut keys: Vec<&str> = p.sources.iter().map(|s| s.key.as_str()).collect();
         keys.sort_unstable();

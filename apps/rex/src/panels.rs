@@ -233,13 +233,13 @@ pub struct PortRow {
 /// The demo's forwards, which it has no hosts to make
 /// (`OLO_REX_DEMO_HOSTS=states`, for the window's pictures): a kept forward
 /// made by the person, a kept forward made by an agent, and one opened by a link.
-fn demo_forwards() -> &'static [(&'static str, &'static str, u16, &'static str, &'static str, bool, Light, &'static str, &'static str)] {
+fn demo_forwards() -> &'static [(&'static str, &'static str, u16, &'static str, crate::forwards::Made, bool, Light, &'static str)] {
     static DEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *DEMO.get_or_init(|| std::env::var("OLO_REX_DEMO_HOSTS").ok().as_deref() == Some("states")) {
         &[
-            ("demo-1", "5432", 49152, "dev-box", "You", true, Light::On, "Forwarded", "Forwarded by you. Rex sets it up again when it restarts; Stop removes it."),
-            ("demo-2", "8080", 8080, "build", "Agent", true, Light::Waiting, "Waiting for host", "Made with olo forward. Rex sets it up again when it restarts; Stop removes it."),
-            ("demo-3", "9090", 49154, "nas", "Link", false, Light::Off, "Waiting for host", "Opened from a link. Ends when you stop it or Rex closes."),
+            ("demo-1", "5432", 49152, "dev-box", crate::forwards::Made::Person, true, Light::On, "Forwarded"),
+            ("demo-2", "8080", 8080, "build", crate::forwards::Made::Agent, true, Light::Waiting, "Waiting for host"),
+            ("demo-3", "9090", 49154, "nas", crate::forwards::Made::Link, false, Light::Off, "Waiting for host"),
         ]
     } else {
         &[]
@@ -247,14 +247,20 @@ fn demo_forwards() -> &'static [(&'static str, &'static str, u16, &'static str, 
 }
 
 fn forward_help_line(made: crate::forwards::Made, kept: bool) -> String {
-    match (made, kept) {
-        (crate::forwards::Made::Person, true) => olo_kit::words::tr("Forwarded by you. Rex sets it up again when it restarts; Stop removes it.").into(),
-        (crate::forwards::Made::Person, false) => olo_kit::words::tr("Forwarded by you. Ends when you stop it or Rex closes.").into(),
-        (crate::forwards::Made::Agent, true) => olo_kit::words::tr("Made with olo forward. Rex sets it up again when it restarts; Stop removes it.").into(),
-        (crate::forwards::Made::Agent, false) => olo_kit::words::tr("Made with olo forward. Ends when its session closes.").into(),
-        (crate::forwards::Made::Link, true) => olo_kit::words::tr("Opened from a link. Rex sets it up again when it restarts; Stop removes it.").into(),
-        (crate::forwards::Made::Link, false) => olo_kit::words::tr("Opened from a link. Ends when you stop it or Rex closes.").into(),
-    }
+    use crate::forwards::Made;
+    let origin = olo_kit::words::tr(match made {
+        Made::Person => "You set up this forward.",
+        Made::Agent => "The olo forward command set this up.",
+        Made::Link => "Opening a link set up this forward.",
+    });
+    let lifetime = if kept {
+        olo_kit::words::tr("Rex restores it after a restart. Stop removes it.")
+    } else if made == Made::Agent {
+        olo_kit::words::tr("It ends when its session closes.")
+    } else {
+        olo_kit::words::tr("It ends when you stop it or close Rex.")
+    };
+    format!("{origin} {lifetime}")
 }
 
 pub fn port_rows(hub: &RexHub) -> Vec<PortRow> {
@@ -332,9 +338,9 @@ pub fn port_rows(hub: &RexHub) -> Vec<PortRow> {
         let here = st.hosts.get(&bk.host_key).is_some_and(|h| h.is_local);
         let host_name = label(&bk.host_key);
         let line = if here {
-            olo_kit::words::tr("Listening on this computer. Open reaches it in your browser.").into()
+            olo_kit::words::tr("This port is on this computer. Click Open to view it in your browser.").into()
         } else {
-            olo_kit::tr!("Listening on {}. Open forwards it here and opens it.", host_name).to_string()
+            olo_kit::tr!("This port is on {}. Click Open to forward it here and view it in your browser.", host_name).to_string()
         };
         for pe in &g.ports.ports {
             rows.push((
@@ -356,7 +362,7 @@ pub fn port_rows(hub: &RexHub) -> Vec<PortRow> {
             ));
         }
     }
-    for &(id, port, local_port, host, made, kept, light, state, line) in demo_forwards() {
+    for &(id, port, local_port, host, made, kept, light, state) in demo_forwards() {
         rows.push((
             (place(host), port.parse().unwrap_or(0), 0),
             PortRow {
@@ -365,11 +371,11 @@ pub fn port_rows(hub: &RexHub) -> Vec<PortRow> {
                 here: local_port.to_string(),
                 program: String::new(),
                 host: host.to_owned(),
-                made: olo_kit::words::tr(made).into(),
+                made: olo_kit::words::tr(made.short()).into(),
                 kept,
                 light,
                 state: olo_kit::words::tr(state).into(),
-                line: olo_kit::words::tr(line).into(),
+                line: forward_help_line(made, kept),
                 trouble: None,
             },
         ));
@@ -530,7 +536,11 @@ impl OloAskpass {
     /// the two woke first, so "Trust" said of one host's key could
     /// trust the other's, which the person never saw.)
     fn ask(&self, req: AskpassRequest) -> AskpassReply {
+        let screen = crate::ui::sign_in::screen();
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stamp) = screen {
+            return crate::ui::sign_in::ask(stamp, req);
+        }
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some((req, None));
         drop(g);
@@ -548,6 +558,11 @@ impl OloAskpass {
 }
 
 impl SshAskpass for OloAskpass {
+    fn login_notice(&self, host: &str, message: &str) -> Option<Box<dyn Send>> {
+        crate::alternate::profile()?;
+        crate::ui::sign_in::login_notice(host, message)
+    }
+
     fn confirm_host_key(&self, host: &str, port: u16, fingerprint: &str, key_type: &str, changed: bool) -> bool {
         match self.ask(AskpassRequest::ConfirmHostKey { host: host.to_owned(), port, fingerprint: fingerprint.to_owned(), key_type: key_type.to_owned(), changed }) {
             AskpassReply::Confirm(ok) => ok,
@@ -885,20 +900,19 @@ fn middle_elide_mono(g: &olo_kit::Painter, text: &str, font_size: f32, font: &ol
     best.into()
 }
 
-/// Host sentence with the host name in bold so the changing part stands out
-/// immediately (`A session on **dev-box** wants to run this command:`).
+/// Translate the request as a sentence and keep the supplied host name in bold.
 fn render_host_line(host: &str, content_w: f32) -> Element {
-    let prefix: String = olo_kit::words::tr("A session on ").to_owned();
-    let suffix: String = olo_kit::words::tr(" wants to run this command:").to_owned();
+    let sentence = olo_kit::words::tr("A session on {} wants to run this command.");
+    let (prefix, suffix) = sentence.split_once("{}").or_else(|| sentence.split_once("{0}")).unwrap_or(("A session on ", " wants to run this command."));
     let host_owned = host.to_owned();
     let regular = style::ui_font(olo_kit::FontWeight::NORMAL);
     let bold = style::ui_font(olo_kit::FontWeight::BOLD);
-    let total_w = f32::from(style::text_width(prefix.clone(), style::PLAIN_SIZE, regular.clone()))
+    let total_w = f32::from(style::text_width(prefix, style::PLAIN_SIZE, regular.clone()))
         + f32::from(style::text_width(host_owned.clone(), style::PLAIN_SIZE, bold.clone()))
-        + f32::from(style::text_width(suffix.clone(), style::PLAIN_SIZE, regular));
+        + f32::from(style::text_width(suffix, style::PLAIN_SIZE, regular));
     let two_lines = total_w > content_w;
     let height = if two_lines { 2.0 * 18.0 } else { m::LABEL_ROW };
-    let key = style::key(("run-host-line", &host_owned, two_lines));
+    let key = style::key(("run-host-line", sentence, &host_owned, two_lines));
     canvas(move |g, b| {
         let p = theme::palette();
         let ink = style::c(p.panel_text);
@@ -1159,9 +1173,10 @@ pub fn render_run_approve_panel(prompt: Option<crate::bridge_run::RunPrompt>, sc
             .flex_row()
             .items_center()
             .gap(px(5.0))
+            .flex_1()
             .min_w_0()
             .child(mark)
-            .child(StringView::new(note).size(style::DETAIL_SIZE).beside(style::PLAIN_SIZE).color(quiet_ink).height(m::CONTROL_HEIGHT))
+            .child(div().flex_1().min_w_0().child(StringView::new(note).size(style::DETAIL_SIZE).color(quiet_ink).wrap(true)))
     });
 
     let buttons = div().flex().flex_row().items_center().gap(px(m::SPACING + 2.0)).flex_shrink_0().child(deny).child(allow);
@@ -1180,8 +1195,7 @@ pub fn render_run_approve_panel(prompt: Option<crate::bridge_run::RunPrompt>, sc
         .child(folder_row);
 
     if prompt.queued > 1 {
-        let more = prompt.queued - 1;
-        let msg = if more == 1 { "1 more command waiting.".to_owned() } else { format!("{more} more commands waiting.") };
+        let msg = olo_kit::words::grouped_count((prompt.queued - 1) as u64, "1 more command is waiting.", "{n} more commands are waiting.");
         frame = frame.child(div().h(px(4.0))).child(StringView::new(msg).small(true).color(quiet_ink).height(m::LABEL_ROW));
     }
     // 18 pt above the decision row (~20 pt from Folder's baseline to the top of
@@ -1221,15 +1235,15 @@ mod command_tests {
         assert_eq!(multi, vec![WrappedLine { text: "echo first".to_owned(), mid_wrap: false, indented: false }, WrappedLine { text: "  echo indented".to_owned(), mid_wrap: false, indented: false },]);
     }
 
-    /// A command is set on lines as one is written out by hand: broken
-    /// after a pipe or an `&&`, a long part at a space with a backslash,
-    /// what follows the first line set in; a short one is left alone.
+    /// Keep the pipe with its command and indent continuation lines.
     #[test]
     fn a_command_is_broken_where_one_would_break_it() {
         assert_eq!(command_lines("rm -f /usr/local/bin/rex", 60), ["rm -f /usr/local/bin/rex"]);
+        let install = "curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh";
+        assert_eq!(command_lines(install, 60), [install]);
         assert_eq!(
             command_lines("curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --channel snapshot", 60),
-            ["curl -fsSL https://pkgs.superlogical.com/rex/install.sh |", "  sh -s -- --channel snapshot"]
+            ["curl -fsSL https://pkgs.superlogical.com/rex/install.sh \\", "  | sh -s -- --channel snapshot"]
         );
         assert_eq!(
             command_lines("systemctl disable --now rex-login-server.socket rex-login-server.service && rm -rf /run/rex", 60),

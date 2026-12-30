@@ -565,6 +565,10 @@ impl ArmadaEngine {
             Request::InboxList { tree_id, handle: h, .. } | Request::InboxUnpin { tree_id, handle: h, .. } => own(tree_id).and(on(h)),
             // (Its own entries alone: the daemon answers any other as never there.)
             Request::InboxGet { tree_id, .. } => own(tree_id),
+            // (What was given to it alone, and whoever wrote it may be messaged: the engine
+            // says. A conversation as Activity shows it, by the engine too.)
+            Request::Reply { .. } | Request::Thread { .. } => Ok(()),
+            Request::AgentMessages { .. } => Err(refuse("an agent’s messages with people are listed for people: read one of yours with `oa thread ID`")),
             // (Who is connected, and what each has in front of them in its own tree: any agent
             // of the tree may ask, Ben's word of 2026-12-08; what it is given is narrowed.)
             Request::PeopleHere { tree_id } => own(tree_id),
@@ -708,7 +712,11 @@ impl ArmadaEngine {
             | Request::PinFileRemove { tree_id, .. } => own(tree_id),
             // (Its lead every item; another agent what it sent: `files::request`.)
             Request::DeliveryList { tree_id } | Request::DeliveryRemove { tree_id, .. } => own(tree_id),
-            Request::ActivityList { tree_id, .. } | Request::ActivityMark { tree_id, .. } | Request::ActivityDetail { tree_id, .. } => own(tree_id),
+            Request::ActivityList { tree_id, .. }
+            | Request::ActivityMark { tree_id, .. }
+            | Request::ActivityDetail { tree_id, .. }
+            | Request::ActivitySearch { tree_id, .. }
+            | Request::ActivityShow { tree_id, .. } => own(tree_id),
             Request::BoardGet { tree_id } | Request::BoardAdd { tree_id, .. } | Request::BoardRemove { tree_id, .. } | Request::BoardMove { tree_id, .. } => own(tree_id),
 
             Request::ScreenCreate { assign_agent, .. } => {
@@ -764,6 +772,7 @@ impl ArmadaEngine {
             | Request::PastedList { .. }
             | Request::PastedRemove { .. }
             | Request::FsList { .. }
+            | Request::FsMakeFolder { .. }
             | Request::PathLimitsRemove
             | Request::HostSyncRetry
             | Request::HostScreensUpdate { .. }
@@ -784,6 +793,7 @@ impl ArmadaEngine {
             | Request::VaultUploadsDrop { .. }
             | Request::VaultRemoveMany { .. }
             | Request::TempClean { .. }
+            | Request::TempCleanIfUnset { .. }
             | Request::MessageHistory { .. }
             | Request::ProfileGet { .. }
             | Request::ProfileSave { .. }
@@ -835,42 +845,71 @@ impl ArmadaEngine {
         }
     }
 
+    /// Resolve the current readers and the original requesters once
+    /// for a Watch page. No lookup on a page without job events.
+    fn watched_jobs(&self, who: &Who, me: &StoredAgent, events: &mut [olo_armada_proto::ArmadaEvent]) {
+        use super::replies::MayRead;
+        use olo_armada_proto::EventKind;
+        let job = |kind| matches!(kind, EventKind::JobStarted | EventKind::JobAsking | EventKind::JobFinished);
+        let seqs: Vec<_> = events.iter().filter(|e| job(e.kind)).map(|e| e.seq).collect();
+        if seqs.is_empty() {
+            return;
+        }
+        let tree = &me.manifest.tree_id;
+        let readers = self.may_read(me);
+        let writers = if matches!(readers, Ok(MayRead::Of(_))) { self.db.activity_writers(tree, &seqs).ok() } else { None };
+        for e in events.iter_mut().filter(|e| job(e.kind)) {
+            let visible = match (&readers, &writers) {
+                (Ok(MayRead::All), _) => Some(true),
+                (Ok(MayRead::Of(ids)), Some(by)) => by.get(&e.seq).map(|id| ids.contains(id)),
+                _ => Some(false),
+            };
+            let visible = if e.tree_id == *tree { visible } else { Some(false) };
+            self.job_event_as_seen(who, e, visible);
+        }
+    }
+
     /// A job's event as `who` sees it: where it may not read the job ([`Self::may_read_job`]),
     /// its payload as `oa job show` gives it ([`crate::jobs::job_as_seen`]) and its line
     /// without its log's path (an older build's too: its payload is the job, or names it).
     /// One that says no job is said as no one's.
-    fn job_event_as_seen(&self, who: &Who, e: &mut olo_armada_proto::ArmadaEvent) {
+    fn job_event_as_seen(&self, who: &Who, e: &mut olo_armada_proto::ArmadaEvent, visible: Option<bool>) {
         use olo_armada_proto::{EventKind, JobRecord};
-        if !matches!(e.kind, EventKind::JobStarted | EventKind::JobFinished) {
-            return;
-        }
-        let job = serde_json::from_value::<JobRecord>(e.payload.clone())
-            .ok()
-            .or_else(|| e.payload.get("job_id").and_then(|v| v.as_str()).and_then(|id| self.db.get_job(id).ok().flatten()));
+        let job = serde_json::from_value::<JobRecord>(e.payload.clone()).ok().or_else(|| e.payload.get("job_id").and_then(|v| v.as_str()).and_then(|id| self.db.get_job(id).ok().flatten()));
         let Some(job) = job else {
             e.payload = serde_json::Value::Null;
             e.summary = "a job's event".into();
             return;
         };
-        if self.may_read_job(who, &job) {
+        if job.tree_id == e.tree_id && visible.unwrap_or_else(|| self.may_read_job(who, &job)) {
             return;
         }
         let seen = crate::jobs::job_as_seen(job, false);
-        e.summary = match (e.kind, seen.status) {
-            (EventKind::JobStarted, _) => format!("job `{}` started", seen.name),
-            (_, olo_armada_proto::JobStatus::Queued | olo_armada_proto::JobStatus::Running) => format!("job `{}` ended", seen.name),
-            _ => format!("job `{}` {}", seen.name, crate::jobs::how_it_ended(&seen)),
-        };
+        // The question and its dismissal name only the job and its status.
+        if e.kind != EventKind::JobAsking {
+            e.summary = match (e.kind, seen.status) {
+                (EventKind::JobStarted, _) => format!("job `{}` started", seen.name),
+                (_, olo_armada_proto::JobStatus::Queued | olo_armada_proto::JobStatus::Running) => format!("job `{}` ended", seen.name),
+                _ => format!("job `{}` {}", seen.name, crate::jobs::how_it_ended(&seen)),
+            };
+        }
         e.payload = serde_json::to_value(&seen).unwrap_or_default();
     }
 
     /// Whether agent `me` may read the screen tail and held message words of an unknown-screen
-    /// stall belonging to `handle` in its own tree: the tree's lead or an agent strictly above
-    /// `handle` alone, never the stalled agent itself or siblings.
-    fn may_read_unknown_screen_tail(&self, me: &StoredAgent, handle: Option<&str>) -> bool {
+    /// stall of agent `agent_id` in its own tree: the tree's lead or an agent strictly above
+    /// that one now, alone. Never the stalled agent itself or siblings, nor whoever is above
+    /// another agent made in its name since.
+    fn may_read_unknown_screen_tail(&self, me: &StoredAgent, agent_id: Option<&str>) -> bool {
         let tree = &me.manifest.tree_id;
         let mine = me.manifest.handle.as_str();
-        self.tree_owner(tree).as_deref() == Some(mine) || handle.is_some_and(|h| self.is_below(tree, h, mine))
+        if self.tree_owner(tree).as_deref() == Some(mine) {
+            return true;
+        }
+        let (Some(id), Ok(now)) = (agent_id, self.db.agents_now(tree)) else { return false };
+        // (Who it is and whom it is below, from one read.)
+        let agents: std::collections::HashMap<String, crate::db::AgentNow> = now.into_iter().map(|a| (a.handle.clone(), a)).collect();
+        agents.values().any(|a| a.agent_id == id && super::activity::is_below(&agents, &a.handle, mine))
     }
 
     /// An unknown-screen stall event as agent `me` sees it: the screen's last lines (which
@@ -880,17 +919,8 @@ impl ArmadaEngine {
         if e.kind != olo_armada_proto::EventKind::DaemonNotice || e.payload.get("unknown_screen_hold").and_then(|v| v.as_bool()) != Some(true) {
             return;
         }
-        if !self.may_read_unknown_screen_tail(me, e.handle.as_deref()) {
-            let count = e.payload.get("messages_kept").and_then(|v| v.as_u64()).unwrap_or(1);
-            if let Some(map) = e.payload.as_object_mut() {
-                map.remove("screen_tail");
-                map.remove("first_words");
-                map.remove("oldest_sender");
-            }
-            if let Some(handle) = e.handle.as_deref() {
-                let kept_said = if count == 1 { "1 message".to_owned() } else { format!("{count} messages") };
-                e.summary = format!("{handle}: {kept_said} kept behind an unknown screen");
-            }
+        if !self.may_read_unknown_screen_tail(me, e.agent_id.as_deref()) {
+            unknown_screen_hidden(e);
         }
     }
 
@@ -953,8 +983,8 @@ impl ArmadaEngine {
             // both: a second for the same answer is never reached. A person in it is narrowed
             // for anyone, above.)
             ResponseData::Events { events, .. } => {
+                self.watched_jobs(who, me, events);
                 for event in events {
-                    self.job_event_as_seen(who, event);
                     self.unknown_screen_event_as_seen(me, event);
                     if let Some(map) = event.payload.as_object_mut() {
                         map.remove("by_known");
@@ -1000,21 +1030,48 @@ impl ArmadaEngine {
                     }
                 }
             }
-            ResponseData::ActivityDetail(detail) => {
-                if let Some(olo_armada_proto::activity::DetailAnsweredBy::Person { known_by, .. }) = detail.answered_by.as_mut() {
-                    *known_by = None;
-                }
-                if let Some(stalled) = detail.unknown_screen.as_mut() {
-                    let handle = (!stalled.handle.is_empty()).then_some(stalled.handle.as_str());
-                    if !self.may_read_unknown_screen_tail(me, handle) {
-                        stalled.screen_tail.clear();
-                        stalled.screen_blank = false;
-                        stalled.first_words.clear();
+            // (Its messages and a stall's words were told as an agent reads them, by
+            // `ArmadaEngine::activity_detail`.)
+            ResponseData::ActivityDetail(detail) => narrow_activity_detail(detail),
+            // (An item whole, as its row and its detail are each narrowed.)
+            ResponseData::ActivityShown(showing) => {
+                for shown in &mut showing.items {
+                    shown.item.known_by = None;
+                    if let Some(answered) = shown.item.answered_by.as_mut() {
+                        answered.known_by = None;
+                    }
+                    if let Some(detail) = shown.detail.as_mut() {
+                        narrow_activity_detail(detail);
                     }
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// An item's detail as an agent may read it: who answered as who is here is (how the host
+/// knew them is a person's to read).
+fn narrow_activity_detail(detail: &mut olo_armada_proto::activity::ActivityDetail) {
+    if let Some(olo_armada_proto::activity::DetailAnsweredBy::Person { known_by, .. }) = detail.answered_by.as_mut() {
+        *known_by = None;
+    }
+}
+
+/// An unknown-screen stall event (`e`) without what only its agent's lead may read: the
+/// screen's last lines, the held message's words and who sent it, its summary said without
+/// them. What an agent below the lead reads of it, and what a search of Activity finds it
+/// by (`activity::search_text`), so that no one finds it by words they can't read.
+pub(crate) fn unknown_screen_hidden(e: &mut olo_armada_proto::ArmadaEvent) {
+    let count = e.payload.get("messages_kept").and_then(|v| v.as_u64()).unwrap_or(1);
+    if let Some(map) = e.payload.as_object_mut() {
+        map.remove("screen_tail");
+        map.remove("first_words");
+        map.remove("oldest_sender");
+    }
+    if let Some(handle) = e.handle.as_deref() {
+        let kept_said = if count == 1 { "1 message".to_owned() } else { format!("{count} messages") };
+        e.summary = format!("{handle}: {kept_said} kept behind an unknown screen");
     }
 }
 

@@ -26,11 +26,30 @@ pub(crate) struct Lifetime(Arc<Mutex<Questions>>);
 struct Questions {
     closed: bool,
     waiting: HashMap<String, Release>,
+    handed_over: Option<async_channel::Receiver<()>>,
+    // Closed when the current listener has sent its last key release.
+    forwarding: Option<async_channel::Receiver<()>>,
 }
 
 impl Lifetime {
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A Close that removes the session after the snapshot must wait
+    /// for a failed exec before it can promise the caller it's gone.
+    pub fn handed_over(&self, stayed: async_channel::Receiver<()>) {
+        self.0.lock().unwrap().handed_over = Some(stayed);
+    }
+
+    pub fn forwarding(&self) -> async_channel::Sender<()> {
+        let (sending, done) = async_channel::bounded(1);
+        self.0.lock().unwrap().forwarding = Some(done);
+        sending
+    }
+
+    pub fn forwarded(&self) -> Option<async_channel::Receiver<()>> {
+        self.0.lock().unwrap().forwarding.clone()
     }
 
     pub fn closed(&self) -> bool {
@@ -79,7 +98,7 @@ impl Lifetime {
         result.filter(|_| !self.closed())
     }
 
-    fn cancel(&self) {
+    pub fn cancel(&self) {
         let mut questions = self.0.lock().unwrap();
         questions.closed = true;
         let waiting = std::mem::take(&mut questions.waiting);
@@ -87,6 +106,21 @@ impl Lifetime {
         for cancel in waiting.into_values() {
             cancel();
         }
+    }
+}
+
+/// The frontend can lose an application while our backend is away.
+/// Its own request or session then disappears from the bus.
+pub(crate) async fn frontend_has(conn: &Connection, owner: &zbus::names::OwnedUniqueName, path: &OwnedObjectPath, interface: &str, within: Duration) -> Option<bool> {
+    let answer = async { Some(conn.call_method(Some(owner), path, Some("org.freedesktop.DBus.Introspectable"), "Introspect", &()).await) };
+    let late = async {
+        async_io::Timer::after(within).await;
+        None
+    };
+    match futures_lite::future::or(answer, late).await {
+        Some(Ok(reply)) => reply.body().deserialize::<&str>().ok().map(|objects| objects.contains(&format!("\"{interface}\"")) || objects.contains(&format!("'{interface}'"))),
+        Some(Err(zbus::Error::MethodError(name, ..))) if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject" => Some(false),
+        _ => None,
     }
 }
 
@@ -103,6 +137,8 @@ struct Entry {
     path: OwnedObjectPath,
     owner: zbus::names::OwnedUniqueName,
     lifetime: Lifetime,
+    /// A monitor that was refused. It never holds a grant.
+    monitor: bool,
     // Serialize export, notification and removal for this path only.
     state: async_lock::Mutex<State>,
 }
@@ -119,64 +155,26 @@ struct SessionObject {
 }
 
 impl Registry {
-    async fn connected(conn: &Connection, owner: &zbus::names::UniqueName<'_>) -> fdo::Result<bool> {
+    pub async fn connected(conn: &Connection, owner: &zbus::names::UniqueName<'_>) -> fdo::Result<bool> {
         fdo::DBusProxy::new(conn).await?.name_has_owner(owner.clone().into()).await
     }
 
-    /// Reserve before exporting. A Close already in flight can see
-    /// the object as soon as at() succeeds.
     pub async fn create(&self, conn: &Connection, header: Header<'_>, path: &OwnedObjectPath, install: impl FnOnce(Lifetime) -> Option<Release>) -> bool {
         let Some(owner) = header.sender() else { return false };
-        // After Closed, the same frontend can reuse the path without
-        // sending Close. A different connection must wait until the bus
-        // confirms the previous owner is gone. Its loss signal may lag.
+        // A different connection must wait until the bus confirms the
+        // previous owner is gone. Its loss signal may lag.
         let previous = self.0.lock().unwrap().paths.get(path).cloned();
-        if let Some(old) = previous {
-            if old.owner.as_str() == owner.as_str() {
-                if matches!(*old.state.lock().await, State::Open(_)) {
+        if let Some(old) = previous.filter(|old| old.owner.as_str() != owner.as_str()) {
+            match Self::connected(conn, &old.owner).await {
+                Ok(false) => self.retire(conn, &old).await,
+                Ok(true) => return false,
+                Err(e) => {
+                    tracing::warn!("portal: couldn't check the previous session owner: {e}");
                     return false;
                 }
-            } else {
-                match Self::connected(conn, &old.owner).await {
-                    Ok(false) => {}
-                    Ok(true) => return false,
-                    Err(e) => {
-                        tracing::warn!("portal: couldn't check the previous session owner: {e}");
-                        return false;
-                    }
-                }
-            }
-            self.retire(conn, &old).await;
-        }
-        let entry = Arc::new(Entry { path: path.clone(), owner: owner.clone().into(), lifetime: Lifetime::default(), state: async_lock::Mutex::new(State::Gone) });
-        let mut state = entry.state.lock().await;
-        {
-            let mut objects = self.0.lock().unwrap();
-            if objects.paths.contains_key(path) {
-                return false;
-            }
-            objects.paths.insert(path.clone(), entry.clone());
-        }
-        let object = SessionObject { entry: entry.clone(), registry: self.clone() };
-        match conn.object_server().at(path.as_ref(), object).await {
-            Ok(true) => {}
-            result => {
-                self.0.lock().unwrap().paths.remove(path);
-                tracing::warn!("portal: couldn't export session {path}: {result:?}");
-                return false;
             }
         }
-        let oldest = match install(entry.lifetime.clone()) {
-            Some(release) => {
-                *state = State::Open(release);
-                None
-            }
-            None => self.keep_reply(conn, &entry, &mut state),
-        };
-        drop(state);
-        if let Some(old) = oldest {
-            self.retire(conn, &old).await;
-        }
+        let Some(entry) = self.export(conn, owner, path, Some(Lifetime::default()), install).await else { return false };
         // NameOwnerChanged might have arrived before the reservation.
         match Self::connected(conn, owner).await {
             Ok(true) => !entry.lifetime.closed(),
@@ -188,6 +186,105 @@ impl Registry {
                 false
             }
         }
+    }
+
+    /// Only give the caller's Close an object to reach, also where a
+    /// monitor of a frontend before it still has one. This never waits
+    /// for a reply from the bus (`inhibit.rs` says why), so whether the
+    /// caller left before the reservation is checked afterwards.
+    pub async fn refuse(&self, conn: &Connection, header: Header<'_>, path: &OwnedObjectPath) {
+        let Some(owner) = header.sender() else { return };
+        let Some(entry) = self.export(conn, owner, path, None, |_| None).await else { return };
+        let (registry, bus) = (self.clone(), conn.clone());
+        let check = async move {
+            match Self::connected(&bus, &entry.owner).await {
+                Ok(true) => {}
+                Ok(false) => registry.retire(&bus, &entry).await,
+                Err(e) => tracing::warn!("portal: couldn't check who asked for a monitor: {e}"),
+            }
+        };
+        conn.executor().spawn(check, "portal-session-owner").detach();
+    }
+
+    /// Put back the Close object before the backend takes its name.
+    /// Once it has that name, check for clients lost during the gap.
+    pub async fn restore(&self, conn: &Connection, owner: &zbus::names::OwnedUniqueName, path: &OwnedObjectPath, lifetime: Lifetime, release: Release) -> bool {
+        self.export(conn, owner, path, Some(lifetime), |_| Some(release)).await.is_some()
+    }
+
+    pub async fn still_open(&self, conn: &Connection, path: &OwnedObjectPath, lifetime: &Lifetime) -> bool {
+        let Some(entry) = self.0.lock().unwrap().paths.get(path).filter(|entry| entry.lifetime.same(lifetime)).cloned() else { return false };
+        let live = match Self::connected(conn, &entry.owner).await {
+            Ok(true) => frontend_has(conn, &entry.owner, path, "org.freedesktop.portal.Session", Duration::from_secs(10)).await,
+            Ok(false) => Some(false),
+            Err(_) => None,
+        };
+        match live {
+            Some(true) => return !lifetime.closed(),
+            Some(false) => self.retire(conn, &entry).await,
+            // If we can't verify a grant, tell a surviving frontend to
+            // end it. It would otherwise wait for keys we can't take.
+            None => self.stop(conn, path, lifetime).await,
+        }
+        false
+    }
+
+    /// Reserve before exporting. A Close already in flight can see
+    /// the object as soon as at() succeeds.
+    async fn export(
+        &self,
+        conn: &Connection,
+        owner: &zbus::names::UniqueName<'_>,
+        path: &OwnedObjectPath,
+        lifetime: Option<Lifetime>,
+        install: impl FnOnce(Lifetime) -> Option<Release>,
+    ) -> Option<Arc<Entry>> {
+        let monitor = lifetime.is_none();
+        // After Closed, the same frontend can reuse the path without
+        // sending Close.
+        let previous = self.0.lock().unwrap().paths.get(path).cloned();
+        if let Some(old) = previous.filter(|old| old.owner.as_str() == owner.as_str() || (monitor && old.monitor)) {
+            if matches!(*old.state.lock().await, State::Open(_)) {
+                return None;
+            }
+            self.retire(conn, &old).await;
+        }
+        let entry = Arc::new(Entry { path: path.clone(), owner: owner.clone().into(), lifetime: lifetime.unwrap_or_default(), monitor, state: async_lock::Mutex::new(State::Gone) });
+        let mut state = entry.state.lock().await;
+        {
+            let mut objects = self.0.lock().unwrap();
+            if objects.paths.contains_key(path) {
+                return None;
+            }
+            objects.paths.insert(path.clone(), entry.clone());
+        }
+        let object = SessionObject { entry: entry.clone(), registry: self.clone() };
+        match conn.object_server().at(path.as_ref(), object).await {
+            Ok(true) => {}
+            result => {
+                self.0.lock().unwrap().paths.remove(path);
+                tracing::warn!("portal: couldn't export session {path}: {result:?}");
+                return None;
+            }
+        }
+        let oldest = match install(entry.lifetime.clone()) {
+            Some(release) => {
+                *state = State::Open(release);
+                None
+            }
+            None if monitor => self.keep_reply(conn, &entry, &mut state),
+            None => {
+                // The handover started while the object was being exported.
+                let _ = conn.object_server().remove::<SessionObject, _>(path.as_ref()).await;
+                self.0.lock().unwrap().paths.remove(path);
+                return None;
+            }
+        };
+        drop(state);
+        if let Some(old) = oldest {
+            self.retire(conn, &old).await;
+        }
+        Some(entry)
     }
 
     fn keep_reply(&self, conn: &Connection, entry: &Arc<Entry>, state: &mut State) -> Option<Arc<Entry>> {
@@ -216,7 +313,7 @@ impl Registry {
         if !matches!(*state, State::Open(_)) {
             return;
         }
-        Self::release(&entry, &mut state);
+        Self::release(&entry, &mut state).await;
         let notify = async {
             let emitter = SignalEmitter::new(conn, path.as_ref())?;
             SessionObject::closed(&emitter).await
@@ -232,10 +329,14 @@ impl Registry {
         }
     }
 
-    fn release(entry: &Entry, state: &mut State) {
+    async fn release(entry: &Entry, state: &mut State) {
         if let State::Open(release) = std::mem::replace(state, State::Gone) {
             entry.lifetime.cancel();
             release();
+            // Keep the path reserved until the old listener is silent.
+            if let Some(done) = entry.lifetime.forwarded() {
+                _ = done.recv().await;
+            }
         }
     }
 
@@ -244,7 +345,7 @@ impl Registry {
         if matches!(*state, State::Gone) {
             return Ok(());
         }
-        Self::release(entry, &mut state);
+        Self::release(entry, &mut state).await;
         let removed = conn.object_server().remove::<SessionObject, _>(entry.path.as_ref()).await;
         let mut objects = self.0.lock().unwrap();
         objects.paths.remove(&entry.path);
@@ -278,6 +379,10 @@ impl SessionObject {
             return Err(fdo::Error::AccessDenied("Another connection owns this session.".into()));
         }
         self.registry.remove(conn, &self.entry).await?;
+        let stayed = self.entry.lifetime.0.lock().unwrap().handed_over.clone();
+        if let Some(stayed) = stayed {
+            _ = stayed.recv().await;
+        }
         Ok(())
     }
 

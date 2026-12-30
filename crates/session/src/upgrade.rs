@@ -786,8 +786,9 @@ impl Watcher {
     fn put_build(&mut self, from: &Path, programs: Vec<String>) -> Vec<String> {
         let mut done = Vec::new();
         for name in &programs {
-            match install(&from.join(name), &self.to, name) {
-                Ok(()) => done.push(name.clone()),
+            let Some(target) = updates::build_program(from, name) else { continue };
+            match install_program(from, &self.to, name, target) {
+                Ok(()) => done.push(target.to_owned()),
                 Err(e) => crate::log(format!("could not install {name}: {e}")),
             }
         }
@@ -820,10 +821,29 @@ impl Watcher {
         done
     }
 
-    /// Whether the program at `exe` (as /proc shows it) is one of ours
-    /// from the install directory, since replaced there.
-    pub fn replaced_here(&self, exe: &Path) -> bool {
-        replaced(exe, &self.to)
+    /// The installed name of a running Olo program that an upgrade
+    /// replaced. A rollback can restore the same inode by a hard link
+    /// while /proc still describes its old directory entry as deleted.
+    pub fn replaced_here(&self, pid: i32) -> Option<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        let path = std::fs::read_link(&exe).ok()?;
+        let name = program_name(&path)?;
+        if !same_dir(path.parent()?, &self.to) {
+            return None;
+        }
+        let running = std::fs::metadata(&exe).ok()?;
+        let same = |m: &std::fs::Metadata| (m.dev(), m.ino()) == (running.dev(), running.ino());
+        // A file can itself have a name ending in " (deleted)".
+        if path.file_name()? != name && std::fs::metadata(&path).is_ok_and(|m| same(&m)) {
+            return None;
+        }
+        match std::fs::metadata(self.to.join(name)) {
+            Ok(installed) if installed.is_file() && !same(&installed) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && RETIRED.contains(&name) => {}
+            _ => return None,
+        }
+        (std::fs::read_link(&exe).ok()? == path).then(|| name.to_owned())
     }
 
     /// Screens' sessions (headless olo-sessions) still running an
@@ -838,8 +858,7 @@ impl Watcher {
             if std::fs::metadata(e.path()).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).ok() != Some(uid) {
                 continue;
             }
-            let Ok(exe) = std::fs::read_link(e.path().join("exe")) else { continue };
-            if !exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("olo-session")) || !self.replaced_here(&exe) {
+            if !self.replaced_here(pid).is_some_and(|name| name.starts_with("olo-session")) {
                 continue;
             }
             let Ok(args) = std::fs::read(e.path().join("cmdline")) else { continue };
@@ -862,20 +881,19 @@ impl Watcher {
             if skip.contains(&pid) || std::fs::metadata(e.path()).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).ok() != Some(uid) {
                 continue;
             }
-            if let Ok(exe) = std::fs::read_link(e.path().join("exe"))
-                && replaced(&exe, &self.to)
-            {
-                crate::log(format!("asking {} (pid {pid}) to upgrade", exe.display()));
+            if let Some(name) = self.replaced_here(pid) {
+                crate::log(format!("asking {name} (pid {pid}) to upgrade"));
                 // SAFETY: SIGURG (ignored unless handled) to our own program.
                 unsafe { libc::kill(pid, libc::SIGURG) };
             }
         }
     }
 
-    /// The session's programs (by `display` in their environment) still
+    /// The session's programs (by the path of their display socket) still
     /// running a binary of ours that was replaced, by pid and name, but
     /// for `skip`: what an upgrade left behind (`Session::check_stale`).
-    pub fn stale(&self, skip: &[i32], display: &str) -> Vec<(i32, String)> {
+    pub fn stale(&self, skip: &[i32], display: &Path) -> Vec<(i32, String)> {
+        let Some(runtime) = display.parent() else { return Vec::new() };
         let uid = unsafe { libc::getuid() };
         let mut out = Vec::new();
         let Ok(dir) = std::fs::read_dir("/proc") else { return out };
@@ -884,16 +902,15 @@ impl Watcher {
             if skip.contains(&pid) || std::fs::metadata(e.path()).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).ok() != Some(uid) {
                 continue;
             }
-            let Ok(exe) = std::fs::read_link(e.path().join("exe")) else { continue };
-            if !replaced(&exe, &self.to) {
+            let Some(name) = self.replaced_here(pid) else { continue };
+            if remote_unit(pid, &name) {
                 continue;
             }
             let Ok(env) = std::fs::read(e.path().join("environ")) else { continue };
-            let wanted = format!("WAYLAND_DISPLAY={display}");
-            if !env.split(|&b| b == 0).any(|v| v == wanted.as_bytes()) {
+            let Some((dir, socket)) = display_of(&env, runtime) else { continue };
+            if dir.join(socket) != display {
                 continue;
             }
-            let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default().trim_end_matches(" (deleted)").to_owned();
             out.push((pid, name));
         }
         out.sort();
@@ -909,9 +926,9 @@ impl Watcher {
 /// Programs of ours left from a session that has gone (Ben, 2026-11-05:
 /// "make the upgrade process identify any zombies that have been leftover
 /// from past upgrades and kill them"): the user's processes running one
-/// of our programs whose display (`WAYLAND_DISPLAY`, its socket in
-/// `runtime`) no longer exists, a session's or a test session's that
-/// ended without them. Not one younger than 30 s (a session starting),
+/// of our programs whose display (`WAYLAND_DISPLAY`, its socket in the
+/// program's runtime folder) no longer exists. A session or test session
+/// may have ended without them. Not one younger than 30 s (a session starting),
 /// nor one with no display in its environment (a coding agent's MCP
 /// server, a service), nor `skip`. Each with its start time (so it's
 /// killed later only if it's still the same process) and why.
@@ -921,7 +938,6 @@ pub fn leftovers(runtime: &Path, skip: &[i32]) -> Vec<(i32, u64, String)> {
 
 /// [`leftovers`] at least `min_age` seconds old.
 fn leftovers_aged(runtime: &Path, skip: &[i32], min_age: f64) -> Vec<(i32, u64, String)> {
-    let uid = unsafe { libc::getuid() };
     let mut out = Vec::new();
     let Ok(dir) = std::fs::read_dir("/proc") else { return out };
     let uptime = std::fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);
@@ -929,25 +945,12 @@ fn leftovers_aged(runtime: &Path, skip: &[i32], min_age: f64) -> Vec<(i32, u64, 
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     for e in dir.flatten() {
         let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
-        if skip.contains(&pid) || std::fs::metadata(e.path()).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).ok() != Some(uid) {
-            continue;
+        if !skip.contains(&pid)
+            && let Some((started, why)) = leftover(runtime, pid)
+            && uptime - started as f64 / hz >= min_age
+        {
+            out.push((pid, started, why));
         }
-        let Ok(exe) = std::fs::read_link(e.path().join("exe")) else { continue };
-        let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default().trim_end_matches(" (deleted)").to_owned();
-        if !(name.starts_with("olo-") || name.starts_with("tabula-")) {
-            continue;
-        }
-        let Some(started) = start_time(pid) else { continue };
-        if uptime - started as f64 / hz < min_age {
-            continue;
-        }
-        let Ok(env) = std::fs::read(e.path().join("environ")) else { continue };
-        let Some(display) = env.split(|&b| b == 0).find_map(|v| v.strip_prefix(b"WAYLAND_DISPLAY=")).map(|d| String::from_utf8_lossy(d).into_owned()).filter(|d| !d.is_empty()) else { continue };
-        let socket = if display.starts_with('/') { PathBuf::from(&display) } else { runtime.join(&display) };
-        if socket.exists() {
-            continue;
-        }
-        out.push((pid, started, format!("{name} (pid {pid}): its display {display} has gone")));
     }
     out.sort();
     out
@@ -964,16 +967,63 @@ pub fn start_time(pid: i32) -> Option<u64> {
 /// Doctor goes by too).
 pub use olo_system::procs::started_by_another;
 
-/// Was the program at `exe` (as /proc shows it) one of ours in `dir`
-/// whose file has since been replaced?
-fn replaced(exe: &Path, dir: &Path) -> bool {
-    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else { return false };
-    let Some(name) = name.strip_suffix(" (deleted)") else { return false };
+/// Two sessions can both have a display named wayland-0. Look for the
+/// socket in the program's own runtime folder, keeping its path as bytes.
+fn display_of<'a>(env: &'a [u8], fallback: &'a Path) -> Option<(&'a Path, &'a Path)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = |key: &[u8]| env.split(|&b| b == 0).find_map(|v| v.strip_prefix(key)).map(|v| Path::new(std::ffi::OsStr::from_bytes(v)));
+    let display = path(b"WAYLAND_DISPLAY=")?;
+    let runtime = path(b"XDG_RUNTIME_DIR=").filter(|p| p.is_absolute()).unwrap_or(fallback);
+    (!display.as_os_str().is_empty()).then_some((runtime, display))
+}
+
+/// Recheck an earlier candidate before stopping it. A display can come
+/// back and a process can re-execute without changing its start time.
+pub(super) fn leftover(runtime: &Path, pid: i32) -> Option<(u64, String)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    // SAFETY: getuid cannot fail.
+    if std::fs::metadata(&process).ok()?.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
+    let exe = std::fs::read_link(process.join("exe")).ok()?;
+    let name = program_name(&exe)?;
+    if remote_unit(pid, name) {
+        return None;
+    }
+    let started = start_time(pid)?;
+    let env = std::fs::read(process.join("environ")).ok()?;
+    let (runtime, display) = display_of(&env, runtime)?;
+    let marker = runtime.join("olo-upgrade-waits").join(pid.to_string());
+    if runtime.join(display).try_exists().ok()? || olo_kit_base::restore::UpgradeMarker::modified(&marker).ok()?.is_some() {
+        return None;
+    }
+    Some((started, format!("{name} (pid {pid}): its display {} has gone", display.display())))
+}
+
+/// The unit that accepts Remote Desktop connections before sign-in may
+/// have inherited an earlier session's display. It can be serving a
+/// different desktop by now. SIGURG lets it upgrade when the device leaves.
+fn remote_unit(pid: i32, name: &str) -> bool {
+    use olo_protocol::remote_desktop::{PROGRAM, UNIT};
+    if name != PROGRAM {
+        return false;
+    }
+    let Ok(args) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return true };
+    args.split(|&b| b == 0).skip(1).any(|arg| arg == b"--before-sign-in") || !olo_system::systemd::read_user_unit(pid).is_ok_and(|unit| unit.as_deref() != Some(UNIT))
+}
+
+fn program_name(exe: &Path) -> Option<&str> {
+    let raw = exe.file_name()?.to_str()?;
+    let name = raw.strip_suffix(" (deleted)").unwrap_or(raw);
     // A program from before the rename is still running as `tabula-…`.
-    (name.starts_with("olo-") || name.starts_with("tabula-")) && exe.parent().is_some_and(|p| same_dir(p, dir))
+    (name.starts_with("olo-") || name.starts_with("tabula-")).then_some(name)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -1102,6 +1152,17 @@ fn made_of(from: &Path, programs: &[String]) -> Option<u64> {
     programs.iter().filter_map(|p| std::fs::metadata(from.join(p)).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())).max()
 }
 
+fn install_program(from: &Path, to: &Path, name: &str, target: &str) -> std::io::Result<()> {
+    if name == "otalk" {
+        let notice = updates::otalk_notice(from).ok_or(std::io::ErrorKind::NotFound)?;
+        let share = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?.join("share/olo");
+        std::fs::create_dir_all(&share)?;
+        install(&notice, &share, "LICENSE-Ply3")?;
+        std::fs::set_permissions(share.join("LICENSE-Ply3"), std::fs::Permissions::from_mode(0o644))?;
+    }
+    install(&from.join(name), to, target)
+}
+
 /// Our programs in `from` that are newer than (or missing from) `to`;
 /// None while one is too fresh to trust.
 fn newer(from: &Path, to: &Path) -> Option<Vec<String>> {
@@ -1126,7 +1187,8 @@ fn candidates(from: &Path, to: &Path, switching: bool) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(from).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("olo-") || name.contains('.') || RETIRED.contains(&name.as_str()) {
+        let Some(target) = updates::build_program(from, &name) else { continue };
+        if RETIRED.contains(&target) {
             continue;
         }
         let Ok(m) = e.metadata() else { continue };
@@ -1137,7 +1199,7 @@ fn candidates(from: &Path, to: &Path, switching: bool) -> Option<Vec<String>> {
         if now.duration_since(built).unwrap_or_default() < SETTLE {
             return None;
         }
-        let installed = std::fs::metadata(to.join(&name)).and_then(|m| m.modified()).ok();
+        let installed = std::fs::metadata(to.join(target)).and_then(|m| m.modified()).ok();
         if switching || installed.is_none_or(|i| built > i) {
             out.push(name);
         }
@@ -1638,72 +1700,105 @@ mod tests {
         assert!(!path.exists());
     }
 
+    // Bash announces that its arguments and environment are visible in
+    // /proc, then waits on our pipe. Closing the pipe ends the fixture.
+    fn running(program: &Path, flag: &str, runtime: &Path, display: Option<&str>) -> std::process::Child {
+        use std::io::Read as _;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
+        let (mut ready, signal) = UnixStream::pair().unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut command = Command::new(program);
+        command.env_clear().env("XDG_RUNTIME_DIR", runtime).args(["--norc", "-c", "printf R; read -r || :", flag]);
+        if let Some(display) = display {
+            command.env("WAYLAND_DISPLAY", display);
+        }
+        command.stdin(Stdio::piped()).stdout(OwnedFd::from(signal));
+        let mut child = spawn_just_copied(&mut command);
+        let mut byte = [0];
+        if let Err(error) = ready.read_exact(&mut byte) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("waiting for the stand-in to start: {error}");
+        }
+        assert_eq!(byte, *b"R");
+        child
+    }
+
+    #[test]
+    fn only_a_regular_waiting_marker_keeps_a_program_with_no_display() {
+        use std::{fs, os::unix::fs::symlink};
+        let scratch = crate::test_dir::new("olo-leftover-marker-");
+        let run = scratch.path();
+        let program = run.join("olo-test");
+        fs::copy("/usr/bin/bash", &program).unwrap();
+        let mut child = running(&program, "", run, Some("wayland-gone"));
+        let pid = child.id() as i32;
+        let dir = run.join("olo-upgrade-waits");
+        let marker = dir.join(pid.to_string());
+        let other = run.join("other");
+        fs::create_dir(&other).unwrap();
+        let file = other.join(pid.to_string());
+        fs::write(&file, "").unwrap();
+        symlink(&other, &dir).unwrap();
+        let folder_link = leftover(run, pid).is_some();
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        symlink(&file, &marker).unwrap();
+        let pid_link = leftover(run, pid).is_some();
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        let pid_folder = leftover(run, pid).is_some();
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, "").unwrap();
+        let waiting = leftover(run, pid).is_none();
+        assert!(child.wait().unwrap().success());
+        assert!(folder_link && pid_link && pid_folder, "a link or a directory was treated as an upgrade wait");
+        assert!(waiting, "an older program's marker was ignored");
+    }
+
     #[test]
     fn a_program_whose_display_has_gone_is_left_over() {
-        // One of ours (by name) three times: its display gone, there, none.
         let scratch = crate::test_dir::new("olo-leftovers-");
         let dir = scratch.path();
-        let ours = dir.join("olo-test-sleep");
-        std::fs::copy("/usr/bin/sleep", &ours).unwrap();
+        let ours = dir.join("olo-test");
+        let service = dir.join(olo_protocol::remote_desktop::PROGRAM);
+        std::fs::copy("/usr/bin/bash", &ours).unwrap();
+        std::fs::copy("/usr/bin/bash", &service).unwrap();
+        let other = dir.join("another-session");
+        std::fs::create_dir(&other).unwrap();
         std::fs::write(dir.join("wayland-here"), b"").unwrap();
-        let run = |display: Option<&str>| {
-            let mut c = std::process::Command::new(&ours);
-            c.arg("5").env_remove("WAYLAND_DISPLAY");
-            if let Some(d) = display {
-                c.env("WAYLAND_DISPLAY", d);
-            }
-            spawn_just_copied(&mut c)
-        };
-        let mut gone = run(Some("wayland-gone"));
-        let mut here = run(Some("wayland-here"));
-        let mut none = run(None);
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(other.join("wayland-other"), b"").unwrap();
+        let mut gone = running(&ours, "", dir, Some("wayland-gone"));
+        let mut here = running(&ours, "", dir, Some("wayland-here"));
+        let mut none = running(&ours, "", dir, None);
+        let mut elsewhere = running(&ours, "", &other, Some("wayland-other"));
+        let mut unit = running(&service, "--before-sign-in", dir, Some("wayland-gone"));
         let found: Vec<i32> = leftovers_aged(dir, &[], 0.0).into_iter().map(|l| l.0).collect();
-        // Too young for the real thing (a session starting).
         let young: Vec<i32> = leftovers(dir, &[]).into_iter().map(|l| l.0).collect();
-        for c in [&mut gone, &mut here, &mut none] {
-            let _ = c.kill();
-            let _ = c.wait();
+        for c in [&mut gone, &mut here, &mut none, &mut elsewhere, &mut unit] {
+            assert!(c.wait().unwrap().success());
         }
         assert!(found.contains(&(gone.id() as i32)), "{found:?}");
-        assert!(!found.contains(&(here.id() as i32)) && !found.contains(&(none.id() as i32)), "{found:?}");
         assert!(!young.contains(&(gone.id() as i32)));
+        assert!(!found.contains(&(here.id() as i32)) && !found.contains(&(none.id() as i32)));
+        assert!(!found.contains(&(unit.id() as i32)), "Remote Desktop inherited a display at sign-in");
+        assert!(!found.contains(&(elsewhere.id() as i32)), "another runtime directory still has its display");
     }
 
     #[test]
     fn a_screen_on_a_replaced_session_is_old() {
-        // Sessions (bash under its name, to have a process to look at):
-        // a screen's and a real one's, then the installed program replaced.
         let scratch = crate::test_dir::new("olo-old-screens-");
         let dir = scratch.path();
         let session = dir.join("olo-session");
         std::fs::copy("/usr/bin/bash", &session).unwrap();
-        // The executable can already be visible in /proc while its command
-        // line is still empty. Both sessions must have started before the
-        // upgrade. Let each one say so, then block in Bash until we close
-        // its input. A separate sleep would outlive the test.
-        let run = |backend: &str| {
-            use std::io::Read as _;
-            use std::os::{fd::OwnedFd, unix::net::UnixStream};
-            use std::process::{Command, Stdio};
-            let (mut ready, signal) = UnixStream::pair().unwrap();
-            ready.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut child = {
-                let mut command = Command::new(&session);
-                command.env_clear().args(["--norc", "-c", "printf R; read -r || :", backend]);
-                command.stdin(Stdio::piped()).stdout(OwnedFd::from(signal));
-                spawn_just_copied(&mut command)
-            };
-            let mut byte = [0];
-            if let Err(error) = ready.read_exact(&mut byte) {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for the {backend} session to start: {error}");
-            }
-            assert_eq!(byte, *b"R");
-            child
-        };
-        let (mut screen, mut real) = (run("--headless"), run("--tty-udev"));
+        std::fs::hard_link(&session, dir.join("previous")).unwrap();
+        let display = "wayland-old-screen";
+        let mut screen = running(&session, "--headless", dir, Some(display));
+        let mut real = running(&session, "--tty-udev", dir, Some(display));
+        let other = dir.join("elsewhere");
+        std::fs::create_dir(&other).unwrap();
+        let mut separate = running(&session, "--tty-udev", &other, Some(display));
         let w = Watcher {
             from: Some(dir.join("build")),
             to: dir.to_owned(),
@@ -1724,12 +1819,23 @@ mod tests {
         std::fs::copy("/usr/bin/bash", dir.join(".new")).unwrap();
         std::fs::rename(dir.join(".new"), &session).unwrap();
         let old = w.old_screens();
-        for c in [&mut screen, &mut real] {
+        let stale = w.stale(&[], &dir.join(display));
+        // Rolling back by a hard link restores the running inode. Linux
+        // still appends " (deleted)" to the old path in /proc.
+        std::fs::rename(dir.join("previous"), &session).unwrap();
+        let after_rollback = w.stale(&[], &dir.join(display));
+        let old_after_rollback = w.old_screens();
+        for c in [&mut screen, &mut real, &mut separate] {
             // wait closes the pipe and reaps this stand-in.
             assert!(c.wait().unwrap().success());
         }
         assert!(old.contains(&(screen.id() as i32)), "{old:?}");
         assert!(!old.contains(&(real.id() as i32)), "{old:?}");
+        let mut expected = [screen.id() as i32, real.id() as i32];
+        expected.sort();
+        assert_eq!(stale.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), expected);
+        assert!(after_rollback.is_empty(), "current executables marked stale: {after_rollback:?}");
+        assert!(old_after_rollback.is_empty());
     }
 
     #[test]
@@ -1751,6 +1857,35 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         let t = SystemTime::now() - Duration::from_secs(age);
         std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn build_updates_install_the_otalk_host_without_replacing_the_pilot() {
+        let scratch = crate::test_dir::new("olo-otalk-build-");
+        let base = scratch.path();
+        let (from, to) = (base.join("repo/target/release"), base.join("prefix/bin"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        program(&from, "otalk", 60);
+        program(&from, "olo-otalk", 60);
+        program(&to, "otalk", 30);
+        std::fs::write(to.join("otalk"), "personal pilot").unwrap();
+        assert!(newer(&from, &to).unwrap().is_empty());
+
+        let source = base.join("repo/data/otalk");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("LICENSE-Ply3"), "notice").unwrap();
+        let pending = newer(&from, &to).unwrap();
+        assert_eq!(pending, ["otalk"]);
+        assert!(build_key(&from, &pending).is_some());
+        let target = updates::build_program(&from, &pending[0]).unwrap();
+        install_program(&from, &to, &pending[0], target).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("olo-otalk")).unwrap(), "otalk");
+        assert_eq!(std::fs::read_to_string(to.join("otalk")).unwrap(), "personal pilot");
+        assert_eq!(std::fs::read_to_string(base.join("prefix/share/olo/LICENSE-Ply3")).unwrap(), "notice");
+        assert!(!base.join("prefix/share/olo/otalk").exists());
+        assert!(newer(&from, &to).unwrap().is_empty());
+        assert_eq!(candidates(&from, &to, true).unwrap(), ["otalk"]);
     }
 
     /// A program Olo no longer has is never installed from the build
@@ -1787,8 +1922,8 @@ mod tests {
 
     #[test]
     fn an_upgrade_asked_for_during_a_build_waits_for_it() {
-        let base = std::env::temp_dir().join(format!("olo-waiting-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let scratch = crate::test_dir::new("olo-waiting-");
+        let base = scratch.path().join("files");
         let (from, to) = (base.join("build"), base.join("bin"));
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&to).unwrap();
@@ -1832,13 +1967,12 @@ mod tests {
         assert!(done);
         w.last = None;
         assert!(!w.check());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn fonts_come_along() {
-        let base = std::env::temp_dir().join(format!("olo-fonts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let scratch = crate::test_dir::new("olo-fonts-");
+        let base = scratch.path().join("files");
         let build = base.join("repo/target/release");
         std::fs::create_dir_all(&build).unwrap();
         std::fs::create_dir_all(base.join("repo/data/fonts")).unwrap();
@@ -1851,7 +1985,6 @@ mod tests {
         assert_eq!(std::fs::metadata(to.join("OFL.txt")).unwrap().permissions().mode() & 0o777, 0o644);
         // Nothing new: nothing copied.
         assert_eq!(sync_fonts(&build, &to).unwrap(), 0);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1881,8 +2014,8 @@ mod tests {
 
     #[test]
     fn icons_come_along() {
-        let base = std::env::temp_dir().join(format!("olo-icons-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let scratch = crate::test_dir::new("olo-icons-");
+        let base = scratch.path().join("files");
         let build = base.join("repo/target/release");
         std::fs::create_dir_all(&build).unwrap();
         std::fs::create_dir_all(base.join("repo/data/icons/svg")).unwrap();
@@ -1902,7 +2035,6 @@ mod tests {
         assert!(!to.join("src").exists() && !to.join("16").exists() && !to.join("manifest.txt").exists() && !to.join("svg/gone.svg").exists());
         // Nothing new: nothing copied.
         assert_eq!(sync_icons(&build, &to).unwrap(), 0);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The version just installed copies the build tree's data again only
@@ -1935,8 +2067,8 @@ mod tests {
 
     #[test]
     fn themes_come_along() {
-        let base = std::env::temp_dir().join(format!("olo-themes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let scratch = crate::test_dir::new("olo-themes-");
+        let base = scratch.path().join("files");
         let build = base.join("repo/target/release");
         let theme = base.join("repo/data/themes/platinum");
         std::fs::create_dir_all(&build).unwrap();
@@ -1967,13 +2099,12 @@ mod tests {
         std::fs::remove_file(theme.join("icons/recolour.txt")).unwrap();
         assert_eq!(sync_themes(&build, &to).unwrap(), 1);
         assert!(!ours.join("icons/recolour.txt").exists());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn wallpapers_come_along_and_old_ones_go() {
-        let base = std::env::temp_dir().join(format!("olo-wallpapers-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let scratch = crate::test_dir::new("olo-wallpapers-");
+        let base = scratch.path().join("files");
         let build = base.join("repo/target/release");
         let pack = base.join("repo/data/wallpapers");
         std::fs::create_dir_all(&build).unwrap();
@@ -1996,12 +2127,12 @@ mod tests {
         std::fs::write(pack.join("4k/blueberry-union.webp"), "webp").unwrap();
         assert_eq!(sync_wallpapers(&build, &to).unwrap(), 2);
         assert!(to.join("4k/blueberry-union.webp").is_file() && !to.join("4k/blueberry-union.jpg").exists());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn finds_and_installs_newer_programs() {
-        let root = std::env::temp_dir().join(format!("olo-upgrade-test-{}", std::process::id()));
+        let scratch = crate::test_dir::new("olo-upgrade-test-");
+        let root = scratch.path().join("files");
         let (from, to) = (root.join("build"), root.join("bin"));
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&to).unwrap();
@@ -2018,33 +2149,25 @@ mod tests {
         // Fresh from the linker: wait.
         program(&from, "olo-a", 0);
         assert_eq!(newer(&from, &to), None);
-        assert!(replaced(&to.join("olo-b (deleted)"), &to));
-        assert!(!replaced(&to.join("olo-b"), &to));
-        assert!(!replaced(&from.join("olo-b (deleted)"), &to));
-        assert!(!replaced(&to.join("ptyxis (deleted)"), &to));
-        assert!(replaced(&to.join("tabula-b (deleted)"), &to));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn old_programs_become_links_to_new_ones() {
-        let dir = std::env::temp_dir().join(format!("olo-links-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        program(&dir, "olo-deskbar", 10);
-        program(&dir, "tabula-deskbar", 100);
-        program(&dir, "olo-tracker", 10);
-        program(&dir, "tabula-gone", 100);
-        link_old_names(&dir);
+        let scratch = crate::test_dir::new("olo-links-test-");
+        let dir = scratch.path();
+        program(dir, "olo-deskbar", 10);
+        program(dir, "tabula-deskbar", 100);
+        program(dir, "olo-tracker", 10);
+        program(dir, "tabula-gone", 100);
+        link_old_names(dir);
         assert_eq!(std::fs::read_link(dir.join("tabula-deskbar")).unwrap(), Path::new("olo-deskbar"));
         assert_eq!(std::fs::read_to_string(dir.join("tabula-deskbar")).unwrap(), "olo-deskbar");
         // Only old names that were there; and an old program with no new
         // one stays.
         assert!(std::fs::symlink_metadata(dir.join("tabula-tracker")).is_err());
         assert!(std::fs::symlink_metadata(dir.join("tabula-gone")).unwrap().is_file());
-        link_old_names(&dir);
+        link_old_names(dir);
         assert_eq!(std::fs::read_link(dir.join("tabula-deskbar")).unwrap(), Path::new("olo-deskbar"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A session back from installing a release: what it had heard, that
@@ -2052,7 +2175,8 @@ mod tests {
     /// of another release, or of none, is left as it is.
     #[test]
     fn what_was_heard_of_the_release_now_installed_is_no_longer_newer() {
-        let dir = std::env::temp_dir().join(format!("olo-upgrade-settle-{}", std::process::id()));
+        let scratch = crate::test_dir::new("olo-upgrade-settle-");
+        let dir = scratch.path().join("files");
         let (bin, share) = (dir.join("bin"), dir.join("share/olo"));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&share).unwrap();
@@ -2072,7 +2196,6 @@ mod tests {
         std::fs::remove_file(&heard).unwrap();
         settle_heard(&heard, &bin);
         assert!(!heard.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The session's release watcher chooses official vs fork from `updates.json`,

@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use olo_armada_proto::pin_view::links::Linked;
+use olo_armada_proto::pin_view::links::{Linked, Stands};
 use olo_armada_proto::pin_view::outline;
 use olo_armada_proto::pin_view::{MOST_FACTS, MOST_ITEM, MOST_LABEL, MOST_LIST_ITEMS, MOST_TEXT, facts_of, is_id, items_of, prop, prop_text, said, shown};
 use olo_kit::widgets::{Banner, PaneSwitch, Tone};
@@ -240,19 +240,6 @@ pub(crate) fn app_block(block: &Value) -> std::borrow::Cow<'_, Value> {
     Cow::Owned(own)
 }
 
-/// Whether a grid's cell has nothing in it, bound to `data`: null, words that come to
-/// nothing, a cell of words (`{"text": …}`, no `type`) without them, or a list of such.
-/// Folded, the grid leaves it out with its column's title ([`olo_kit::widgets::WrapTable::row_of`]).
-pub(crate) fn blank_cell(data: Option<&Value>, cell: &Value) -> bool {
-    match cell {
-        Value::Null => true,
-        Value::String(_) => said(&olo_armada_proto::pin_view::bound_value(data, cell)).trim().is_empty(),
-        Value::Array(cells) => cells.iter().all(|c| blank_cell(data, c)),
-        Value::Object(map) if !map.contains_key("type") => map.get("text").is_none_or(|text| blank_cell(data, text)),
-        _ => false,
-    }
-}
-
 /// A step's word's ink where it is said beside it: a failure's and a block's in their own
 /// readable inks, the rest secondary.
 fn step_word_ink(step: Step, p: &olo_theme::Palette) -> Hsla {
@@ -352,7 +339,8 @@ impl View for PinTime {
             let age = olo_kit::ago::ago_ms(at.max(0) as u64, crate::board::said_of_age);
             let mut parts = foot.parts.clone();
             parts.push(if foot.changed { olo_kit::tr!("changed {}", age) } else { age });
-            return StringView::new(foot_line(&parts, foot.width, foot.size)).size(foot.size).dim(true).cut(true).right(foot.right).height(m::LABEL_ROW).into_element();
+            let words = StringView::new(foot_line(&parts, foot.width, foot.size)).size(foot.size).dim(true).cut(true).right(foot.right).height(m::LABEL_ROW);
+            return if foot.right { words.beside(style::PLAIN_SIZE) } else { words }.into_element();
         }
         let words = olo_kit::ago::ago_ms(at.max(0) as u64, move |age| age_words(at, age, h24));
         let now = olo_kit::when::now();
@@ -568,6 +556,12 @@ impl PinsPane {
             // (Its grids counted though not drawn: a grid's place is the same folded or open,
             // as its host counts it. So are its links.)
             self.grids += olo_armada_proto::pin_view::grids_in(block, data, depth);
+            // (So are its controls: what the person put in them goes with a press.)
+            let mut asks = std::mem::take(&mut self.asks);
+            let stands = Stands { before: at - 1 - held_blocks, depth, path: &self.path, cell: self.row.is_some() };
+            let pressed = |row: &[&Value]| self.row_block_press(pin, row.iter().copied()).filter(|_| !self.in_row_block).map(|(_, stands, words)| stands && words.is_some());
+            asks.controls.add_folded(block, data, stands, &|section, cell| self.has_folded(pin, section, cell), &pressed, &|path| asks.narrow.contains(path));
+            self.asks = asks;
             self.left = left.unwrap_or(self.left);
             return col.into_element();
         }
@@ -818,13 +812,13 @@ impl PinsPane {
         let given = at.as_ref().and_then(|at| at.press.ticked);
         let stands = at.as_ref().is_some_and(|at| self.stands(pin, at, given == Some(as_data)));
         let on = if stands { given.unwrap_or(!as_data) } else { as_data };
-        let enabled = self.conn.is_some() && pin.updating.is_none() && !stands && self.sending_on(&pin.name).is_none();
-        let (name, control) = (pin.name.clone(), format!("pin {} tick {id}", pin.name));
+        let enabled = self.conn.is_some() && !self.unsure && pin.updating.is_none() && !stands && self.sending_on(pin).is_none();
+        let (of, control) = (self.of(pin), format!("pin {} tick {id}", pin.name));
         let tick = CheckBox::new(label, on)
             .wrap()
             .id(control)
             .enabled(enabled)
-            .on_toggle(cx.msg_with(move |on: &bool| H::pin_msg(PinsMsg::Tick { pin: name.clone(), id: id.clone(), action: action.clone(), on: *on })));
+            .on_toggle(cx.msg_with(move |on: &bool| H::pin_msg(PinsMsg::Tick { pin: of.clone(), id: id.clone(), action: action.clone(), on: *on })));
         let tick = if detail.is_empty() { tick.into_element() } else { tick.description(detail) };
         match at.and_then(|at| self.press_said(pin, &at, stands, width)) {
             Some(line) => div().flex().flex_col().gap(px(m::TIGHT)).w_full().child(tick).child(line).into_element(),
@@ -1076,6 +1070,11 @@ mod tests {
     /// blocks read only what the view holds.)
     #[test]
     fn ui_lint_every_pin_of_the_gallery_fits_in_one_two_and_three_columns() {
+        // The palette belongs to the process. Give the gallery its own so the other
+        // window tests can run while the gallery checks every width, look and scale.
+        if olo_kit::lint::own_program("pins::blocks::tests::ui_lint_every_pin_of_the_gallery_fits_in_one_two_and_three_columns").is_some() {
+            return;
+        }
         let mut lint = olo_kit::lint::Lint::new();
         let mut groups: Vec<(String, Vec<PinInfo>)> = Vec::new();
         let mut before = Vec::new();
@@ -1096,6 +1095,7 @@ mod tests {
         // and a step's long who ran past its line only below that.)
         let two = narrowest_two_columns();
         for (what, pins) in groups {
+            println!("Checking the pin gallery group {what}");
             // (A kind's pin draws none of a block's complaints, "(A table needs …)": its view
             // is the kind's, made right of every fixture's data.)
             if what.starts_with("kind-") {
@@ -1154,16 +1154,7 @@ mod tests {
     /// pressed.)
     #[test]
     fn a_kinds_own_words_are_the_persons_language_and_its_data_never_is() {
-        const CASE: &str = "OLO_ARMADA_TEST_KIND_WORDS_IN_GERMAN";
-        if std::env::var_os(CASE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "pins::blocks::tests::a_kinds_own_words_are_the_persons_language_and_its_data_never_is", "--nocapture", "--test-threads", "1"])
-                .env(CASE, "1")
-                .env("OLO_LANGUAGE", "de")
-                .output()
-                .unwrap();
-            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            assert!(out.status.success() && said.contains("1 passed"), "in German: {said}");
+        if !crate::projects::test_host::alone_in("de", "pins::blocks::tests::a_kinds_own_words_are_the_persons_language_and_its_data_never_is") {
             return;
         }
         let _lint = olo_kit::lint::Lint::new();
@@ -1418,34 +1409,27 @@ mod tests {
         }
     }
 
-    /// The pin `pinned(at)` makes shown first at a time far off and waited for (`drawn` said),
-    /// then given again as a host's push gives it, its time read on the window's own looper
-    /// as 50 seconds ago: `now` said, then `later` ten seconds on, with nothing else drawn
-    /// again. (Nothing in it waits on how fast a window opens: at 55 seconds old from the
-    /// test's own clock, a window slower than five seconds to draw never said "just now".)
-    fn follows_the_clock(pinned: impl Fn(i64) -> PinInfo + Send + Sync + 'static, drawn: &str, now: &str, later: &str) {
-        let pinned = std::sync::Arc::new(pinned);
+    /// Start the clock on the window's looper once the old pin is visible. The new
+    /// timestamp leaves ten seconds to see the first label before its timer fires.
+    /// Each clock test has its own headless process so it can wait for the real
+    /// timer without holding the palette lock for the other window tests.
+    fn follows_the_clock(test: &str, pinned: impl Fn(i64) -> PinInfo + Send + 'static, drawn: &'static str, now: &'static str, later: &'static str) {
+        if olo_kit::lint::own_program(test).is_some() {
+            return;
+        }
+        let _lint = olo_kit::lint::Lint::new();
         let first = pinned(olo_kit::when::now() * 1000 - 5 * 3600 * 1000);
         let window = olo_kit::open_window(WindowOptions::new("Olo Agent Armada", 1060.0, 760.0), move |cx| on_pins(vec![first.clone()], None, cx));
-        let said = |nodes: &[UiNode], words: &str| nodes.iter().any(|n| n.role == "Label" && n.name.as_deref() == Some(words));
-        until_nodes(&window, drawn, |nodes| said(nodes, drawn));
-        let again = pinned.clone();
+        let wait_for = |words: &'static str| {
+            olo_kit::lint::until_drawn(&window, words, move |_, cx| olo_kit::agent::tree(cx).nodes.iter().any(|n| n.role == "Label" && n.name.as_deref() == Some(words)));
+        };
+        wait_for(drawn);
         ask(&window, move |app, cx| {
-            app.pins_came(vec![again(olo_kit::when::now() * 1000 - 50_000)], cx);
+            app.pins_came(vec![pinned(olo_armada_proto::now_ms() - 50_000)], cx);
             cx.invalidate();
         });
-        until_nodes(&window, now, |nodes| said(nodes, now));
-        // (Its turn comes ten seconds on: waited for longer than that, with room.)
-        let until = std::time::Instant::now() + Duration::from_secs(40);
-        loop {
-            ask(&window, |_, _| ());
-            let nodes = olo_kit::lint::nodes(&window);
-            if said(&nodes, later) {
-                break;
-            }
-            assert!(std::time::Instant::now() < until, "{later}: {:?}", nodes.iter().filter_map(|n| n.name.clone()).collect::<Vec<_>>());
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_for(now);
+        wait_for(later);
         window.close();
     }
 
@@ -1454,8 +1438,13 @@ mod tests {
     /// something else redraws the tab, as Agent Screens' did before `olo_kit::ago`.)
     #[test]
     fn a_times_words_follow_the_clock_by_themselves() {
-        let _lint = olo_kit::lint::Lint::new();
-        follows_the_clock(|at| pin("deploy", "Deploy", false, serde_json::json!({ "type": "time", "label": "Last deploy", "at": at }), Value::Null, 1), "5 h ago", "just now", "1 min ago");
+        follows_the_clock(
+            "pins::blocks::tests::a_times_words_follow_the_clock_by_themselves",
+            |at| pin("deploy", "Deploy", false, serde_json::json!({ "type": "time", "label": "Last deploy", "at": at }), Value::Null, 1),
+            "5 h ago",
+            "just now",
+            "1 min ago",
+        );
     }
 
     /// A pin's foot says its age as the clock moves, by itself: "b-x · just now", then a
@@ -1463,8 +1452,13 @@ mod tests {
     /// read "4 min ago" for as long as nothing else drew the tab.)
     #[test]
     fn a_pins_foot_follows_the_clock_by_itself() {
-        let _lint = olo_kit::lint::Lint::new();
-        follows_the_clock(|at| pin("deploy", "Deploy", false, serde_json::json!({ "type": "text", "text": "Shipped to staging" }), Value::Null, at), "b-x · 5 h ago", "b-x · just now", "b-x · 1 min ago");
+        follows_the_clock(
+            "pins::blocks::tests::a_pins_foot_follows_the_clock_by_itself",
+            |at| pin("deploy", "Deploy", false, serde_json::json!({ "type": "text", "text": "Shipped to staging" }), Value::Null, at),
+            "b-x · 5 h ago",
+            "b-x · just now",
+            "b-x · 1 min ago",
+        );
     }
 
     /// A step's words are never wrapped to make room for who and when, its detail is never

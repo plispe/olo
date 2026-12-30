@@ -21,11 +21,17 @@ pub struct TextControl {
     divider: Option<f32>,
     width: Option<f32>,
     error: bool,
+    inset: f32,
 }
 
 impl TextControl {
     pub fn new(cx: &WindowCx, field: &Child<TextField>) -> TextControl {
-        TextControl { field: field.downgrade(), holds: field.element(), enabled: field.read(cx).enabled(), label: None, divider: None, width: None, error: false }
+        // Keep the inset a whole number of device pixels from the frame,
+        // as in MenuField. A half pixel in each can otherwise cancel in
+        // the text box and add in the menu next to it.
+        let scale = cx.scale_factor();
+        let inset = (m::TEXT_INSET * scale).round() / scale;
+        TextControl { field: field.downgrade(), holds: field.element(), enabled: field.read(cx).enabled(), label: None, divider: None, width: None, error: false, inset }
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -131,7 +137,80 @@ impl IntoElement for TextControl {
                 field.focus(cx);
             }
         })
-        .child(div().absolute().left(px(m::TEXT_INSET)).right(px(m::TEXT_INSET)).top(px(0.0)).bottom(px(0.0)).child(self.holds));
+        .child(div().absolute().left(px(self.inset)).right(px(self.inset)).top(px(0.0)).bottom(px(0.0)).child(self.holds));
+        let well = match self.label {
+            Some(label) => {
+                let name = crate::words::label_name(&label);
+                well.agent_field_label(if name == label.as_str() { label } else { name.to_owned().into() })
+            }
+            None => well,
+        };
         row.child(well)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cx, View, WindowOptions, lint, open_window, review, widgets::MenuField};
+
+    #[test]
+    fn a_field_inherits_its_current_label_and_keeps_its_own_name_and_privacy() {
+        struct Form {
+            label: &'static str,
+            address: Child<TextField>,
+            password: Child<TextField>,
+        }
+        impl View for Form {
+            type Message = ();
+
+            fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+                div().flex().flex_col().child(TextControl::new(cx, &self.address).label(self.label)).child(TextControl::new(cx, &self.password).label("Key"))
+            }
+        }
+        let _lint = lint::Lint::new();
+        let window = open_window(WindowOptions::new("Form", 320., 144.), |cx| Form {
+            label: "Origin:",
+            address: cx.new_view(|_| TextField::new().with_text("Canberra")),
+            password: cx.new_view(|_| TextField::new().name("Vault key").password(true).secret(true).with_text("sample key")),
+        });
+        let check = |label| {
+            let nodes = lint::drawn(&window, |cx| crate::agent::tree(cx).nodes);
+            let fields: Vec<_> = nodes.iter().filter(|n| n.role.ends_with("Input")).map(|n| (n.role.as_str(), n.name.as_deref(), n.value.as_deref())).collect();
+            assert_eq!(fields, [("TextInput", Some(label), Some("Canberra")), ("PasswordInput", Some("Vault key"), None)]);
+        };
+        check("Origin");
+        window.update(|form, cx| {
+            form.label = "Destination";
+            form.password.update(cx, |field, cx| field.set_password(false, cx));
+            cx.invalidate();
+        });
+        check("Destination");
+        window.update(|form, cx| form.address.update(cx, |field, cx| field.set_unlabelled(true, cx)));
+        assert!(lint::drawn(&window, |cx| crate::agent::tree(cx).nodes.iter().all(|n| n.role != "TextInput")));
+        window.close();
+    }
+
+    struct Save(Child<TextField>);
+    impl View for Save {
+        type Message = ();
+
+        fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+            div().flex().flex_col().pl(px(70.)).gap(px(m::SPACING)).child(TextControl::new(cx, &self.0)).child(MenuField::new("type", vec!["PNG image".into()], 0).width(200.))
+        }
+    }
+
+    #[test]
+    fn editable_and_menu_values_begin_on_the_same_device_pixel() {
+        let _lint = lint::Lint::new();
+        let w = open_window(WindowOptions::new("Save", 320., 144.), |cx| Save(cx.new_view(|_| TextField::new().with_text("screenshot2"))));
+        for s in [1., 1.25, 1.5, 1.75, 2.] {
+            lint::drawn(&w, move |cx| cx.set_headless_scale(s));
+            lint::until_drawn(&w, "the scaled fields", move |_, cx| cx.scale_factor() == s);
+            let ink = lint::drawn(&w, review::drawn_text);
+            let start = |name: &str| (ink.iter().find(|t| t.label == name).unwrap().left * s).round();
+            assert_eq!(start("screenshot2"), start("PNG image"), "{s}×");
+        }
+        w.close();
     }
 }

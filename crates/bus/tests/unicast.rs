@@ -30,6 +30,38 @@ fn bus(name: &str) -> (common::Bus, String) {
     common::bus(name, Duration::from_secs(20)).expect("the bus never said it was ready")
 }
 
+#[test]
+fn a_comma_in_tmpdir_cannot_shorten_the_bus_address() {
+    use std::{fs, path::Path, process::Command};
+
+    if std::env::var_os("OLO_TEST_BUS_COMMA").is_some() {
+        let path = common::socket("s");
+        common::remove_socket(&path);
+        assert!(!path.contains(','), "invalid socket path {path}");
+        let _ = bus("s");
+        return;
+    }
+
+    // The bus removes the path up to the first comma before binding.
+    // Give this test its own environment and a file at that prefix.
+    let prefix = common::socket("p");
+    let tmp = format!("{prefix},tmp");
+    fs::create_dir(&tmp).unwrap();
+    fs::write(&prefix, "keep").unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_comma_in_tmpdir_cannot_shorten_the_bus_address"])
+        .env("OLO_TEST_BUS_COMMA", "1")
+        .env("TMPDIR", &tmp)
+        .env("XDG_RUNTIME_DIR", Path::new(&prefix).parent().unwrap())
+        .status()
+        .unwrap();
+    let kept = fs::read_to_string(&prefix);
+    fs::remove_dir(tmp).unwrap();
+    common::remove_socket(&prefix);
+    assert_eq!(kept.unwrap(), "keep");
+    assert!(child.success());
+}
+
 /// `steps`, given the bus's address, on a thread of their own, done
 /// within `deadline` from their first step; the bus kept here (`owner`).
 /// Past the deadline the bus is stopped (dropped: what the steps wait on
@@ -78,7 +110,6 @@ struct Stall {
 
 impl Stall {
     fn new(path: String) -> Stall {
-        let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).expect("the stand-in's socket");
         let streams = Arc::new(Mutex::new(Vec::new()));
         let kept = streams.clone();
@@ -96,7 +127,7 @@ impl Drop for Stall {
         for s in self.streams.lock().unwrap().drain(..) {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        let _ = std::fs::remove_file(&self.path);
+        common::remove_socket(&self.path);
     }
 }
 
@@ -203,6 +234,24 @@ fn a_monitor_still_sees_directed_signals() {
     });
 }
 
+/// The bus's own methods answer at `/` too, as dbus-daemon's and
+/// dbus-broker's do: Flatpak's xdg-dbus-proxy asks for names' owners
+/// there, and a sandboxed program waited for good on what it then hid.
+#[test]
+fn the_bus_answers_at_the_root_path() {
+    on_bus("root-path", |address| {
+        let owner = Builder::address(address.as_str()).unwrap().name("org.olo.Test.Owner").unwrap().build().unwrap();
+        let asker = connect(&address);
+        let call = |member: &str, arg: &str| asker.call_method(Some("org.freedesktop.DBus"), "/", Some("org.freedesktop.DBus"), member, &arg);
+        let reply = call("GetNameOwner", "org.olo.Test.Owner").expect("GetNameOwner at /");
+        assert_eq!(reply.body().deserialize::<String>().unwrap(), owner.unique_name().unwrap().as_str());
+        call("AddMatch", RULE).expect("AddMatch at /");
+        let seen = members(&asker, None);
+        emit(&owner, None, "Everyone");
+        assert_eq!(until(&seen, "Everyone"), ["Everyone"]);
+    });
+}
+
 /// A bus that takes the test's connection and never answers it fails the
 /// test within its deadline, the bus stopped, rather than holding it (and
 /// its bus) for good: a broker can say "ready" and then stall in a
@@ -210,7 +259,7 @@ fn a_monitor_still_sees_directed_signals() {
 /// blocking handshake, before any bound).
 #[test]
 fn a_stalled_bus_fails_the_test_within_its_deadline() {
-    let path = format!("{}/olo-bus-stall-{}.sock", env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    let path = common::socket("stall");
     let address = format!("unix:path={path}");
     let started = Instant::now();
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -143,6 +143,11 @@ where
                     }
                 }
                 debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
+                // (Olo: the client is told its drag is over. A client slow to draw asks
+                // for one after its button is up, and waited for its end for good.)
+                if let Some(source) = source {
+                    source.cancelled();
+                }
             }
             wl_data_device::Request::SetSelection { source, .. } => {
                 // (Olo: or a client the compositor says still has it:
@@ -160,6 +165,12 @@ where
                             client = ?client,
                             "denying setting selection by a non-focused client"
                         );
+                        // (Olo: the client is told its copy is over, as its drag is
+                        // above. A program took a copy refused for one that was on the
+                        // clipboard, and ran on after its Quit for it.)
+                        if let Some(source) = source {
+                            source.cancelled();
+                        }
                         return;
                     }
                 };

@@ -49,7 +49,7 @@ impl ArmadaApp {
         } else {
             menu.submenu(self.people_menu().open_with("Who’s Here…", "presence.show"))
                 .item("Show Lead", "lead.show")
-                .enabled(self.project_lead().is_some())
+                .enabled(self.lead_to_show().is_some())
                 .separator()
                 .item("Focus Agent Tree", "focus.tree")
                 .enabled(self.conn.is_some())
@@ -279,7 +279,7 @@ impl ArmadaApp {
                 }
                 _ if let Some(handle) = command.strip_prefix("who.go:") => self.message(Msg::GoToPerson(handle.to_owned()), cx),
                 "lead.show" => {
-                    if let Some(lead) = self.project_lead() {
+                    if let Some(lead) = self.lead_to_show() {
                         self.message(Msg::ShowAgent(lead.handle.clone()), cx);
                     }
                 }
@@ -378,6 +378,8 @@ pub(super) fn window_command(command: &str) -> bool {
                 | "edit.find"
                 | "message.focus"
                 | "message.attach"
+                | "messages"
+                | "messages.next-new"
                 | "job.toggle_lock"
                 | "agent.toggle_lock"
                 | "agent.details"
@@ -392,7 +394,7 @@ pub(super) fn window_command(command: &str) -> bool {
 // An unavailable lock or draft command must not become terminal input.
 // Ordinary Ctrl keys and an unhandled Copy still belong to the program.
 pub(super) fn reserved(k: &olo_kit::Keystroke) -> bool {
-    ["terminal.lock", "request.review", "message.focus", "message.attach", "lead.launch", "preview", "agent.details", "edit.agents", "terminal.new_in"]
+    ["terminal.lock", "request.review", "message.focus", "message.attach", "messages", "lead.launch", "preview", "agent.details", "edit.agents", "terminal.new_in"]
         .iter()
         .any(|cmd| olo_kit_base::keys::known(cmd, true).and_then(|e| e.keys?.0).is_some_and(|s| olo_kit::keys::pressed(&s, k)))
 }

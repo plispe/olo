@@ -28,10 +28,16 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 work = Path.cwd()
+
+def write_atomic(path, text):
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
 run_file = work / "run-count"
 run_num = int(run_file.read_text()) + 1 if run_file.exists() else 1
-run_file.write_text(str(run_num))
-(work / f"argv-{run_num}.json").write_text(json.dumps({
+write_atomic(run_file, str(run_num))
+write_atomic(work / f"argv-{run_num}.json", json.dumps({
     "argv": sys.argv[1:],
     "custom_var": os.environ.get("CUSTOM_BUILD_VAR"),
     "codex_home": os.environ.get("CODEX_HOME"),
@@ -44,7 +50,7 @@ if "resume" not in sys.argv and os.environ.get("CODEX_HOME"):
     cid = f"019b0000-0000-7000-8000-000000000{run_num:03d}"
     rpath = sdir / f"rollout-2026-12-14T18-00-00-{cid}.jsonl"
     if not rpath.exists():
-        rpath.write_text(json.dumps({"type": "session_meta", "payload": {"id": cid, "cwd": str(work)}}) + "\n")
+        write_atomic(rpath, json.dumps({"type": "session_meta", "payload": {"id": cid, "cwd": str(work)}}) + "\n")
     rollout_fd = open(rpath, "a", buffering=1)
 
 tty.setraw(0)
@@ -139,7 +145,7 @@ while True:
     if not cleaned:
         continue
     sub_count += 1
-    (work / f"submitted-{run_num}-{sub_count}.txt").write_text(cleaned)
+    write_atomic(work / f"submitted-{run_num}-{sub_count}.txt", cleaned)
     reply_mode_path = work / f"on-submit-{run_num}-{sub_count}"
     next_mode = reply_mode_path.read_text().strip() if reply_mode_path.exists() else "working"
     mode = next_mode
@@ -270,6 +276,7 @@ impl FilterRig {
                 place: None,
                 about: None,
                 files: Vec::new(),
+                reply_to: None,
             },
         );
         assert!(reply.ok, "human_send failed: {:?}", reply.error);
@@ -298,6 +305,7 @@ impl FilterRig {
                 place: None,
                 about: None,
                 files: Vec::new(),
+                reply_to: None,
             },
         );
         assert!(reply.ok, "peer_send failed: {:?}", reply.error);
@@ -337,7 +345,8 @@ fn first_trigger_starts_fresh_codex_session_preserving_settings_inbox_and_remind
     rig.start_builder(manifest);
     let old_pty = rig.eng.ptys.get("site", "builder").unwrap().pty_id.clone();
 
-    // Seed a standing reminder (pinned) and a queued inbox message before triggering the filter banner.
+    // The first run already received this reminder. If it starts out queued,
+    // the watch can type it while the stand-in draws the draft.
     let reminder_item = rig
         .eng
         .db
@@ -351,12 +360,11 @@ fn first_trigger_starts_fresh_codex_session_preserving_settings_inbox_and_remind
             },
             true,
             InboxKind::Reminder,
-            None,
+            Some(olo_armada_proto::DeliveryRoad::Typed),
             &crate::db::EntryOf::default(),
         )
         .unwrap();
-    // Mark reminder already delivered once in run 1 so it stays pinned as a standing reminder.
-    rig.eng.db.confirm_given(std::slice::from_ref(&reminder_item.id)).unwrap();
+    assert!(reminder_item.delivered_at.is_some());
 
     // Hold run 1 behind a draft while queueing an ordinary message so the message stays
     // queued in SQLite right up to the moment the live Daybreak banner triggers handover.

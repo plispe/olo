@@ -85,7 +85,7 @@ use crate::{
     },
 };
 
-use super::{CommitCounter, Element, Id, Kind, RenderElement, UnderlyingStorage};
+use super::{CommitCounter, Element, Id, Kind, OpacityGroup, RenderElement, UnderlyingStorage};
 
 /// Ways to evaluation the [`Kind`] of a surface.
 pub enum KindEvaluation {
@@ -240,6 +240,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     buffer_dimensions: Size<i32, BufferCoords>,
     damage: DamageSnapshot<i32, BufferCoords>,
     opaque_regions: OpaqueRegions<i32, Logical>,
+    opacity_group: Option<OpacityGroup>,
     texture: WaylandSurfaceTexture<R>,
     /// (Olo) What its buffer's colours are in, if the client said
     /// (`color::SurfaceColor`): drawn converted, never straight to a plane.
@@ -278,13 +279,6 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
         let Some(data_ref) = states.data_map.get::<RendererSurfaceStateUserData>() else {
             return Ok(None);
         };
-        let color = states
-            .cached_state
-            .get::<crate::backend::renderer::color::SurfaceColor>()
-            .current()
-            .0;
-        // (Converted as drawn, so never straight to a plane.)
-        let kind = if color.is_some() { Kind::Unspecified } else { kind };
         Ok(Self::from_state(
             renderer,
             id,
@@ -292,8 +286,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             alpha * alpha_multiplier,
             kind,
             &data_ref.lock().unwrap(),
-        )
-        .map(|e| Self { color, ..e }))
+        ))
     }
 
     fn from_state(
@@ -331,7 +324,8 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
                 .map(OpaqueRegions::from_slice)
                 .unwrap_or_default(),
             texture,
-            color: None,
+            opacity_group: None,
+            color: data.color,
         })
     }
 
@@ -339,6 +333,34 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
         ((self.view.dst.to_f64().to_physical(scale).to_point() + self.location).to_i32_round()
             - self.location.to_i32_round())
         .to_size()
+    }
+
+    /// Mark one tree in front-to-back order for clipping at draw time.
+    /// Browser's opaque page hides its background. Blending both at 60%
+    /// would give the page an effective opacity of 84%.
+    pub fn clip_opaque_subsurfaces(tree: &mut [Self], alpha: f32) {
+        if alpha >= 1.0 || tree.len() < 2 {
+            return;
+        }
+        let group = std::sync::Arc::new(());
+        let area = |s: Size<i32, Logical>| i64::from(s.w) * i64::from(s.h);
+        for surface in tree {
+            // A client alpha modifier can make even an XRGB layer translucent.
+            // RendererSurfaceState clips the regions to the destination
+            // and removes overlap, so each covered pixel counts once.
+            let opaque = surface.alpha == alpha
+                && surface.opaque_regions.iter().map(|r| area(r.size)).sum::<i64>() == area(surface.view.dst);
+            surface.opacity_group = Some(OpacityGroup {
+                tree: group.clone(),
+                opaque,
+            });
+        }
+    }
+
+    /// The role assigned when building the surface tree, before color
+    /// conversion rules out direct scanout.
+    pub fn surface_kind(&self) -> Kind {
+        self.kind
     }
 
     /// Get the buffer dimensions in logical coordinates
@@ -440,12 +462,20 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
             .collect::<OpaqueRegions<_, _>>()
     }
 
+    fn opacity_group(&self) -> Option<&OpacityGroup> {
+        self.opacity_group.as_ref()
+    }
+
     fn alpha(&self) -> f32 {
         self.alpha
     }
 
     fn kind(&self) -> Kind {
-        self.kind
+        if self.color.is_some() {
+            Kind::Unspecified
+        } else {
+            self.kind
+        }
     }
 }
 
@@ -456,7 +486,9 @@ where
 {
     #[inline]
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        Some(UnderlyingStorage::Wayland(&self.buffer))
+        // A primary plane can take even an unspecified element. Keep
+        // colour conversion and group clipping in the renderer.
+        (self.color.is_none() && self.opacity_group.is_none()).then_some(UnderlyingStorage::Wayland(&self.buffer))
     }
 
     #[instrument(level = "trace", skip(frame))]
@@ -470,26 +502,24 @@ where
         opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
-        match self.texture {
-            WaylandSurfaceTexture::Texture(ref texture) => {
-                if self.color.is_some() {
-                    frame.set_texture_color(self.color);
-                }
-                let drawn = frame.render_texture_from_to(
-                    texture,
-                    src,
-                    dst,
-                    damage,
-                    opaque_regions,
-                    self.buffer_transform,
-                    self.alpha,
-                );
-                if self.color.is_some() {
-                    frame.set_texture_color(None);
-                }
-                drawn
-            }
-            WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
+        if self.color.is_some() {
+            frame.set_texture_color(self.color);
         }
+        let drawn = match self.texture {
+            WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
+                texture,
+                src,
+                dst,
+                damage,
+                opaque_regions,
+                self.buffer_transform,
+                self.alpha,
+            ),
+            WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
+        };
+        if self.color.is_some() {
+            frame.set_texture_color(None);
+        }
+        drawn
     }
 }

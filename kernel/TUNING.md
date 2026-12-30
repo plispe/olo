@@ -28,7 +28,7 @@ reviews and left for the person to turn on: **background work kept to
 the memory that is to be had for nothing** (its own section below).
 
 Everything here can be measured again: `tools/dev/kernel-check` (it
-needs `cargo build --release -p olo-system --example kbench`). The
+needs `jato dev build --release -p olo-system --example kbench`). The
 figures below are its, from a guest with 4 processors on a ThinkPad P1
 Gen 9 (Core Ultra 7 356H); a guest's numbers are noisier than the bare
 computer's, so each comparison was run both ways in turn and the
@@ -518,8 +518,8 @@ doesn't govern it. "Graphics memory in 2 MB pieces", below.
 
 ## Background work kept to the memory that is to be had for nothing
 
-Preferences ▸ Performance, "Give compilers and linkers only spare
-memory": off as it comes, the person's to turn on, and there to turn
+Preferences ▸ Performance, "Background programs give up their memory
+first": off as it comes, the person's to turn on, and there to turn
 on only in a session Olo's login divided (docs/HACKING.md, "The
 session divided" under the login screen and "The background group"
 under the supervisor). How it came to be this is the order of this
@@ -641,7 +641,7 @@ systemd's and the kernel's source:
    transient unit is given at its making (`ManagedOOMMemoryPressure=
    auto`) loses to Fedora's drop-in for every slice
    (`slice.d/10-oomd-per-slice-defaults.conf`); only a property set
-   on the unit afterwards (`SetUnitProperties`: a drop-in of its own)
+   on the unit afterward (`SetUnitProperties`: a drop-in of its own)
    wins. The build set it afterwards only on a slice it found
    already there, so the test that looked passed and every fresh
    slice was on systemd-oomd's list at 80% for 20 seconds (`oomctl
@@ -724,7 +724,10 @@ commit):
   processors is idle against the desktop.
 - **Who goes in**: compilers and linkers by their own name, never
   what starts them, so nothing anyone waits on at a window is ever in
-  it; what they start themselves is born there.
+  it; what they start themselves is born there. (Since 2026-12-23,
+  Ben's choice: every program on the Background list and what it
+  starts, less what has had the active window. The rule and the
+  keeper are the same; docs/HACKING.md, "The background group".)
 - **One keeper**, with a lock, the allowance read back at every
   look, a guard that lifts it if the supervisor ends by any road, off
   read back, and none of it on the supervisor's realtime thread.
@@ -879,7 +882,7 @@ against the code itself):
    desktop that suddenly took 110 MB more than was free had 121 MB of
    its own swapped, and the background 4**, where with nobody keeping
    it was 61 and 75: under a closed ceiling the kernel can only take
-   the desktop's, and what is available afterwards looks ample again,
+   the desktop's, and what is available afterward looks ample again,
    so the rule never saw the need. And: what a part still being taken
    had moved to swap was counted twice in the next ceiling (4 MiB too
    many let through); starting the guard's replacement still ran on
@@ -955,7 +958,7 @@ held every sentence to the code):
   group's swap seen to grow, a fall paying back, half as much every
   five seconds) counts as needing its room back. Open, the kernel
   takes from whom it will: an allowance under what the programs hold
-  and the taker's asking lean it towards the background's, no more.
+  and the taker's asking lean it toward the background's, no more.
   What came of it is below (how much of each group's was in swap
   before and after; not who took it).
 - **The band's price**: within it a build that grows past its
@@ -1248,7 +1251,7 @@ taken:
   carries the trial's name and only that is removed; and a trial's
   load is on only while the trial holds a switch of the module's open
   (/dev/olo_gpu_pages_trial_switch), so whatever ends the trial puts
-  the kernel's own behaviour back. The tool itself is run in guests
+  the kernel's own behavior back. The tool itself is run in guests
   (`gpu-pages-check --trial-tool`): to its end (344 tries changed, no
   holds in a guest, so it says it says nothing either way); and
   stopped while its module is on by a kernel warning (off 2 ms later,
@@ -1296,7 +1299,7 @@ kept of every free 2 MB piece, 64 buffers of 2 MB:
 | every buffer filled | yes | yes |
 
 Beside Olo's live patch in the same module of the kernel, either
-loaded first; `on` written 0 puts the kernel's own behaviour back
+loaded first; `on` written 0 puts the kernel's own behavior back
 without unloading; unloaded during 100,000 fills, the rest ran with the
 kernel's flags; a suspend and resume of the guest's devices changed
 nothing. A fill of one page costs 80 ns without the module and 95 to

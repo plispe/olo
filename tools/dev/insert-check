@@ -3,7 +3,7 @@
 
   insert-check [--keep] [--shot FILE.png] [PATH-TO-olo-rex]
 
-(PATH-TO-olo-rex defaults to target/debug/olo-rex: `jato build -p olo-rex
+(PATH-TO-olo-rex defaults to the dev build of olo-rex: `tools/dev/dev-build -p olo-rex
 -p app_server`.)
 
 The emoji picker's choice, and anything composed (Chinese, Japanese,
@@ -14,7 +14,7 @@ and never attached it, so all of it was dropped while keys typed as ever
 it into a rex terminal"). A unit test can't see that: it is the window's
 element that must take it.
 
-In a headless session and a Rex server of its own (scratch under /var/tmp,
+In a headless session and a Rex server of its own (private scratch,
 removed after; --keep leaves both), with no agents service (a mock helper):
 a session whose one pane runs `cat > FILE`, shown in Olo Rex Client. Then,
 as a person would:
@@ -26,28 +26,22 @@ as a person would:
 
 Exits 1 when either line doesn't come.
 """
-import importlib.machinery
-import importlib.util
+import runpy
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-spec = importlib.util.spec_from_loader("tsession", importlib.machinery.SourceFileLoader("tsession", str(HERE / "tsession")))
-ts = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ts)
 
 NAME = f"insert-check-{os.getpid()}"
-SCRATCH = Path(f"/var/tmp/olo-insert-check-{os.getpid()}")
 ARGS = sys.argv[1:]
 # (--shot FILE.png: the screen as the pane was clicked, to see what the check typed into.)
 SHOT = Path(ARGS[ARGS.index("--shot") + 1]).resolve() if "--shot" in ARGS else None
-PROGRAM = Path(next((a for i, a in enumerate(ARGS) if not a.startswith("--") and (i == 0 or ARGS[i - 1] != "--shot")), ROOT / "target/debug/olo-rex")).resolve()
+PROGRAM = Path(next((a for i, a in enumerate(ARGS) if not a.startswith("--") and (i == 0 or ARGS[i - 1] != "--shot")), runpy.run_path(ROOT / "tools/dev/dev-build")["bin_dir"]() / "olo-rex")).resolve()
 SHELL = "com.superlogical.terminal.shell"
 PICKED = "😀 picked by 絵文字"
 # evdev's codes: t y p e d, Return.
@@ -71,7 +65,7 @@ def tsession(*args):
 
 
 def ipc(request):
-    return ts.ipc(NAME, request) or {}
+    return ts["ipc"](NAME, request) or {}
 
 
 def keys(codes):
@@ -93,8 +87,7 @@ def until(found, seconds=20.0, every=0.1):
 def main():
     if not PROGRAM.is_file():
         sys.exit(f"insert-check: no Rex binary at {PROGRAM} (build it, or name one)")
-    keep = "--keep" in sys.argv[1:]
-    shutil.rmtree(SCRATCH, ignore_errors=True)
+    keep = folders.keep
     for folder in ("run", "home", "agents"):
         (SCRATCH / folder).mkdir(parents=True, mode=0o700)
     out = SCRATCH / "typed.txt"
@@ -176,11 +169,12 @@ def main():
                 server.wait(timeout=5)
             if keep:
                 print(f"kept: tsession {NAME}, {SCRATCH}")
-            else:
-                shutil.rmtree(SCRATCH, ignore_errors=True)
     print("PASS" if not failed else f"FAIL: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
-    main()
+    with runpy.run_path(HERE / "tsession-paths")["check_folders"](NAME, keep="--keep" in sys.argv[1:]) as folders:
+        SCRATCH = Path(folders.work)
+        ts = runpy.run_path(HERE / "tsession")
+        main()

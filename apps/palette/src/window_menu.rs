@@ -19,11 +19,13 @@ mod rename;
 use std::path::PathBuf;
 
 use olo_kit::{
-    Cx, Element, InteractiveElement as _, LayerKeyboard, LocalWindow, MouseDownEvent, Pixels, Point, Proxy, Styled as _, View, WindowHandle, canvas,
+    Cx, Element, InteractiveElement as _, LayerKeyboard, LocalWindow, MouseDownEvent, Pixels, Point, Proxy, Styled as _, View, WindowHandle, canvas, commands,
     menu::{self, Menu, MenuPopup},
     point, px, tracker,
+    window_actions::Authoring,
 };
-use olo_protocol::{Client, KeyboardProfile, Pin, Reply, Request, TabBlock, TabChoice, TabMenu, TabOrder, TabPut, Tile, app_keys, shortcuts};
+use olo_protocol::{Client, KeyboardProfile, Pin, Reply, Request, TabBlock, TabChoice, TabMenu, TabOrder, TabPut, Tile, WindowInfo, app_keys, shortcuts};
+use olo_xdg::experimental::otalk_enabled;
 
 /// What `--window-menu` asked for.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -125,8 +127,11 @@ pub struct Facts {
     /// program can move (`WindowInfo::kept`) and this is the person's
     /// display; None, no Move to Agent Screen.
     pub screens: Option<Vec<olo_kit::moving::RunningScreen>>,
-    /// The AirPlay receivers paired with, to show it on (Show on AirPlay).
+    /// The receivers paired with or added, to show it on (Show ▸ On TV).
     pub airplay: Vec<olo_protocol::airplay::Paired>,
+    /// Whether its program may capture the keyboard, if it has asked to
+    /// since it started (Keyboard Capture).
+    pub capture: Option<bool>,
 }
 
 /// Whose window it is, and the app's own Close and Quit if it's on the
@@ -141,6 +146,33 @@ pub struct Owner {
     /// enabled.
     pub close: Option<(String, Option<String>, bool)>,
     pub quit: Option<(String, Option<String>, bool)>,
+    authoring: Option<Authoring>,
+}
+
+impl Owner {
+    /// Leave the window's own Close and Quit in place.
+    fn remove_disabled_authoring(&mut self, otalk: bool) -> bool {
+        !otalk && self.authoring.take().is_some()
+    }
+}
+
+// The same scoped reply supplies Close, Quit and any otalk commands.
+// Never ask the focused window if this one has no menu.
+fn scoped_menus(pid: u32, surface: u32, app_id: &str, reply: commands::InWindow<commands::Menus>) -> (Vec<commands::Entry>, Option<Authoring>) {
+    let commands::InWindow::Done(menus) = reply else { return Default::default() };
+    if menus.app_id != app_id {
+        return Default::default();
+    }
+    let authoring = Authoring::from_entries(pid, surface, app_id, &menus.entries);
+    (menus.entries, authoring)
+}
+
+fn owner_name(w: &WindowInfo) -> String {
+    let entry = if olo_xdg::apps::our_app(&w.app_id).is_some() { None } else { olo_xdg::desktop_entry::find(&w.app_id) };
+    if entry.is_none() && Authoring::supports(&w.app_id) {
+        return Authoring::display_name(&w.title);
+    }
+    olo_xdg::apps::app_name(&w.app_id, entry.as_ref()).0
 }
 
 pub struct Learned {
@@ -183,8 +215,7 @@ pub fn learn(ask: Ask, proxy: Proxy) {
         };
         let displays = outputs.iter().filter(|o| o.in_desktop()).count().max(1);
         let display = w.output.as_deref().and_then(|o| olo_protocol::display_number(&outputs, o));
-        let others =
-            outputs.iter().filter(|o| o.in_desktop() && Some(&o.name) != w.output.as_ref()).filter_map(|o| Some((o.name.clone(), olo_protocol::display_number(&outputs, &o.name)?))).collect();
+        let others = outputs.iter().filter(|o| o.in_desktop() && Some(&o.name) != w.output.as_ref()).filter_map(|o| Some((o.name.clone(), olo_protocol::display_number(&outputs, &o.name)?))).collect();
         let (keys, app_floats, app_workspace, app_pin) = match c.request(&Request::GetSettings) {
             Ok(Reply::Settings { settings }) => {
                 (settings.keyboard.profile, !w.app_id.is_empty() && settings.tiling.floating_apps.contains(&w.app_id), settings.tiling.app_workspace(&w.app_id), settings.tiling.app_pin(&w.app_id))
@@ -209,8 +240,7 @@ pub fn learn(ask: Ask, proxy: Proxy) {
             .filter(|o| w.group.is_none() || o.group != w.group)
             .filter(|o| o.group.is_none_or(|g| groups.insert(g)))
             .map(|o| {
-                let entry = if olo_xdg::apps::our_app(&o.app_id).is_some() { None } else { olo_xdg::desktop_entry::find(&o.app_id) };
-                let (name, _) = olo_xdg::apps::app_name(&o.app_id, entry.as_ref());
+                let name = owner_name(o);
                 let title: String = o.title.chars().take(48).collect();
                 let label = if title.is_empty() || title == name {
                     name
@@ -236,23 +266,31 @@ pub fn learn(ask: Ask, proxy: Proxy) {
                 (o.id, if title.is_empty() { o.app_id.clone() } else { title.chars().take(60).collect() }, o.emoji.clone())
             })
             .collect();
-        let path = match (w.pid, w.surface) {
-            (Some(pid), Some(surface)) if w.app_id != "olo.tracker" => olo_kit::commands::path(pid as u32, surface),
+        let pid = w.pid.filter(|&p| p > 0).map(|p| p as u32);
+        let surface = w.surface.filter(|&s| s != 0);
+        let path = match (pid, surface) {
+            (Some(pid), Some(surface)) if w.app_id != "olo.tracker" => commands::path(pid, surface),
             _ => None,
         };
         let (rolled, on_top, grouped, floating, floats_always, main) = (w.rolled, w.on_top, w.group.is_some(), w.floating, w.floats_always, w.main);
         let main_pinned = w.main_pinned;
         let locked_slot = w.locked_slot;
         let (all_workspaces, scratch) = (w.all_workspaces, w.scratch);
-        let pid = w.pid.map(|p| p as u32);
-        let own = pid.zip(w.surface).and_then(|(pid, surface)| olo_kit::commands::menus_in(pid, surface)).map(|m| m.entries).unwrap_or_default();
+        let (own, authoring) = match pid.zip(surface) {
+            Some((pid, surface)) if Authoring::supports(&w.app_id) => scoped_menus(pid, surface, &w.app_id, commands::menus_window(pid, surface)),
+            Some((pid, surface)) => (commands::menus_in(pid, surface).map(|m| m.entries).unwrap_or_default(), None),
+            None => Default::default(),
+        };
         let find = |command: &str| own.iter().find(|e| e.command == command && e.path.len() == 1).map(|e| (e.label.clone(), e.keys.clone(), e.enabled));
-        let entry = if olo_xdg::apps::our_app(&w.app_id).is_some() { None } else { olo_xdg::desktop_entry::find(&w.app_id) };
-        let (name, _) = olo_xdg::apps::app_name(&w.app_id, entry.as_ref());
-        let app = Owner { pid, surface: w.surface, app_id: w.app_id.clone(), name, close: find("close"), quit: find("quit") };
+        let name = owner_name(&w);
+        let app = Owner { pid, surface, app_id: w.app_id.clone(), name, close: find("close"), quit: find("quit"), authoring };
         let screens = (w.kept && olo_kit::moving::menus_offer()).then(olo_kit::moving::screens);
         let airplay = olo_protocol::airplay::paired();
         let tabs = if grouped { tabs(&mut c, &ask) } else { None };
+        let capture = match c.request(&Request::KeyboardCaptureMenu { id: ask.window }) {
+            Ok(Reply::KeyboardCaptureMenu { menu }) => menu.map(|m| m.allowed),
+            _ => None,
+        };
         let connection = Some(c);
         let facts = Facts {
             tabs,
@@ -289,6 +327,7 @@ pub fn learn(ask: Ask, proxy: Proxy) {
             app,
             screens,
             airplay,
+            capture,
         };
         proxy.send(Learned { facts, connection });
     });
@@ -298,7 +337,7 @@ pub fn learn(ask: Ask, proxy: Proxy) {
 /// profile, as its platform writes them.
 fn app_keys(f: &Facts, command: &str) -> Option<String> {
     let entry = app_keys::app_key(&f.app.app_id, command)?;
-    shortcuts::working_keys(entry.id, &f.keys).first().map(|c| c.label(f.keys.platform))
+    shortcuts::working_keys(entry.id, &f.keys).first().map(|c| c.label_in(&f.keys))
 }
 
 /// "Quit Terminal" (the app's own "Quit", or another program's), in the
@@ -333,7 +372,7 @@ pub fn build(f: &Facts) -> Menu {
         debug_assert!(shortcuts::by_id(id).is_some(), "{id}");
         let pick = all.iter().find(|k| k.then.is_some() == grouped).or(all.first());
         match pick {
-            Some(k) => m.keys(k.label(f.keys.platform)),
+            Some(k) => m.keys(k.label_in(&f.keys)),
             None => m,
         }
     };
@@ -538,8 +577,12 @@ pub fn build(f: &Facts) -> Menu {
     show = show.item("Always on Top", "on-top").checked(f.on_top);
     show = keyed(show.item("On All Workspaces", "shortcut:all-workspaces").checked(f.all_workspaces), "all-workspaces", false);
     show = keyed(show.item("In the Scratchpad", "shortcut:to-scratchpad").checked(f.scratch), "to-scratchpad", false);
-    show = show.submenu(Menu::airplay("On AirPlay", &f.airplay, ""));
-    m = m.submenu(show).separator();
+    show = show.submenu(Menu::airplay("On TV", &f.airplay, ""));
+    m = m.submenu(show);
+    if let Some(allowed) = f.capture {
+        m = m.item("Keyboard Capture", CAPTURE).checked(allowed);
+    }
+    m = m.separator();
     if f.path.is_some() {
         m = m.item(tracker::LABEL, tracker::COMMAND);
     }
@@ -547,7 +590,11 @@ pub fn build(f: &Facts) -> Menu {
         // As ⌘-dragging its tab out of the group does.
         m = tab_items(m.item("Remove from Group", "ungroup"), f);
     }
-    m = m.item("Rename Window…", "rename-window").separator();
+    m = m.item("Rename Window…", "rename-window");
+    if let Some(actions) = &f.app.authoring {
+        m = actions.append(m, None);
+    }
+    m = m.separator();
     // The app's own Close and Quit, as its keys press them.
     // (A literal label is shown in the person's words by the menu, a made
     // one as it is: `english`, then, its English.)
@@ -580,6 +627,18 @@ pub fn build(f: &Facts) -> Menu {
     }
 }
 
+const CAPTURE: &str = "keyboard-capture";
+
+/// Keyboard Capture the other way around, on the connection that offered
+/// it.
+fn choose_capture(mut c: Client) {
+    let _ = std::thread::Builder::new().name("window-menu-capture".into()).spawn(move || {
+        if let Err(e) = c.request(&Request::ChooseKeyboardCapture) {
+            tracing::warn!("Keyboard Capture wasn't changed: {e}");
+        }
+    });
+}
+
 /// A command for the windows of a group: whether it closes (else hides),
 /// and whether all of them (else all but the one asked on).
 fn of_group(command: &str) -> Option<(bool, bool)> {
@@ -592,17 +651,38 @@ fn of_group(command: &str) -> Option<(bool, bool)> {
     }
 }
 
-/// The windows of `window`'s group a group command acts on: the others
-/// in the order listed, then (`all`) the one asked on, last, so what it
-/// shows stays put while the rest go. None for a window in no group.
-/// (`windows`: each one's id and group.)
-fn group_targets(windows: &[(u64, Option<u64>)], window: u64, all: bool) -> Vec<u64> {
-    let Some(group) = windows.iter().find(|(id, _)| *id == window).and_then(|(_, g)| *g) else { return Vec::new() };
-    let mut ids: Vec<u64> = windows.iter().filter(|(id, g)| *g == Some(group) && *id != window).map(|(id, _)| *id).collect();
+/// One request lets each app ask about unsaved documents once. Cancel
+/// keeps all of that app's windows open.
+fn close_windows(c: &mut Client, ids: &[u64]) {
+    if !ids.is_empty()
+        && let Err(error) = c.close_all(ids)
+    {
+        tracing::warn!("Close All: {error}");
+    }
+}
+
+fn perform_group(c: &mut Client, window: u64, close: bool, all: bool) {
+    let Ok(Reply::Windows { windows }) = c.request(&Request::ListWindows) else { return };
+    let Some(group) = windows.iter().find(|w| w.id == window).and_then(|w| w.group) else { return };
+    let mut ids: Vec<_> = windows.iter().filter(|w| w.group == Some(group) && w.id != window).map(|w| w.id).collect();
     if all {
+        // Leave the tab that opened the menu in place until the others go.
         ids.push(window);
     }
-    ids
+    if close {
+        close_windows(c, &ids);
+    } else {
+        for id in ids {
+            let _ = c.request(&Request::Minimize { id });
+        }
+    }
+}
+
+fn quit_windows(c: &mut Client, window: u64, pid: Option<u32>, app_id: &str) {
+    let Ok(Reply::Windows { windows }) = c.request(&Request::ListWindows) else { return };
+    let same = |w: &WindowInfo| w.id == window || (!app_id.is_empty() && w.app_id == app_id) || (pid.is_some() && w.pid.map(|p| p as u32) == pid);
+    let ids: Vec<_> = windows.iter().filter(|w| same(w)).map(|w| w.id).collect();
+    close_windows(c, &ids);
 }
 
 /// Do `command` to `window` (of `app`), off the UI thread.
@@ -621,31 +701,20 @@ pub fn perform(window: u64, app: &Owner, command: &str) {
         });
         return;
     }
-    // The other windows of its group, or all of them (the others first,
-    // the one asked on last): each closed as its own close box closes it
-    // (an app that asks first, unsaved work or a program running, still
-    // asks), or hidden as Hide hides it.
+    // Resolve the group again in case a tab moved while the menu was open.
     if let Some((close, all)) = of_group(command) {
         let _ = std::thread::Builder::new().name("window-menu-do".into()).spawn(move || {
             let Ok(mut c) = Client::connect() else { return };
-            let Ok(Reply::Windows { windows }) = c.request(&Request::ListWindows) else { return };
-            let listed: Vec<(u64, Option<u64>)> = windows.iter().map(|w| (w.id, w.group)).collect();
-            for id in group_targets(&listed, window, all) {
-                let _ = c.request(&if close { Request::Close { id } } else { Request::Minimize { id } });
-            }
+            perform_group(&mut c, window, close, all);
         });
         return;
     }
-    // Another program quit: each of its windows closed.
+    // Quit for an app without its own menu command.
     if command == "quit-all" {
         let (pid, app_id) = (app.pid, app.app_id.clone());
         let _ = std::thread::Builder::new().name("window-menu-do".into()).spawn(move || {
             let Ok(mut c) = Client::connect() else { return };
-            let Ok(Reply::Windows { windows }) = c.request(&Request::ListWindows) else { return };
-            let same = |w: &olo_protocol::WindowInfo| w.id == window || (!app_id.is_empty() && w.app_id == app_id) || (pid.is_some() && w.pid.map(|p| p as u32) == pid);
-            for w in windows.iter().filter(|w| same(w)) {
-                let _ = c.request(&Request::Close { id: w.id });
-            }
+            quit_windows(&mut c, window, pid, &app_id);
         });
         return;
     }
@@ -825,6 +894,25 @@ fn choose_tabs(mut c: Client, choice: TabChoice) {
     });
 }
 
+fn authoring_target<'a>(window: u64, app: &'a Owner, windows: &[WindowInfo]) -> Option<&'a Authoring> {
+    let actions = app.authoring.as_ref()?;
+    let w = windows.iter().find(|w| w.id == window)?;
+    (w.app_id == app.app_id && w.pid.and_then(|p| u32::try_from(p).ok()) == Some(actions.pid()) && w.surface == Some(actions.surface())).then_some(actions)
+}
+
+// A surface ID can be reused after a window closes. Check the compositor's
+// window ID on the original connection before asking that surface again.
+fn choose_authoring(mut c: Client, window: u64, app: Owner, command: String) {
+    let _ = std::thread::Builder::new().name("window-menu-do".into()).spawn(move || {
+        if let Ok(Reply::Windows { windows }) = c.request(&Request::ListWindows)
+            && otalk_enabled()
+            && let Some(actions) = authoring_target(window, &app, &windows)
+        {
+            actions.invoke(&command);
+        }
+    });
+}
+
 /// The menu's clear layer: it pops the menu once it's there, and goes
 /// when the menu does (chosen from, put away with Escape, or a click on
 /// the layer: elsewhere on the screen).
@@ -855,6 +943,9 @@ impl View for Layer {
     fn message(&mut self, message: LayerMsg, cx: &mut Cx<Self>) {
         match message {
             LayerMsg::Pop => {
+                if self.app.remove_disabled_authoring(otalk_enabled()) {
+                    return cx.close_window();
+                }
                 let Some(menu) = self.menu.take() else { return };
                 let (target, app, path, title) = (self.window, self.app.clone(), self.path.clone(), self.title.clone());
                 let draft = self.draft.clone();
@@ -865,9 +956,21 @@ impl View for Layer {
                     menu,
                     self.at,
                     move |cmd, _| match (&path, olo_protocol::airplay::menu_command(cmd)) {
+                        _ if cmd.starts_with("authoring:") => {
+                            if otalk_enabled()
+                                && let Some(c) = connection.take()
+                            {
+                                choose_authoring(c, target, app.clone(), cmd.to_owned());
+                            }
+                        }
                         _ if cmd == "rename-window" => {
                             if let Some(c) = connection.take() {
                                 rename::open(c, target, draft.clone());
+                            }
+                        }
+                        _ if cmd == CAPTURE => {
+                            if let Some(c) = connection.take() {
+                                choose_capture(c);
                             }
                         }
                         (Some(path), _) if cmd == tracker::COMMAND => {
@@ -877,7 +980,7 @@ impl View for Layer {
                         }
                         (_, Some(Some(receiver))) => {
                             if let Err(e) = olo_protocol::airplay::show_on(receiver, &olo_protocol::airplay::Shown::Window { id: target, title: title.clone() }) {
-                                tracing::warn!("couldn't show the window on AirPlay: {e}");
+                                tracing::warn!("couldn't show the window on the receiver: {e}");
                             }
                         }
                         (_, Some(None)) => {
@@ -906,24 +1009,33 @@ impl View for Layer {
     }
 
     fn body(&mut self, cx: &mut Cx<Self>) -> Element {
+        if self.app.remove_disabled_authoring(otalk_enabled()) {
+            self.dismiss(cx);
+        }
         // A click off the menu lands here (the same program's, so the
         // menu's grab lets it through): away with it.
-        canvas(|_, _| {}).paint_key(0).id("window-menu-layer").size_full().on_any_mouse_down(cx.listener(|l: &mut Self, _: &MouseDownEvent, cx| match l.popup.take() {
-            Some(popup) => {
-                popup.update(cx, |m, cx| m.close(cx));
-            }
-            None => cx.close_window(),
-        }))
+        canvas(|_, _| {}).paint_key(0).id("window-menu-layer").size_full().on_any_mouse_down(cx.listener(|l: &mut Self, _: &MouseDownEvent, cx| l.dismiss(cx)))
+    }
+}
+
+impl Layer {
+    fn dismiss(&mut self, cx: &mut Cx<Self>) {
+        if let Some(popup) = self.popup.take() {
+            popup.update(cx, |m, cx| m.close(cx));
+        } else {
+            cx.close_window();
+        }
     }
 }
 
 /// Covers the window's output with the clear layer and pops its menu.
-pub fn open(Learned { facts, connection }: Learned) -> WindowHandle<Layer> {
+pub fn open(Learned { mut facts, connection }: Learned) -> WindowHandle<Layer> {
     let output = facts.ask.output.clone().filter(|o| olo_kit::display_names().iter().any(|d| d.as_deref() == Some(o.as_str())));
     // The menu is a popup of the layer and takes the keyboard itself
     // (app_server gives every key to a layer that holds it exclusively).
     let options = crate::overlay("Window Menu", "window-menu", output).layer_options(|l| l.keyboard = LayerKeyboard::OnDemand);
     olo_kit::open_window(options, move |cx| {
+        facts.app.remove_disabled_authoring(otalk_enabled());
         cx.send(LayerMsg::Pop);
         Layer {
             connection,
@@ -940,20 +1052,145 @@ pub fn open(Learned { facts, connection }: Learned) -> WindowHandle<Layer> {
 }
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_language.rs"]
+mod test_language;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn requests_from(action: impl FnOnce(&mut Client)) -> Vec<Request> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let guard = Duration::from_secs(5);
+        server.set_read_timeout(Some(guard)).unwrap();
+        server.set_write_timeout(Some(guard)).unwrap();
+        let mut client = Client::from_connected_until(client, Instant::now() + guard).unwrap();
+        let peer = std::thread::spawn(move || {
+            let windows = [(1, 7, "editor", 10), (2, 8, "files", 20), (3, 7, "editor", 11), (4, 9, "document", 11), (5, 7, "files", 20)]
+                .into_iter()
+                .map(|(id, group, app, pid)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "app_id": app, "pid": pid, "title": "Draft", "group": (id != 2).then_some(group),
+                        "workspace": 0, "minimized": false, "focused": false
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            let listed = serde_json::to_string(&Reply::Windows { windows }).unwrap();
+            let ok = serde_json::to_string(&Reply::Ok).unwrap();
+            let mut reader = BufReader::new(server);
+            let mut requests = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    return requests;
+                }
+                let request = serde_json::from_str::<Request>(&line).unwrap();
+                let reply = if request == Request::ListWindows { &listed } else { &ok };
+                writeln!(reader.get_mut(), "{reply}").unwrap();
+                requests.push(request);
+            }
+        });
+        action(&mut client);
+        drop(client);
+        peer.join().unwrap()
+    }
+
     #[test]
-    fn asks_and_items() {
-        let args: Vec<String> = ["--window-menu", "7", "120", "40.5", "HEADLESS-1"].iter().map(|s| s.to_string()).collect();
-        let ask = Ask::parse(&args).unwrap();
-        assert_eq!(ask, Ask { show: false, ticket: None, window: 7, at: (120.0, 40.5), output: Some("HEADLESS-1".into()) });
-        assert_eq!(Ask::parse(&args[..4]).unwrap().output, None);
-        // Every item is a shortcut app_server knows, or one of ours.
+    fn quit_without_an_app_menu_closes_only_that_apps_windows_together() {
+        let requests = requests_from(|c| quit_windows(c, 3, Some(11), "editor"));
+        assert_eq!(requests, [Request::ListWindows, Request::CloseAll { ids: vec![1, 3, 4] }]);
+    }
+
+    #[test]
+    fn close_others_and_close_all_send_one_request_for_the_selected_tabs() {
+        let requests = requests_from(|c| {
+            for (window, command) in [(3, "close-others"), (3, "close-all"), (2, "close-all"), (3, "hide-others")] {
+                let (close, all) = of_group(command).unwrap();
+                perform_group(c, window, close, all);
+            }
+        });
+        assert_eq!(
+            requests,
+            [
+                Request::ListWindows,
+                Request::CloseAll { ids: vec![1, 5] },
+                Request::ListWindows,
+                Request::CloseAll { ids: vec![1, 5, 3] },
+                Request::ListWindows,
+                Request::ListWindows,
+                Request::Minimize { id: 1 },
+                Request::Minimize { id: 5 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_authoring_group_before_close_belongs_to_the_clicked_tab() {
+        use commands::InWindow;
+        use menu::MenuItem::{Action, Separator, Submenu};
+
+        let id = "olo.otalk.0123456789abcdef01234567";
+        let ask = commands::Entry { path: vec!["Source".into()], label: "Ask for a Change…".into(), command: "otalk-ask".into(), keys: None, enabled: true, checked: false };
+        let scoped = |reply| scoped_menus(42, 9, id, reply);
+        for reply in [
+            InWindow::Unscoped,
+            InWindow::Unanswered,
+            InWindow::Done(commands::Menus { app_id: id.into(), entries: vec![] }),
+            InWindow::Done(commands::Menus { app_id: "olo.other".into(), entries: vec![ask.clone()] }),
+        ] {
+            let (entries, actions) = scoped(reply);
+            assert!(entries.is_empty() && actions.is_none());
+        }
+        let (_, authoring) = scoped(InWindow::Done(commands::Menus { app_id: id.into(), entries: vec![ask] }));
+        let app = Owner { app_id: id.into(), pid: Some(42), surface: Some(9), name: "Hours".into(), authoring, ..Default::default() };
+        let menu = build(&Facts { app: app.clone(), title: "Hours".into(), ..Default::default() });
+        assert!(matches!(
+            menu.items.as_slice(),
+            [.., Action(rename), Separator, Submenu(changes), Separator, Action(close), Action(quit)]
+            if rename.command == "rename-window" && changes.title == "Change App"
+                && matches!(changes.items.as_slice(), [Action(change)] if change.command == "authoring:otalk-ask")
+                && close.command == "close" && quit.command == "quit-all"
+        ));
+
+        let clicked: WindowInfo = serde_json::from_value(serde_json::json!({
+            "id": 7, "app_id": id, "title": "Hours", "pid": 42, "surface": 9, "workspace": 0, "minimized": false, "focused": false
+        }))
+        .unwrap();
+        let focused = WindowInfo { id: 8, surface: Some(13), focused: true, ..clicked.clone() };
+        assert_eq!(authoring_target(7, &app, &[focused.clone(), clicked.clone()]).unwrap().surface(), 9);
+        let mut disabled = app.clone();
+        disabled.close = Some(("Close".into(), None, true));
+        disabled.quit = Some(("Quit".into(), None, true));
+        assert!(!disabled.remove_disabled_authoring(true));
+        assert!(disabled.remove_disabled_authoring(false));
+        assert!(authoring_target(7, &disabled, std::slice::from_ref(&clicked)).is_none());
+        let menu = build(&Facts { app: disabled, title: "Hours".into(), ..Default::default() });
+        assert!(matches!(
+            menu.items.as_slice(),
+            [.., Action(rename), Separator, Action(close), Action(quit)]
+            if rename.command == "rename-window" && close.command == "app-close" && quit.command == "app-quit"
+        ));
+        for replacement in [
+            focused,
+            WindowInfo { id: 8, ..clicked.clone() },
+            WindowInfo { surface: Some(13), ..clicked.clone() },
+            WindowInfo { pid: Some(43), ..clicked.clone() },
+            WindowInfo { app_id: "olo.other".into(), ..clicked },
+        ] {
+            assert!(authoring_target(7, &app, &[replacement]).is_none());
+        }
+    }
+
+    fn window_facts(ask: Ask) -> Facts {
         let mut changed = KeyboardProfile::default();
         changed.shortcuts.insert("zoom".into(), vec!["Ctrl+Cmd+Z".into()]);
         changed.shortcuts.insert("center".into(), vec![]);
-        let facts = Facts {
+        Facts {
             tabs: Some(TabMenu::Bundle { count: 3, outside: vec![], put: None }),
             ask,
             title: "Notes".into(),
@@ -997,8 +1234,40 @@ mod tests {
                 a11y: None,
                 size: (1440, 900),
             }]),
-            airplay: vec![olo_protocol::airplay::Paired { device_id: "AA:BB:CC:DD:EE:FF".into(), name: "Front Room".into() }],
-        };
+            airplay: vec![olo_protocol::airplay::Paired { device_id: "AA:BB:CC:DD:EE:FF".into(), name: "Front Room".into(), ..Default::default() }],
+            capture: Some(true),
+        }
+    }
+
+    #[test]
+    fn the_slot_and_pin_menu_keeps_its_english_commands_in_german() {
+        test_language::in_language("de", || {
+            let facts = Facts { auto: true, locked_slot: Some(Tile::Left), place: Some(Tile::TopLeft), ..window_facts(Ask::default()) };
+            let menu = build(&facts);
+            assert!(menu.items.iter().any(|i| matches!(i, menu::MenuItem::Submenu(s) if s.title == "Auf Bereich festlegen")));
+            assert!(menu.items.iter().any(|i| matches!(i, menu::MenuItem::Action(a)
+                if a.label == "„Linke Hälfte“ freigeben" && a.english == "Unlock from Left Half" && a.command == "lock-slot:none")));
+            let pin = menu
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    menu::MenuItem::Submenu(s) if s.title == "Anheften" => Some(s),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(pin.items.iter().any(|i| matches!(i, menu::MenuItem::Action(a)
+                if a.label == "Immer im oberen linken Viertel öffnen" && a.english == "Always Open in Top Left Quarter" && a.command == "app-pin:part:4")));
+        });
+    }
+
+    #[test]
+    fn asks_and_items() {
+        let args: Vec<String> = ["--window-menu", "7", "120", "40.5", "HEADLESS-1"].iter().map(|s| s.to_string()).collect();
+        let ask = Ask::parse(&args).unwrap();
+        assert_eq!(ask, Ask { show: false, ticket: None, window: 7, at: (120.0, 40.5), output: Some("HEADLESS-1".into()) });
+        assert_eq!(Ask::parse(&args[..4]).unwrap().output, None);
+        // Every item is a shortcut app_server knows, or one of ours.
+        let facts = window_facts(ask);
         fn commands(m: &Menu, out: &mut Vec<String>) {
             for item in &m.items {
                 match item {
@@ -1020,8 +1289,25 @@ mod tests {
                 || c.strip_prefix("group-to:").is_some_and(|id| id.parse::<u64>().is_ok())
                 || c.strip_prefix("app-workspace:").is_some_and(|n| n == "none" || n.parse::<u32>().is_ok())
                 || (c.starts_with("app-pin:") && (*c == "app-pin:none" || pin_of(c).is_some()))
-                || ["rename-window", "bundle", "send-to-back", "on-top", "close", "close-others", "close-all", "hide-others", "hide-all", "quit-all", "ungroup", "float", "float-group", "unfloat", tracker::COMMAND]
-                    .contains(&c.as_str());
+                || [
+                    "rename-window",
+                    "bundle",
+                    "send-to-back",
+                    "on-top",
+                    "close",
+                    "close-others",
+                    "close-all",
+                    "hide-others",
+                    "hide-all",
+                    "quit-all",
+                    "ungroup",
+                    "float",
+                    "float-group",
+                    "unfloat",
+                    CAPTURE,
+                    tracker::COMMAND,
+                ]
+                .contains(&c.as_str());
             assert!(known, "{c}");
         }
         // Each agent screen running, and a new one; none where the
@@ -1030,7 +1316,15 @@ mod tests {
         let mut stuck = Vec::new();
         commands(&build(&Facts { screens: None, ..facts.clone() }), &mut stuck);
         assert!(!stuck.iter().any(|c| c.starts_with("agent-screen")));
-        // Each receiver paired with, and the way to pair another.
+        // Keyboard Capture only for a program that asked for the keyboard.
+        assert!(
+            all.contains(&CAPTURE.to_owned()) && {
+                let mut never = Vec::new();
+                commands(&build(&Facts { capture: None, ..facts.clone() }), &mut never);
+                !never.contains(&CAPTURE.to_owned())
+            }
+        );
+        // Each receiver paired with, and the way to add another.
         assert!(all.contains(&"airplay-on:AA:BB:CC:DD:EE:FF".to_owned()) && all.contains(&"airplay-settings".to_owned()));
         // Remove from Group only for a window in one.
         assert!(all.windows(2).any(|items| items == ["ungroup", "bundle"]));
@@ -1163,10 +1457,14 @@ mod tests {
         destinations.windows.push((14, "Notes 10".into(), Some("🌱".into())));
         let menu = build(&destinations);
         let names = within(within(&menu, "Move"), "Another Window");
-        let rows: Vec<_> = names.items.iter().filter_map(|item| match item {
-            menu::MenuItem::Action(a) => Some((a.label.as_ref(), a.window_emoji.as_ref().map(|s| s.as_str()), a.command.as_ref())),
-            _ => None,
-        }).collect();
+        let rows: Vec<_> = names
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                menu::MenuItem::Action(a) => Some((a.label.as_ref(), a.window_emoji.as_ref().map(|s| s.as_str()), a.command.as_ref())),
+                _ => None,
+            })
+            .collect();
         assert_eq!(rows, [("Notes 2", Some("📝"), "window-to:12"), ("Notes 10", Some("🌱"), "window-to:14")]);
         let own_space = |f: &Facts| {
             within(&build(f), "Pin").items.iter().find_map(|i| match i {
@@ -1301,19 +1599,13 @@ mod tests {
                 name: "Terminal".into(),
                 close: Some(("Close Tab".into(), Some("⌘W".into()), true)),
                 quit: Some(("Quit".into(), Some("⌘Q".into()), true)),
+                authoring: None,
             },
             ..facts.clone()
         };
         let kit_menu = build(&kit);
         assert_eq!(said(within(&kit_menu, "Close")), [item("Close Tab", "app-close", Some("⌘W")), item("Close Others", "close-others", None), item("Close All", "close-all", None)]);
         assert_eq!(said(&kit_menu).last(), Some(&item("Quit Terminal", "app-quit", Some("⌘Q"))));
-        // Whom a group's commands act on: the others as listed, then, for
-        // All, the one asked on; nobody for a window in no group.
-        let listed = [(1, Some(7)), (2, None), (3, Some(7)), (4, Some(9)), (5, Some(7))];
-        assert_eq!(group_targets(&listed, 3, false), [1, 5]);
-        assert_eq!(group_targets(&listed, 3, true), [1, 5, 3]);
-        assert_eq!(group_targets(&listed, 2, true), Vec::<u64>::new());
-        assert_eq!((of_group("close-all"), of_group("hide-others"), of_group("close")), (Some((true, true)), Some((false, false)), None));
         // Its groups as every menu's are (the kit's rule: no "Move ▸ Move
         // to …"), whatever the window.
         for f in [&facts, &Facts { auto: true, ..facts.clone() }, &Facts { floating: true, focus: true, ..facts.clone() }] {
@@ -1330,7 +1622,29 @@ mod tests {
                 _ => "—".to_owned(),
             })
             .collect();
-        assert_eq!(tops, ["Hide ▸", "Roll Up", "Send to Back", "—", "Zoom ▸", "Tile ▸", "—", "Pin ▸", "Move ▸", "Show ▸", "—", "Remove from Group", "Bundle 3 Tabs", "Rename Window…", "—", "Close ▸", "Quit Gedit"]);
+        assert_eq!(
+            tops,
+            [
+                "Hide ▸",
+                "Roll Up",
+                "Send to Back",
+                "—",
+                "Zoom ▸",
+                "Tile ▸",
+                "—",
+                "Pin ▸",
+                "Move ▸",
+                "Show ▸",
+                "Keyboard Capture",
+                "—",
+                "Remove from Group",
+                "Bundle 3 Tabs",
+                "Rename Window…",
+                "—",
+                "Close ▸",
+                "Quit Gedit"
+            ]
+        );
         assert_eq!(said(within(&menu, "Zoom")).iter().map(|(l, ..)| l.as_str()).collect::<Vec<_>>(), ["Zoom", "Zoom Vertically", "Zoom Horizontally", "Back to Its Own Size"]);
         assert_eq!(said(within(&menu, "Show")).iter().map(|(l, ..)| l.as_str()).collect::<Vec<_>>(), ["Always on Top", "On All Workspaces", "In the Scratchpad"]);
         // Zoom's others have the keys that begin with its chord.

@@ -54,7 +54,7 @@ use smithay::{
         image_capture_source::{
             ImageCaptureSource, ImageCaptureSourceHandler, ImageCaptureSourceState, OutputCaptureSourceHandler, OutputCaptureSourceState, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
         },
-        image_copy_capture::{BufferConstraints, Frame, ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef},
+        image_copy_capture::{BufferConstraints, Frame, FrameRef, ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef},
         input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
         keyboard_shortcuts_inhibit::{KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor},
         output::{OutputHandler, OutputManagerState},
@@ -119,6 +119,12 @@ pub struct ClientState {
     /// app_server, as found when it connected: offered
     /// olo_raise_group_v1 (raise_group.rs).
     pub(crate) ours: std::sync::atomic::AtomicBool,
+    /// The first toplevel ends the wait for a new application's window.
+    pub(crate) opened: std::sync::atomic::AtomicBool,
+    /// The client's optional listener for interrupted menu shortcuts.
+    pub(crate) key_cancel: crate::chord::cancel::Listener,
+    /// The client's optional listener for stationary pointer entries.
+    pub(crate) pointer_entry: crate::focus::entry::Listener,
     /// The order of the client's last raise group raised: one of an
     /// order no higher is superseded (raise_group.rs).
     pub(crate) raised: std::sync::Mutex<Option<u32>>,
@@ -259,11 +265,9 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     pub held_stop: Option<(WlSurface, std::time::Instant)>,
     /// A `repoint` waits for the end of this turn of the loop.
     pub repoint_queued: bool,
-    /// The pointer's focus is being set where the pointer already is
-    /// (what's under it changed: a window shown or moved under it, a
-    /// display's windows put back), not because it moved: what it comes
-    /// into isn't told it was brought there (`focus::PointerFocusTarget`).
-    pub repointing: bool,
+    /// The input moving the pointer now. A grab restoring focus at the
+    /// current position has no motion serial of its own.
+    pub(crate) moving_pointer: Option<smithay::utils::Serial>,
     /// Programs controlling the computer over libei (`remote.rs`).
     pub remote: crate::remote::Remote,
     /// A device connected over Remote Desktop, on a display of its own
@@ -285,6 +289,7 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     pub ext_data_control_state: smithay::wayland::selection::ext_data_control::DataControlState,
     pub seat_state: SeatState<AnvilState<BackendData>>,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    pub(crate) keyboard_capture: crate::keyboard_capture::Capture,
     /// ext-idle-notify: programs told when the person goes idle and comes
     /// back (Chrome's and Electron apps' presence, idle detection).
     pub idle_notifier_state: smithay::wayland::idle_notify::IdleNotifierState<AnvilState<BackendData>>,
@@ -362,6 +367,8 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     pub suppressed_keys: Vec<Keysym>,
     /// ⌘ and friends (see `keymap`).
     pub keymap: crate::keymap::Keymap,
+    /// The Hyper key held, before the keymap (see `hyper`).
+    pub hyper: crate::hyper::Hyper,
     /// A tab's cut title, whole, under the pointer (`tabtip`).
     pub tab_tip: crate::tabtip::TabTip,
     /// A letter held in a text field, and its accents showing (`accents`).
@@ -434,6 +441,7 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     /// The last wheel notch as it came and as it went (`Reply::Frames`'s
     /// `wheel`), and when.
     pub last_wheel: Option<(olo_protocol::WheelNotch, std::time::Instant)>,
+    pub(crate) wheel_axes: [crate::scroll::WheelAxis; 2],
     pub pointer_track: crate::cursor::Track,
     /// When `tick` last did its work (at most every `TICK`).
     pub last_tick: Option<std::time::Instant>,
@@ -516,6 +524,7 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     /// device: those releases go nowhere.
     pub twitch_buttons: Vec<(String, u32)>,
     pub settings: olo_protocol::Settings,
+    pub(crate) settings_writer: crate::desktop::settings_writer::Writer,
     /// This run on the DRM backend is the first on settings saved before
     /// Olo fitted new displays (`keep_displays_from_before`): every display
     /// it sets up keeps the scale it has (`settle_scale`).
@@ -546,6 +555,7 @@ pub struct AnvilState<BackendData: Backend + 'static> {
     pub last_window_infos: Vec<olo_protocol::WindowInfo>,
     /// Remembered window places (see `layout`).
     pub layout: Vec<crate::layout::Placement>,
+    pub(crate) panel_positions: crate::shell::panel_positions::PanelPositions,
     /// "Upgrading Olo" over every display while a restart brings the
     /// windows back (`veil.rs`).
     pub veil: Option<crate::veil::Veil>,
@@ -635,7 +645,7 @@ impl<BackendData: Backend> WaylandDndGrabHandler for AnvilState<BackendData> {
         // Olo keeps one icon and one Escape for it. One begun while
         // another goes on is cancelled, and the first goes on as it was.
         if self.dragging {
-            info!(?type_, "a second drag-and-drop, cancelled");
+            info!(?type_, "a second drag-and-drop, canceled");
             source.cancel();
             return;
         }
@@ -736,6 +746,14 @@ impl<BackendData: Backend> SeatHandler for AnvilState<BackendData> {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, target: Option<&KeyboardFocusTarget>) {
         self.keyboard_moves += 1;
+        // The Palette takes the keyboard without raising a window.
+        // Dim the active tab until focus_topmost raises a window again.
+        if matches!(target, Some(KeyboardFocusTarget::LayerSurface(layer)) if layer.namespace() == crate::power::PALETTE_LAYER)
+            && let Some(front) = self.space.elements().rev().find(|w| w.decoration().focused)
+        {
+            front.set_activate(false);
+        }
+        self.security_key_taps.keyboard_moved();
         self.keymap.cancel_forwarded();
         // A tab's tip goes when something else comes forward (`tabtip`).
         self.tab_tip_hide();
@@ -759,6 +777,7 @@ impl<BackendData: Backend> SeatHandler for AnvilState<BackendData> {
         }
         // A letter's accents are its field's alone (`accents`).
         self.accents_focus(wl_surface.as_deref());
+        self.keyboard_capture_soon();
         let dh = &self.display_handle;
 
         let focus = wl_surface.and_then(|s| dh.get_client(s.id()).ok());
@@ -876,11 +895,11 @@ impl<BackendData: Backend> KeyboardShortcutsInhibitHandler for AnvilState<Backen
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        // Just grant the wish for everyone
-        inhibitor.activate();
-        // (A group waiting for its second key isn't finished in a window
-        // that takes every key for itself.)
-        self.chord_let_go();
+        self.keyboard_capture_asked(inhibitor);
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.keyboard_capture_withdrawn(&inhibitor);
     }
 }
 
@@ -1063,6 +1082,7 @@ struct DesktopLaunch {
 
 #[derive(Default)]
 struct Launches {
+    choice: Option<Instant>,
     desktop: Vec<DesktopLaunch>,
     waiting: Vec<DesktopChild>,
     returning: HashMap<i32, ReturningApp>,
@@ -1187,6 +1207,32 @@ fn launch_pid(client: &Client, display: &DisplayHandle) -> Option<i32> {
 }
 
 impl<BackendData: Backend> AnvilState<BackendData> {
+    /// Record an explicit choice, separate from ordinary focus changes.
+    /// A menu closing over a window can be what started the request.
+    pub(crate) fn chose_window_or_workspace(&mut self) {
+        self.launches.choice = Some(Instant::now());
+        self.launches.client = None;
+        self.supersede_waiters(None);
+    }
+
+    /// Whether a window or workspace was chosen after `at`.
+    pub(crate) fn chose_since(&self, at: Instant) -> bool {
+        self.launches.choice.is_some_and(|choice| at < choice)
+    }
+
+    /// For a desktop launch the request predates the connection. With
+    /// no launcher receipt, the connection is the first sign of startup.
+    pub(crate) fn interrupted_startup(&mut self, client: &Client) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(state) = client.get_data::<ClientState>() else { return false };
+        if !state.ours.load(Relaxed) || state.opened.swap(true, Relaxed) {
+            return false;
+        }
+        let Some(choice) = self.launches.choice else { return false };
+        let child = self.launches.bind(state, || launch_pid(client, &self.display_handle));
+        child.map_or(state.connected.0, |child| child.issued) < choice
+    }
+
     /// A token that brings forward whatever window uses it, for a program
     /// about to be started. Anyone who can reach the IPC socket can raise
     /// windows anyway (`Request::Activate`).
@@ -1293,6 +1339,10 @@ impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
             return;
         }
         let now = Instant::now();
+        if self.launches.choice.is_some_and(|choice| token_data.timestamp < choice) {
+            self.xdg_activation_state.remove_token(&token);
+            return;
+        }
         let Some(launched) = self.launches.client_grant(now, &token_data, surface.client().map(|c| c.id())) else { return };
         // A focused app can hand the token from its own input to
         // another app, for example when opening a link.
@@ -1300,7 +1350,13 @@ impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
         let fresh = token_data.serial.as_ref().is_some_and(|(serial, _)| {
             self.seat.get_keyboard().is_some_and(|k| {
                 let focused = k.current_focus().and_then(|f| f.wl_surface().and_then(|s| s.client())).map(|c| c.id());
-                k.last_enter().is_some_and(|enter| serial.is_no_older_than(&enter)) && focused.is_some() && (focused == surface.client().map(|c| c.id()) || focused == maker)
+                let Some(enter) = k.last_enter() else { return false };
+                let Some(focused) = focused else { return false };
+                let receiver = surface.client().is_some_and(|c| c.id() == focused);
+                let sender = maker.as_ref() == Some(&focused);
+                // A key or click on a dismissed menu can bring forward
+                // one window on the same, still focused connection.
+                (serial.is_no_older_than(&enter) && (sender || receiver)) || (sender && receiver && self.menus.take_activation(&focused, *serial, enter))
             })
         });
         let handed = token_data.user_data.get::<HandedOn>().is_some();
@@ -1308,6 +1364,10 @@ impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
         // A token created by a different client needs its own proof
         // of input. The running app can ask for one on its own connection.
         let desktop = if maker.is_none() || maker == surface.client().map(|c| c.id()) { self.desktop_grant(now, &surface, Some(&token)) } else { None };
+        if let Some(i) = desktop && self.launches.choice.is_some_and(|choice| self.launches.desktop[i].at < choice) {
+            self.xdg_activation_state.remove_token(&self.launches.desktop.remove(i).token);
+            return;
+        }
         if !fresh && !handed && !launched && desktop.is_none() && !self.is_our_program(&surface) {
             tracing::info!(app = ?launch_app_id(&surface), token_app = ?token_data.app_id, "activation request ignored (no recent input)");
             return;
@@ -1316,10 +1376,22 @@ impl<BackendData: Backend> XdgActivationHandler for AnvilState<BackendData> {
         // A picture in picture stays above them without taking focus.
         let window = self.window_for_surface(&surface).or_else(|| self.parked.0.borrow().iter().find(|w| w.wl_surface().is_some_and(|s| *s == surface)).cloned());
         if let Some(window) = window.filter(|w| !w.meta().pip.get()) {
+            if !fresh && !handed && !launched && desktop.is_none() && window.meta().kept_back.get() {
+                return;
+            }
             if let Some(i) = desktop {
                 let launch = self.launches.desktop.remove(i);
                 tracing::debug!(app = %launch.app.id, elapsed = ?now.duration_since(launch.at), "desktop launch activated");
                 self.xdg_activation_state.remove_token(&launch.token);
+            }
+            // Not placed yet: its app's workspace may take it elsewhere,
+            // so place_on_first_content brings it forward again. The token is
+            // spent: a program that started with it passes it on to its
+            // children in its environment, and they must not move the
+            // display later with it.
+            if !window.meta().placed.get() && (handed || token_data.user_data.get::<IssuedToken>().is_some()) {
+                window.meta().asked_for.set(Some(now));
+                self.xdg_activation_state.remove_token(&token);
             }
             // focus_window must not spend a second launch.
             self.launches.restoring = desktop.is_some();
@@ -1544,9 +1616,15 @@ impl<BackendData: Backend> AnvilState<BackendData> {
                 k.0.store(server, std::sync::atomic::Ordering::Relaxed);
             }
         });
-        // A window already up changes its frame now.
-        if let Some(window) = self.space.elements().find(|w| w.wl_surface().as_deref() == Some(surface)).cloned() {
-            window.set_ssd(server);
+        // The two decoration protocols are independent. A minimized
+        // window can change its mind without another configure.
+        if let Some(window) = self.window_for_surface(surface).or_else(|| self.parked.0.borrow().iter().find(|w| w.wl_surface().as_deref() == Some(surface)).cloned()) {
+            use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+            let xdg = window.0.toplevel().is_some_and(|t| t.has_decoration() && t.with_committed_state(|s| s.is_some_and(|s| s.decoration_mode == Some(Mode::ServerSide))));
+            if window.has_ssd() != (server || xdg) {
+                window.set_ssd(server || xdg);
+                self.backend_data.wake(None);
+            }
         }
     }
 }
@@ -1706,6 +1784,15 @@ impl<BackendData: Backend> AnvilState<BackendData> {
     }
 }
 
+impl<BackendData: Backend> AnvilState<BackendData> {
+    /// Drop the capture sessions whose client destroyed them. One with a
+    /// frame still to come stays until then (`tick`, `Captures::ended`).
+    pub(crate) fn forget_ended_captures(&mut self) {
+        self.image_copy_capture_state.cleanup();
+        self.sight_changed |= self.captures.forget_ended();
+    }
+}
+
 impl<BackendData: Backend> ImageCopyCaptureHandler for AnvilState<BackendData> {
     fn image_copy_capture_state(&mut self) -> &mut ImageCopyCaptureState {
         &mut self.image_copy_capture_state
@@ -1722,9 +1809,8 @@ impl<BackendData: Backend> ImageCopyCaptureHandler for AnvilState<BackendData> {
         self.sight_changed = true;
     }
 
-    fn session_destroyed(&mut self, session: SessionRef) {
-        self.captures.remove(&session);
-        self.sight_changed = true;
+    fn session_destroyed(&mut self, _: SessionRef) {
+        self.forget_ended_captures();
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
@@ -1732,6 +1818,11 @@ impl<BackendData: Backend> ImageCopyCaptureHandler for AnvilState<BackendData> {
         // resting looks now.
         self.captures.queue(session, frame);
         self.backend_data.wake(None);
+    }
+
+    fn frame_aborted(&mut self, frame: FrameRef) {
+        self.captures.take_back(&frame);
+        self.forget_ended_captures();
     }
 
     /// The cursor on a screen, apart (the portal's cursor as metadata);
@@ -1750,8 +1841,8 @@ impl<BackendData: Backend> ImageCopyCaptureHandler for AnvilState<BackendData> {
         self.backend_data.wake(None);
     }
 
-    fn cursor_session_destroyed(&mut self, session: smithay::wayland::image_copy_capture::CursorSessionRef) {
-        self.captures.remove_cursor(&session);
+    fn cursor_session_destroyed(&mut self, _: smithay::wayland::image_copy_capture::CursorSessionRef) {
+        self.forget_ended_captures();
     }
 
     fn cursor_frame(&mut self, session: &smithay::wayland::image_copy_capture::CursorSessionRef, frame: Frame) {
@@ -1902,13 +1993,17 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         let image_copy_capture_state = ImageCopyCaptureState::new::<Self>(&dh);
         let toplevel_capture_source_state = ToplevelCaptureSourceState::new::<Self>(&dh);
         // Olo's own sources: a workspace, and a source fitted to a size
-        // (Show on AirPlay).
+        // (Show on TV).
         crate::capture::OloSources::offer::<Self>(&dh);
         // Whether a person sees a window of Olo's own programs (Camera's
         // countdown for another program's photo).
         crate::surface_sight::init::<BackendData>(&dh);
         // Deskbar's Close All passed to Olo's own programs as one act.
         crate::close_group::init::<BackendData>(&dh);
+        // Olo's own programs hear of a copy that is refused.
+        crate::copy_answers::init::<BackendData>(&dh);
+        crate::chord::cancel::init::<BackendData>(&dh);
+        crate::focus::entry::init::<BackendData>(&dh);
         // Log Out, Restart and Shut Down ask Olo's own programs first.
         crate::session_end::init::<BackendData>(&dh);
         // Several windows of one of Olo's own programs raised as one act
@@ -1938,12 +2033,14 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         }
         smithay::wayland::xdg_system_bell::XdgSystemBellState::new::<Self>(&dh);
         // Programs' own colours, and each display's (HDR, wide colour).
-        crate::color_management::init::<BackendData>(&dh);
+        if backend_data.offers_color_management() {
+            crate::color_management::init::<BackendData>(&dh);
+        }
         smithay::wayland::xdg_toplevel_tag::XdgToplevelTagManager::new::<Self>(&dh);
         IdleInhibitManagerState::new::<Self>(&dh);
         let lock = crate::lock::Lock::new::<BackendData>(&dh);
 
-        let (mut settings, raw) = crate::desktop::read_settings();
+        let (mut settings, raw, writable) = crate::desktop::read_settings();
         let commands = crate::computer_layout::upgrade(&mut settings, &raw);
         crate::computer_layout::follow(&mut settings.keyboard, BackendData::IS_SESSION);
 
@@ -1980,7 +2077,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             scroll_direction: (smithay::backend::input::AxisRelativeDirection::Identical, smithay::backend::input::AxisRelativeDirection::Identical),
             held_stop: None,
             repoint_queued: false,
-            repointing: false,
+            moving_pointer: None,
             remote: Default::default(),
             remote_desktop: Default::default(),
             last_paced_move: None,
@@ -1993,6 +2090,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             ext_data_control_state,
             seat_state,
             keyboard_shortcuts_inhibit_state,
+            keyboard_capture: Default::default(),
             idle_notifier_state,
             shm_state,
             viewporter_state,
@@ -2033,6 +2131,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             ssd_drag_pending: None,
             suppressed_keys: Vec::new(),
             keymap: Default::default(),
+            hyper: Default::default(),
             tab_tip: Default::default(),
             accents: Default::default(),
             key_repeat: Default::default(),
@@ -2068,6 +2167,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             pointer_track: Default::default(),
             input_counts: Default::default(),
             last_wheel: None,
+            wheel_axes: Default::default(),
             last_tick: None,
             tick_owed: false,
             seat_name,
@@ -2108,13 +2208,16 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             saving_commands: false,
             named_commands: Vec::new(),
             layouts_to_name: Vec::new(),
+            settings_writer: crate::desktop::settings_writer::Writer::new(writable),
             settings: {
                 olo_kit_base::words::start(&settings.language);
                 // `op` is there (or not) as Preferences ▸ Security says.
                 olo_xdg::link_op_here(settings.security.passwords.provides_op());
                 crate::shell::deco::set_title_chars(settings.tab_title_chars);
+                crate::shell::set_app_opacity(settings.tiling.app_opacities());
                 crate::desktop::set_unread_fade(settings.unread_dot_fade());
                 olo_xdg::themes::set(settings.appearance.icons());
+                olo_xdg::experimental::set_otalk_enabled(settings.otalk_enabled());
                 crate::realtime::keep_core(settings.keep_core);
                 settings
             },
@@ -2127,6 +2230,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             bundles: crate::layout::load_bundles(),
             window_marks: Default::default(),
             layout: crate::layout::load(),
+            panel_positions: Default::default(),
             veil: None,
             closing_stack: None,
             launches: Launches::default(),
@@ -2246,6 +2350,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             });
         }
         state.presence_settings();
+        state.headphones_settings();
         if !state.commands.is_empty() {
             state.handle.insert_idle(|s| s.check_command_programs());
         }
@@ -2287,6 +2392,16 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
     }
 }
 
+// Flushing events can reveal a disconnect before the next dispatch
+// removes the surfaces. Signal their barriers even when there is no
+// client left to notify.
+#[allow(clippy::mutable_key_type)]
+fn collect_blocked_client(surface: &WlSurface, clients: &mut HashMap<ClientId, Client>) {
+    if let Some(client) = surface.client() {
+        clients.insert(client.id(), client);
+    }
+}
+
 impl<BackendData: Backend + 'static> AnvilState<BackendData> {
     pub fn pre_repaint(&mut self, output: &Output, frame_target: impl Into<Time<Monotonic>>) {
         let frame_target = frame_target.into();
@@ -2303,8 +2418,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             window.with_surfaces(|surface, states| {
                 if let Some(mut commit_timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>().map(|commit_timer| commit_timer.lock().unwrap()) {
                     commit_timer_state.signal_until(frame_target);
-                    let client = surface.client().unwrap();
-                    clients.insert(client.id(), client);
+                    collect_blocked_client(surface, &mut clients);
                 }
             });
         });
@@ -2314,8 +2428,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             layer_surface.with_surfaces(|surface, states| {
                 if let Some(mut commit_timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>().map(|commit_timer| commit_timer.lock().unwrap()) {
                     commit_timer_state.signal_until(frame_target);
-                    let client = surface.client().unwrap();
-                    clients.insert(client.id(), client);
+                    collect_blocked_client(surface, &mut clients);
                 }
             });
         }
@@ -2327,8 +2440,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             with_surfaces_surface_tree(surface, |surface, states| {
                 if let Some(mut commit_timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>().map(|commit_timer| commit_timer.lock().unwrap()) {
                     commit_timer_state.signal_until(frame_target);
-                    let client = surface.client().unwrap();
-                    clients.insert(client.id(), client);
+                    collect_blocked_client(surface, &mut clients);
                 }
             });
         }
@@ -2337,8 +2449,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
             with_surfaces_surface_tree(surface, |surface, states| {
                 if let Some(mut commit_timer_state) = states.data_map.get::<CommitTimerBarrierStateUserData>().map(|commit_timer| commit_timer.lock().unwrap()) {
                     commit_timer_state.signal_until(frame_target);
-                    let client = surface.client().unwrap();
-                    clients.insert(client.id(), client);
+                    collect_blocked_client(surface, &mut clients);
                 }
             });
         }
@@ -2379,7 +2490,9 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         });
         let map = smithay::desktop::layer_map_for_output(output);
         for layer_surface in map.layers() {
-            layer_surface.send_frame(output, time, throttle, surface_primary_scanout_output);
+            // Layer shell has no suspended state. Keep a covered surface's
+            // callbacks pending until the renderer sees part of it again.
+            layer_surface.send_frame(output, time, None, surface_primary_scanout_output);
         }
         if let Some(surface) = self.lock.surface_for(output) {
             smithay::desktop::utils::send_frames_surface_tree(surface, output, time, throttle, |_, _| Some(output.clone()));
@@ -2428,8 +2541,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
 
                     if let Some(fifo_barrier) = fifo_barrier {
                         fifo_barrier.signal();
-                        let client = surface.client().unwrap();
-                        clients.insert(client.id(), client);
+                        collect_blocked_client(surface, &mut clients);
                     }
                 }
             });
@@ -2458,8 +2570,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
 
                     if let Some(fifo_barrier) = fifo_barrier {
                         fifo_barrier.signal();
-                        let client = surface.client().unwrap();
-                        clients.insert(client.id(), client);
+                        collect_blocked_client(surface, &mut clients);
                     }
                 }
             });
@@ -2489,8 +2600,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
 
                     if let Some(fifo_barrier) = fifo_barrier {
                         fifo_barrier.signal();
-                        let client = surface.client().unwrap();
-                        clients.insert(client.id(), client);
+                        collect_blocked_client(surface, &mut clients);
                     }
                 }
             });
@@ -2511,8 +2621,7 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
 
                     if let Some(fifo_barrier) = fifo_barrier {
                         fifo_barrier.signal();
-                        let client = surface.client().unwrap();
-                        clients.insert(client.id(), client);
+                        collect_blocked_client(surface, &mut clients);
                     }
                 }
             });
@@ -2522,6 +2631,62 @@ impl<BackendData: Backend + 'static> AnvilState<BackendData> {
         for client in clients.into_values() {
             self.client_compositor_state(&client).blocker_cleared(self, &dh);
         }
+    }
+}
+
+#[cfg(all(test, feature = "egl", feature = "udev"))]
+mod repaint_tests {
+    use super::*;
+    use crate::{
+        input_handler::touch_input_tests::Window,
+        test_panels::{Rig, isolated},
+    };
+    use smithay::wayland::compositor::Barrier;
+
+    // libwayland can discover the closed socket when flushing events.
+    // Smithay keeps the surface in the tree until the next dispatch.
+    fn disconnect_on_flush(rig: &mut Rig, peer: Window) {
+        let window = rig.state.space.elements().next().unwrap();
+        let surface = window.wl_surface().unwrap();
+        window.0.toplevel().unwrap().send_close();
+        drop(peer);
+        assert!(surface.client().is_some());
+        rig.state.display_handle.flush_clients().unwrap();
+        assert!(surface.client().is_none());
+    }
+
+    #[test]
+    fn a_flush_can_lose_the_client_before_its_fifo_barrier_is_signaled() {
+        isolated("state::repaint_tests::a_flush_can_lose_the_client_before_its_fifo_barrier_is_signaled", || {
+            let mut rig = Rig::start();
+            let peer = Window::framed(&mut rig, 0);
+            let barrier = Barrier::new(false);
+            let surface = rig.state.space.elements().next().unwrap().wl_surface().unwrap();
+            with_states(&surface, |states| {
+                states.cached_state.get::<FifoBarrierCachedState>().current().barrier = Some(barrier.clone());
+            });
+            rig.state.pre_repaint(&rig.panels[0], rig.state.clock.now());
+            disconnect_on_flush(&mut rig, peer);
+            rig.state.post_repaint(&rig.panels[0], None, &RenderElementStates::default());
+            assert!(barrier.is_signaled());
+        });
+    }
+
+    #[test]
+    fn the_next_display_reaches_a_disconnected_clients_commit_timer() {
+        isolated("state::repaint_tests::the_next_display_reaches_a_disconnected_clients_commit_timer", || {
+            let mut rig = Rig::start();
+            let peer = Window::framed(&mut rig, 0);
+            let first = rig.state.clock.now();
+            let second = first + Duration::from_millis(1);
+            let surface = rig.state.space.elements().next().unwrap().wl_surface().unwrap();
+            let barrier = with_states(&surface, |states| states.data_map.get_or_insert(CommitTimerBarrierStateUserData::default).lock().unwrap().register(second.into()));
+            rig.state.pre_repaint(&rig.panels[0], first);
+            assert!(!barrier.is_signaled());
+            disconnect_on_flush(&mut rig, peer);
+            rig.state.pre_repaint(&rig.panels[1], second);
+            assert!(barrier.is_signaled());
+        });
     }
 }
 
@@ -2540,11 +2705,9 @@ pub fn update_primary_scanout_output(space: &Space<WindowElement>, output: &Outp
             });
         });
     });
-    // A layer surface belongs to one display, and only that display's pass
-    // sees it: the default comparison would keep the display it was on
-    // before moving (Deskbar and the desktop follow the main display), and
-    // its frame callbacks would then come only from the once-a-second
-    // fallback, leaving it all but deaf to clicks.
+    // A layer belongs to one display. When Deskbar and the desktop move
+    // to a new main display, only that display sees them. Keeping the
+    // old one as primary would stop their frame callbacks.
     let map = smithay::desktop::layer_map_for_output(output);
     for layer_surface in map.layers() {
         layer_surface.with_surfaces(|surface, states| {
@@ -2631,9 +2794,18 @@ pub trait Backend {
     fn buffer_gone(&self) {}
     const HAS_RELATIVE_MOTION: bool = false;
     const HAS_GESTURES: bool = false;
+    fn offers_color_management(&self) -> bool {
+        true
+    }
     /// Running as the real desktop session (not nested for development).
     /// Only then do we touch user-global settings like the GTK colour scheme.
     const IS_SESSION: bool = false;
+    /// Whether this session has the computer's own seat now. A session
+    /// that another took the screens and the keyboard from (another
+    /// virtual terminal) hasn't, and nor has one on a test seat.
+    fn has_the_seat(&self) -> bool {
+        false
+    }
     /// Whether `output` is one of this computer's own screens on the
     /// session's seat, which a person in front of it sees: not a
     /// headless app_server's virtual screen, a nested one's window, or a
@@ -2659,6 +2831,11 @@ pub trait Backend {
     fn input_devices(&self) -> Vec<olo_protocol::touchpad::InputDeviceInfo> {
         Vec::new()
     }
+    /// The last input device snapshot's touchpad kind. Activity's frame
+    /// counters don't need the hardware settings shown in Preferences.
+    fn palm_kind(&self) -> Option<olo_palm::Kind> {
+        None
+    }
     /// The keyboards plugged in, by name (with letter keys: not the power
     /// button's or the lid's pseudo-keyboards), and whether each has
     /// Apple's top row (apple_keys.rs).
@@ -2683,8 +2860,6 @@ pub trait Backend {
     fn wake(&mut self, _outputs: Option<&[Output]>) {}
     fn early_import(&mut self, surface: &WlSurface);
     fn update_led_state(&mut self, led_state: LedState);
-    /// Switch `output` to `mode` (one of `output.modes()`), updating the
-    /// output's current mode on success.
     /// Turn the screens off (DPMS) for idleness, or back on.
     fn set_displays_on(&mut self, _on: bool) {}
     /// Turn one screen off, or back on: the built-in panel at the bottom
@@ -2706,6 +2881,13 @@ pub trait Backend {
     fn set_vrr(&mut self, _output: &Output, _on: bool) -> Result<(), String> {
         Err("this display can't vary its refresh rate".into())
     }
+    /// Modes ConfigureOutput can ask for. A virtual display may also
+    /// take the exact size of the window showing it.
+    fn supports_mode(&self, output: &Output, mode: smithay::output::Mode) -> bool {
+        output.modes().contains(&mode)
+    }
+    /// Switch `output` to `mode`, one [`Backend::supports_mode`] allows,
+    /// and make it the output's current mode.
     fn set_mode(&mut self, _output: &Output, _mode: smithay::output::Mode) -> Result<(), String> {
         Err("This display's resolution can't be changed.".into())
     }

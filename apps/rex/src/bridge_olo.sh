@@ -4,8 +4,8 @@
 # olo agent …: the children of this tab (agents, and commands of your
 # own, each a Rex tab under it). This host's own: asked of the agents
 # service here (Olo's helper, `olo-rex-link agent`), which starts and
-# keeps them through this host's Rex server. No Olo desktop is asked or
-# need be connected.
+# keeps them through this host's Rex server. For a message addressed
+# to a host by name, the helper asks the connected Olo desktop.
 #
 # olo screen …: a screen of your own (Olo Agent Screens: a headless Olo
 # desktop). On this host itself, drawn here, with no desktop asked:
@@ -25,7 +25,7 @@
 # olo get rex://local/PATH [DEST], olo ls rex://local/PATH, olo op …,
 # olo screen …, olo forward …, olo send PATH…, olo sync …, olo run
 # [--cwd DIR] -- COMMAND…, olo notify TITLE [BODY], olo clipboard TEXT,
-# olo paste. Their status is 69 where the desktop couldn't be asked.
+# olo paste and olo ui. They return 69 if the desktop is unavailable.
 #
 # Part of Olo's skill for agents, and of the desktop commands (xdg-open
 # and the rest, beside it).
@@ -36,6 +36,23 @@ fi
 here=$(dirname "$self")
 OLO_BRIDGE_CMD=${1:-}
 [ $# -gt 0 ] && shift
+# Resolve files where the command ran. The desktop has a different
+# working directory. Keep URLs and absolute paths exactly as given.
+if [ "$OLO_BRIDGE_CMD" = open ]; then
+	if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+		echo 'usage: olo open URL | PATH' >&2
+		exit 2
+	fi
+	case "$1" in
+	/*) ;;
+	*:*)
+		case "${1%%:*}" in
+		"" | [!a-zA-Z]* | *[!a-zA-Z0-9+.-]*) set -- "$PWD/$1" ;;
+		esac
+		;;
+	*) set -- "$PWD/$1" ;;
+	esac
+fi
 # `olo agent`: the helper beside this file (the desktop's own computer),
 # else the newest build of it the app has put in this account for this
 # machine. (OLO_REX_LINK: another, for Olo's own tests.) Only one that
@@ -53,6 +70,18 @@ helper() {
 	[ -n "$link" ] && [ -x "$link" ]
 }
 if [ "$OLO_BRIDGE_CMD" = agent ]; then
+	# Older helpers ignore a reference's host and try its block here.
+	# A bare block stays on this server and needs no desktop.
+	case "${1:-}/${2:-}" in
+	tell/block:?* | message/block:?*) ;;
+	tell/* | message/* | targets/*)
+		if ! helper || [ "$("$link" agent --protocol tell 2>/dev/null)" != routed-tell ]; then
+			echo "olo agent: this host needs a newer Olo helper for agent references. Use block:ID only for a pane on this server." >&2
+			exit 69
+		fi
+		exec "$link" agent "$@"
+		;;
+	esac
 	if helper && "$link" agent --protocol >/dev/null 2>&1; then
 		exec "$link" agent "$@"
 	fi
@@ -140,49 +169,93 @@ drwx------*) ;;
 	exit 1
 	;;
 esac
-# Whether this `op` reads its standard input (`takes`), told as `op`
-# itself reads its arguments (apps/op/src/main.rs, `Args::parse`: an
-# option that is no switch takes the next argument as its value): a `-`
-# among its words (`op item create -`), `inject` with no `--in-file`, or
-# `item edit`. By each argument, never by the line joined: a title with
-# " - " in it ("Production - DB") is not a `-`, and an option before the
-# command (`op --account work inject`) doesn't hide it. (Kept the same
-# in `olo` and in the stand-in for `op`.)
+# Follow op's Args::parse before reading stdin. Only known value flags
+# take a separate argument. A title such as "Production - DB" contains
+# no standalone `-`. Keep this function the same in both wrappers.
 op_takes_input() {
 	takes=no
+	op_words=0
 	op_w1=
 	op_w2=
-	op_dash=no
+	op_template=no
+	op_w3=
 	op_in=no
-	op_skip=no
-	for op_a in "$@"; do
-		if [ "$op_skip" = yes ]; then
-			op_skip=no
-			continue
-		fi
+	op_help=no
+	op_strict=no
+	while [ "$#" -gt 0 ]; do
+		op_a=$1
+		shift
 		case $op_a in
 		--) break ;;
-		-) op_dash=yes ;;
-		-i | --in-file)
-			op_in=yes
-			op_skip=yes
+		-?*)
+			op_flag=${op_a#-}
+			op_flag=${op_flag#-}
+			op_name=${op_flag%%=*}
+			case $op_name in
+			generate-password | ssh-generate-key) ;;
+			reveal | otp | force | f | no-newline | n | no-masking | raw | help | h | version | v | debug | no-color | iso-timestamps | cache | include-archive | all | favorite | long | dry-run | archive | no-warning | strict)
+				# op rejects an invalid switch before reading stdin. An
+				# agent can keep the write end of its pipe open indefinitely.
+				case $op_flag in
+				"$op_name" | "$op_name"=[Tt][Rr][Uu][Ee]) op_enabled=yes ;;
+				"$op_name"=[Ff][Aa][Ll][Ss][Ee]) op_enabled=no ;;
+				include-archive=0 | include-archive=1 | include-archive=[Yy][Ee][Ss] | include-archive=[Nn][Oo]) continue ;;
+				*) return 0 ;;
+				esac
+				case $op_name in
+				help | h) op_help=$op_enabled ;;
+				strict) op_strict=$op_enabled ;;
+				esac
+				;;
+			account | format | vault | current-vault | destination-vault | categories | category | fields | tags | template | title | url | env-file | file-mode | in-file | i | out-file | o)
+				if [ "$op_name" = "$op_flag" ]; then
+					op_value=${1-}
+					[ "$#" -eq 0 ] || shift
+				else
+					op_value=${op_flag#*=}
+				fi
+				case $op_name in
+				i | in-file) op_in=yes ;;
+				template) op_template=yes ;;
+				format)
+					case $op_value in
+					[Hh][Uu][Mm][Aa][Nn] | [Jj][Ss][Oo][Nn]) ;;
+					*) return 0 ;;
+					esac
+					;;
+				esac
+				;;
+			*) return 0 ;;
+			esac
 			;;
-		-i=* | --in-file=*) op_in=yes ;;
-		-*=*) ;;
-		--reveal | --otp | --force | -f | --no-newline | -n | --no-masking | --raw | --help | -h | --version | -v | --debug | --no-color | --iso-timestamps | --cache | --include-archive | --all | --favorite | --long | --dry-run | --archive | --generate-password | --ssh-generate-key) ;;
-		-*) op_skip=yes ;;
 		*)
-			if [ -z "$op_w1" ]; then
-				op_w1=$op_a
-			elif [ -z "$op_w2" ]; then
-				op_w2=$op_a
-			fi
+			op_words=$((op_words + 1))
+			case $op_words in
+			1) op_w1=$op_a ;;
+			2) op_w2=$op_a ;;
+			3) op_w3=$op_a ;;
+			esac
 			;;
 		esac
 	done
-	[ "$op_dash" = yes ] && takes=yes
-	[ "$op_w1" = inject ] && [ "$op_in" = no ] && takes=yes
-	[ "$op_w1 $op_w2" = "item edit" ] && [ -f /dev/stdin ] && takes=yes
+	[ "$op_help" = yes ] && return 0
+	[ "$op_w1" = inject ] && [ "$op_strict" = yes ] && return 0
+	if [ "$op_w1" = item ] && [ "$op_w2" = edit ]; then
+		# item edit ID takes a template from a pipe or file unless it names one.
+		if [ "$op_words" -ge 3 ] && [ "$op_template" = no ] && { [ -p /dev/stdin ] || [ -f /dev/stdin ]; }; then
+			takes=yes
+		fi
+		return 0
+	fi
+	# A dash names an item in `get`. Only a leading create argument
+	# or a list of items to delete names standard input.
+	case "$op_w1:$op_w2" in
+	item:create) [ "$op_w3" = - ] && [ "$op_template" = no ] && takes=yes ;;
+	item:delete | item:rm | document:delete | document:rm)
+		[ "$op_words" -eq 3 ] && [ "$op_w3" = - ] && takes=yes
+		;;
+	inject:) [ "$op_words" -eq 1 ] && [ "$op_in" = no ] && takes=yes ;;
+	esac
 	return 0
 }
 # op's standard input, copied for olo.lua to send where the command
@@ -220,6 +293,25 @@ if [ "$takes" = yes ] && { [ -p /dev/stdin ] || [ -f /dev/stdin ]; }; then
 	OLO_BRIDGE_STDIN_KEPT=1
 	export OLO_BRIDGE_STDIN OLO_BRIDGE_STDIN_KEPT
 fi
+# Rex tries to pick a default pane before it runs Lua if either of
+# these IDs has gone stale. Let the script check them on this server
+# and send the original pane ID to the desktop for its policy check.
+OLO_BRIDGE_BLOCK=${REX_BLOCK:-}
+OLO_BRIDGE_SESSION=${REX_SESSION:-}
+OLO_BRIDGE_CLIENT=${REX_CLIENT:-}
+export OLO_BRIDGE_BLOCK OLO_BRIDGE_SESSION OLO_BRIDGE_CLIENT
+unset REX_BLOCK REX_SESSION REX_CLIENT
+# A split on a named server may have only its own server socket.
+# Never start a different server to handle a desktop command.
+if [ -z "${OLO_BRIDGE_REX:-}" ]; then
+	OLO_BRIDGE_REX='rex --autostart=false'
+	if [ "$OLO_BRIDGE_CMD" = ui ] || [ -z "${REX_SERVER:-}" ]; then
+		case ${REX_SERVER_SOCKET:-} in
+		unix:///*) export REX_SERVER="$REX_SERVER_SOCKET" ;;
+		/*) export REX_SERVER="unix://$REX_SERVER_SOCKET" ;;
+		esac
+	fi
+fi
 # `olo run`: give the run a known id and trap INT/TERM/HUP so ^C cancels
 # the desktop command (or dismisses its approval alert) immediately.
 if [ "$OLO_BRIDGE_CMD" = run ]; then
@@ -228,34 +320,38 @@ if [ "$OLO_BRIDGE_CMD" = run ]; then
 	cancel_run() {
 		trap - INT TERM HUP
 		[ -n "${child_pid:-}" ] && kill "$child_pid" 2>/dev/null || true
-		OLO_BRIDGE_CMD=run_cancel OLO_BRIDGE_ARGC=0 ${OLO_BRIDGE_REX:-rex} --timeout 5s do "$here/olo.lua" >/dev/null 2>&1 || true
+		OLO_BRIDGE_CMD=run_cancel OLO_BRIDGE_ARGC=0 $OLO_BRIDGE_REX --timeout 5s do "$here/olo.lua" >/dev/null 2>&1 || true
 		exit 130
 	}
 	trap cancel_run INT TERM HUP
-	${OLO_BRIDGE_REX:-rex} --timeout 3600s do "$here/olo.lua" &
+	$OLO_BRIDGE_REX --timeout 3600s do "$here/olo.lua" &
 	child_pid=$!
 	wait "$child_pid"
 	rc=$?
 	trap - INT TERM HUP
 	exit "$rc"
 fi
+if [ "$OLO_BRIDGE_CMD" = ui ]; then
+	timeout=60s
+	if [ "${1:-}" = next ] && [ "${3:-}" = --wait ]; then timeout=3660s; fi
+	exec $OLO_BRIDGE_REX --timeout "$timeout" do "$here/olo.lua"
+fi
 # `olo agent watch`: event-driven wait up to 3600s; give outer rex timeout a 60s margin so inner timeout JSON always flushes.
 if [ "$OLO_BRIDGE_CMD" = agent ] && { [ "${1:-}" = watch ] || [ "${1:-}" = wait ]; }; then
-	exec ${OLO_BRIDGE_REX:-rex} --timeout 3660s do "$here/olo.lua"
+	exec $OLO_BRIDGE_REX --timeout 3660s do "$here/olo.lua"
 fi
 # `olo agent stop`: allow up to 300s so `--save` with large scrollback completes cleanly.
 if [ "$OLO_BRIDGE_CMD" = agent ] && { [ "${1:-}" = stop ] || [ "${1:-}" = close ] || [ "${1:-}" = kill ]; }; then
-	exec ${OLO_BRIDGE_REX:-rex} --timeout 300s do "$here/olo.lua"
+	exec $OLO_BRIDGE_REX --timeout 300s do "$here/olo.lua"
 fi
 # A screen on the desktop: where the desktop can't be asked, said with
 # the other way.
 if [ "$OLO_SCREEN_ON" = desktop ]; then
-	${OLO_BRIDGE_REX:-rex} --timeout 60s do "$here/olo.lua"
+	$OLO_BRIDGE_REX --timeout 60s do "$here/olo.lua"
 	rc=$?
 	if [ "$rc" = 69 ]; then
 		echo "olo screen: a screen on this host itself needs no desktop: \`olo screen --on host …\` (\`olo screen status\` says whether Olo is here; \`olo screen install\` puts it)" >&2
 	fi
 	exit "$rc"
 fi
-# (OLO_BRIDGE_REX: another way to say `rex`, for Olo's own tests.)
-exec ${OLO_BRIDGE_REX:-rex} --timeout 60s do "$here/olo.lua"
+exec $OLO_BRIDGE_REX --timeout 60s do "$here/olo.lua"

@@ -236,7 +236,7 @@ impl Entry {
     /// What action `key` does once it's no longer open at its app (a
     /// click: what shows what it's about).
     pub fn runs_for(&self, key: &str) -> Option<&[String]> {
-        crate::server::runs_for(&self.runs, &self.show, key)
+        crate::server::runs_for(&self.runs, &self.show, key, self.desktop_entry.as_deref())
     }
 
     /// Its actions as they can be chosen now: all of them while it's
@@ -257,6 +257,7 @@ impl Entry {
             replaces: false,
             app_name: self.app.clone(),
             desktop_entry: self.desktop_entry.clone(),
+            output: None,
             icon: self.icon.clone(),
             picture: None,
             summary: self.summary.clone(),
@@ -529,7 +530,7 @@ impl History {
         let ids: Vec<u32> = self
             .entries
             .iter()
-            .filter(|e| e.unread && !e.snoozed() && e.via.is_none() && e.show.is_empty())
+            .filter(|e| e.unread && !e.snoozed() && e.via.is_none() && e.show.is_empty() && !(e.live && e.look.live_target))
             .filter(|e| is_app(&app_ids(e.desktop_entry.as_deref(), &e.app), app_id))
             .map(|e| e.id)
             .collect();
@@ -982,20 +983,19 @@ impl History {
         self.left.extend(gone.into_iter().map(|(_, e)| (e, Why::Tidied)));
         Some(live)
     }
-}
 
-/// The notifications still active (a banner up, or unread and not pinned
-/// in the history) that a new one, `id`, from `app` saying `summary` and
-/// `text` repeats (Preferences ▸ Notifications ▸ one of each): the
-/// earlier ones it takes the place of.
-pub fn same_as(history: &History, cards: &[&Note], app: &str, summary: &str, text: &str, id: u32) -> Vec<u32> {
-    let mut out: Vec<u32> = cards.iter().filter(|n| n.id != id && n.app_name == app && n.summary == summary && markup::plain(&n.body) == text).map(|n| n.id).collect();
-    for e in history.entries.iter().filter(|e| e.id != id && e.app == app && e.summary == summary && e.text == text && !e.pinned && (e.unread || e.shown)) {
-        if !out.contains(&e.id) {
-            out.push(e.id);
+    /// One of each archives only the matching entries. Return the ones
+    /// still live or on screen so the caller can retire their banners.
+    pub fn replace_repeats(&mut self, app: &str, summary: &str, text: &str, id: u32) -> Vec<u32> {
+        let repeated = |e: &Entry| e.id != id && e.app == app && e.summary == summary && e.text == text && !e.pinned && (e.unread || e.shown);
+        if !self.entries.iter().any(repeated) {
+            return Vec::new();
         }
+        let gone = self.take_out(|_, e| !repeated(e));
+        let active = gone.iter().filter(|(_, e)| e.live || e.shown).map(|(_, e)| e.id).collect();
+        self.left.extend(gone.into_iter().map(|(_, e)| (e, Why::Replaced)));
+        active
     }
-    out
 }
 
 #[cfg(test)]
@@ -1260,20 +1260,24 @@ mod tests {
         assert_eq!(unread(&h), vec![3, 7]);
     }
 
+    /// What was turned off for an app holds once a release has given it
+    /// another name, and what it sent before is still its own.
     #[test]
-    fn token_manager_keeps_its_sender_across_an_upgrade() {
-        use olo_protocol::notifications::{AppNotifications, NotificationSettings, TOKEN_MANAGER_SENDER, shown_sender};
+    fn a_renamed_app_keeps_its_sender_across_an_upgrade() {
+        use olo_protocol::notifications::{AIRPLAY_SENDER, AppNotifications, NotificationSettings, TOKEN_MANAGER_SENDER, shown_sender};
 
-        let old = r#"{"apps":{"Token Pool":{"banners":false,"sounds":false,"history":false}}}"#;
-        let mut settings: NotificationSettings = serde_json::from_str(old).unwrap();
-        assert!(settings.app_via(TOKEN_MANAGER_SENDER, None).blocked());
-        let saved = settings.apps.get_mut("Token Pool").unwrap();
-        saved.history = true;
-        assert_eq!(settings.app_via(TOKEN_MANAGER_SENDER, None), AppNotifications { banners: false, sounds: false, history: true });
-        let mut history = History::load(None);
-        history.put(Entry { app: "Token Pool".into(), ..entry(1, "Quota") });
-        assert_eq!(same_as(&history, &[], TOKEN_MANAGER_SENDER, "Quota", "", 2), [1]);
-        assert_eq!(shown_sender(TOKEN_MANAGER_SENDER), "Token Manager");
+        for (stored, sender, shown) in [("Token Pool", TOKEN_MANAGER_SENDER, "Token Manager"), ("AirPlay", AIRPLAY_SENDER, "AirPlay & Chromecast")] {
+            let old = serde_json::json!({ "apps": { stored: { "banners": false, "sounds": false, "history": false } } });
+            let mut settings: NotificationSettings = serde_json::from_value(old).unwrap();
+            assert!(settings.app_via(sender, None).blocked());
+            let saved = settings.apps.get_mut(stored).unwrap();
+            saved.history = true;
+            assert_eq!(settings.app_via(sender, None), AppNotifications { banners: false, sounds: false, history: true });
+            let mut history = History::load(None);
+            history.put(Entry { app: stored.into(), ..entry(1, "Quota") });
+            assert_eq!(history.replace_repeats(sender, "Quota", "", 2), [1]);
+            assert_eq!(shown_sender(sender), shown);
+        }
     }
 
     /// A window's app is a notification's by its desktop entry or its
@@ -1382,10 +1386,11 @@ mod tests {
         h.put(Entry { app: "Other".into(), ..with(5, "Build done", "olo built") });
         // The unread one of the same app, title and text (not the one read
         // and gone from the screen, the pinned one, another text or app).
-        assert_eq!(same_as(&h, &[], "App", "Build done", "olo built", 9), vec![1]);
+        assert_eq!(h.replace_repeats("App", "Build done", "olo built", 9), vec![1]);
+        assert!(h.newest(1).is_none() && h.newest(3).is_some());
         // One read but still on screen counts; not itself.
         h.get_mut(2).unwrap().shown = true;
-        assert_eq!(same_as(&h, &[], "App", "Build done", "olo built", 1), vec![2]);
+        assert_eq!(h.replace_repeats("App", "Build done", "olo built", 1), vec![2]);
     }
 
     #[test]
@@ -1406,18 +1411,11 @@ mod tests {
             h.put(entry(100 + i, "many"));
         }
         assert_eq!(h.entries.len(), KEEP);
-        // Saved off-thread: write it here and read it back.
+        // A restart flushes queued writes before reading the history.
         h.save();
-        let mut back = None;
-        for _ in 0..100 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let l = History::load(Some(path.clone()));
-            if l.entries.len() == KEEP {
-                back = Some(l);
-                break;
-            }
-        }
-        let mut back = back.expect("saved");
+        flush_writes();
+        let mut back = History::load(Some(path));
+        assert_eq!(back.entries.len(), KEEP);
         assert!(back.entries.iter().all(|e| !e.live), "nothing is open after a restart");
         assert!(back.get_mut(100).is_none());
     }

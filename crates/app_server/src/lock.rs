@@ -55,7 +55,7 @@ const SLEEP_WAIT: Duration = Duration::from_secs(3);
 /// the user's alone and goes away at logout.
 /// Who the marker belongs to: olo-session outlives in-place reloads, so
 /// its pid names the session (empty outside one: nothing to reload into).
-fn session_id() -> String {
+pub(crate) fn session_id() -> String {
     std::env::var("OLO_SESSION_PID").unwrap_or_default()
 }
 
@@ -63,6 +63,15 @@ fn marker() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     let display = std::env::var("WAYLAND_DISPLAY").ok()?;
     Some(olo_xdg::legacy::runtime_file(std::path::Path::new(&dir), &format!("olo-locked-{display}")))
+}
+
+fn save_marker(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut new = tempfile::NamedTempFile::new_in(directory)?;
+    new.write_all(session_id().as_bytes())?;
+    new.persist(path)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -146,6 +155,8 @@ impl<B: Backend + 'static> AnvilState<B> {
         self.lock.locked = true;
         self.saver_locking();
         self.swipe_interrupted();
+        // The rest of a security key's code isn't typed over the cover.
+        self.security_key_taps.stopped();
         // Cancel any two-key shortcut group waiting for its second key so the
         // first key typed into the password box starts nothing, and clear any
         // window-owned group whose first key was forwarded to it.
@@ -153,12 +164,16 @@ impl<B: Backend + 'static> AnvilState<B> {
         // A held letter's accents put away, and the keys they took let
         // go of (`accents`).
         self.accents_reset();
+        // (The first key typed at the lock screen would be Preferences'
+        // new shortcut, told to every program that asks.)
+        self.cancel_shortcut_recording();
         // Cancel the drag immediately. During the normal Overview fade,
         // releasing the button could still move the window.
         if self.overview.take().is_some() {
             self.sight_changed = true;
         }
         self.hints.close_for_lock();
+        self.keyboard_capture_soon();
         self.snap_put_away();
         // (Windows programs watch are lost as it locks, `sight_tick`.)
         self.sight_tick();
@@ -180,8 +195,10 @@ impl<B: Backend + 'static> AnvilState<B> {
             let keyboard = self.seat.get_keyboard().unwrap();
             self.lock.focus_before = keyboard.current_focus();
             keyboard.set_focus(self, None::<KeyboardFocusTarget>, SERIAL_COUNTER.next_serial());
-            if let Some(p) = marker() {
-                let _ = std::fs::write(p, session_id());
+            if let Some(p) = marker()
+                && let Err(error) = save_marker(&p)
+            {
+                warn!(path = ?p, %error, "couldn't record the screen lock for reload");
             }
             self.power_changed();
         }
@@ -446,17 +463,34 @@ impl<B: Backend + 'static> SessionLockHandler for AnvilState<B> {
     fn unlock(&mut self) {
         info!("unlocked");
         self.lock.locked = false;
+        self.security_key_taps.stopped();
         self.screen_opened();
         self.lock.surfaces.clear();
         // (Its lock screen leaves now: the next lock starts another,
         // without taking this one's leaving for a crash.)
         self.lock.locker = None;
-        let focus = self.lock.focus_before.take().filter(smithay::utils::IsAlive::alive);
-        let keyboard = self.seat.get_keyboard().unwrap();
-        keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        // A layer can give up the keyboard or lose its display while
+        // locked. The front window may have withdrawn its buffer too.
+        let before = self.lock.focus_before.take();
+        let had_layer = matches!(before, Some(KeyboardFocusTarget::LayerSurface(_)));
+        let focus = before.filter(smithay::utils::IsAlive::alive).filter(|target| match target {
+            KeyboardFocusTarget::LayerSurface(layer) => self.restore_layer_keyboard(layer),
+            _ => true,
+        });
+        if had_layer && focus.is_none() && !crate::rescue::active() {
+            self.focus_front_drawn(None);
+        } else {
+            self.seat.get_keyboard().unwrap().set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        }
+        // (Input leaves a saver started on purpose running for its first
+        // moments. Its lock would come again at the next look.)
+        self.stop_screen_saver();
         self.power_activity();
-        if let Some(p) = marker() {
-            let _ = std::fs::remove_file(p);
+        if let Some(p) = marker()
+            && let Err(error) = std::fs::remove_file(&p)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(path = ?p, %error, "couldn't clear the screen lock for reload");
         }
         self.power_changed();
         // Rescue asked for while locked: its window now.
@@ -476,6 +510,74 @@ impl<B: Backend + 'static> SessionLockHandler for AnvilState<B> {
 
 #[cfg(all(test, feature = "udev"))]
 #[test]
+#[ignore = "live: the kit draws lock windows on a software Wayland display"]
+fn the_kit_covers_both_outputs_with_the_same_name() {
+    use crate::test_panels::{Rig, TestBackend, isolated};
+    use olo_interface::{Cx, Element, IntoElement as _, SessionLockEvent, Styled as _, View, div};
+    use std::{os::fd::OwnedFd, process::Command};
+
+    struct Cover;
+    impl View for Cover {
+        type Message = ();
+        fn body(&mut self, _: &mut Cx<'_, '_, Self>) -> Element {
+            div().size_full().into_element()
+        }
+    }
+
+    const TEST: &str = "lock::the_kit_covers_both_outputs_with_the_same_name";
+    if std::env::var("OLO_TEST_LOCKER").is_ok_and(|pid| pid == std::os::unix::process::parent_id().to_string()) && std::env::var("WAYLAND_SOCKET").as_deref() == Ok("0") {
+        return olo_interface::run("olo.test.lock", |app| {
+            olo_kit::lock_session(
+                app,
+                |_, _| Cover,
+                |event, _, _| {
+                    if event == SessionLockEvent::Finished {
+                        olo_interface::quit();
+                    }
+                },
+            )
+            .unwrap();
+        });
+    }
+    isolated(TEST, || {
+        let mut rig = Rig::start();
+        // An older app_server could publish the same name on two cards.
+        let panel = rig.panels[0].clone();
+        let twin = Output::new(panel.name(), panel.physical_properties());
+        twin.change_current_state(panel.current_mode(), None, None, None);
+        let _global = twin.create_global::<AnvilState<TestBackend>>(&rig.state.display_handle);
+        rig.state.space.map_output(&twin, (1280, 0));
+        let mut locker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env("OLO_TEST_LOCKER", std::process::id().to_string())
+            .env("WAYLAND_SOCKET", "0")
+            .env("VK_LOADER_DRIVERS_SELECT", "lvp*")
+            .env("VK_IMPLICIT_LAYER_PATH", std::env::temp_dir())
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
+            .env("LP_NUM_THREADS", "2")
+            .stdin(OwnedFd::from(rig.locker()))
+            .spawn()
+            .unwrap();
+        let mut covered = |rig: &mut Rig| {
+            assert!(locker.try_wait().unwrap().is_none(), "the compositor disconnected the locker");
+            rig.state.lock.locked() && rig.state.lock_covers_outputs()
+        };
+        rig.until("missing lock window", &mut covered);
+        let kept = rig.state.lock.surface_for(&twin).unwrap().clone();
+        let first = rig.state.lock.surface_for(&panel).unwrap().clone();
+        assert_ne!(kept, first);
+        rig.state.plug_display(&panel.name(), false).unwrap();
+        rig.state.plug_display(&panel.name(), true).unwrap();
+        rig.until("the returning display has no new lock window", |rig| covered(rig) && rig.state.lock.surface_for(&panel) != Some(&first));
+        assert_eq!(rig.state.lock.surface_for(&twin), Some(&kept));
+        rig.state.lock.surfaces[0].0.ext_session_lock().finished();
+        rig.until("the locker missed the end of the lock", |_| locker.try_wait().unwrap().is_some());
+        assert!(locker.wait().unwrap().success());
+    });
+}
+
+#[cfg(all(test, feature = "udev"))]
+#[test]
 fn never_keeps_manual_locks_and_their_sleep_guard_across_reload() {
     use crate::test_panels::{Rig, isolated_with_env};
     use olo_protocol::{Reply, Request};
@@ -483,9 +585,18 @@ fn never_keeps_manual_locks_and_their_sleep_guard_across_reload() {
     isolated_with_env("lock::never_keeps_manual_locks_and_their_sleep_guard_across_reload", &[("WAYLAND_DISPLAY", "sample"), ("OLO_SESSION_PID", "sample")], || {
         let mut rig = Rig::start();
         let _locker = rig.locker();
+        // A reader that already opened the old marker must keep seeing
+        // that complete session id as the new lock replaces it.
+        let path = marker().unwrap();
+        std::fs::write(&path, "earlier").unwrap();
+        let mut earlier = std::fs::File::open(&path).unwrap();
         let (conn, _peer) = crate::ipc::Conn::test_pair();
         rig.state.settings.security.never_lock_by_itself = Some(true);
         assert!(matches!(rig.state.handle_ipc(Request::Lock, &conn), Some(Reply::Ok)));
+        let mut previous = String::new();
+        std::io::Read::read_to_string(&mut earlier, &mut previous).unwrap();
+        assert_eq!(previous, "earlier");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sample");
         assert!(rig.state.lock.locked());
         assert!(!rig.state.lock_covers_outputs());
         assert!(rig.state.prepare_sleep(Some(())).is_some(), "sleep cut ahead of the manual lock");
@@ -495,6 +606,8 @@ fn never_keeps_manual_locks_and_their_sleep_guard_across_reload() {
         next.state.settings.security.never_lock_by_itself = Some(true);
         next.state.relock();
         assert!(next.state.lock.locked(), "Never opened a locked desktop on reload");
+        smithay::wayland::session_lock::SessionLockHandler::unlock(&mut next.state);
+        assert!(!path.try_exists().unwrap());
     });
 }
 

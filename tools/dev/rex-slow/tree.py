@@ -9,28 +9,30 @@ drawn by the window's own thread. That its tree can still be read says nothing: 
 is read as it last was.)
 
     tree.py [BIN]      BIN: another build of olo-rex to try (to compare); else this tree's dev build
-                       (REX_TREE_TARGET: where this tree's builds are, when not in its target/)
+                       (REX_TREE_TARGET overrides CARGO_TARGET_DIR, which defaults to target/)
 
 Each of these stopped the window for good until 2026-11-26: the hub was kept inside the app's locked
 state, `app().hub.select_window(…)` held that lock for the whole statement, and the hub's notice (told at
 once, on the asking thread) took it again. A dev build says so by itself (the lock's own check panics);
 a release build just stops, which is what this reads: what was asked for never shows.
 """
-import json, os, socket, subprocess, sys, time
+import json, os, runpy, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 NAME = os.environ.get("REX_TREE_NAME", "rex-tree")
-SCRATCH = os.environ.get("REX_TREE_DIR", "/var/tmp/olo-rex-tree")
-# (The session's own programs from the tree's builds, whatever target folder the asker has; or from
-# REX_TREE_TARGET, where the tree's builds are kept elsewhere: a worktree's, by Jato.)
-TARGET = os.environ.get("REX_TREE_TARGET", f"{ROOT}/target")
+
+# REX_TREE_TARGET overrides CARGO_TARGET_DIR for both Rex and the session.
+TARGET = os.path.abspath(os.environ.get("REX_TREE_TARGET", os.environ.get("CARGO_TARGET_DIR", f"{ROOT}/target")))
 BIN = sys.argv[1] if len(sys.argv) > 1 else f"{TARGET}/debug/olo-rex"
 ENV = {**os.environ, "CARGO_TARGET_DIR": TARGET}
 ok = True
 
 
 def ts(*a):
-    return subprocess.run(["/usr/bin/python3", f"{ROOT}/tools/dev/tsession", *a], capture_output=True, text=True, env=ENV).stdout
+    answer = subprocess.run(["/usr/bin/python3", f"{ROOT}/tools/dev/tsession", *a], capture_output=True, text=True, env=ENV)
+    if answer.returncode and a[0] == "start":
+        sys.exit(f"tsession start: {answer.stderr.strip()}")
+    return answer.stdout
 
 
 def check(what, passed, shown):
@@ -51,7 +53,7 @@ def nodes(pid, within=3.0):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(within)
     try:
-        s.connect(f"/run/user/{os.getuid()}/olo-menus-{pid}.sock")
+        s.connect(f"{folders.runtime}/olo-menus-{pid}.sock")
         s.sendall(b'{"tree":true}\n')
         tree = json.loads(s.makefile().readline() or "[]")
     except (OSError, ValueError):
@@ -96,8 +98,7 @@ def crumb(found):
 
 def main():
     os.makedirs(f"{SCRATCH}/home", exist_ok=True)
-    ts("stop", NAME)
-    ts("start", NAME, "1280x800", "--light", "--scale", "1", "--home", f"{SCRATCH}/home", "--owner", "none")
+    ts("start", NAME, "1280x800", "--light", "--scale", "1", "--home", f"{SCRATCH}/home", "--owner", str(os.getpid()))
     try:
         ts("run", NAME, "OLO_REX_DEMO=1", "RUST_BACKTRACE=1", BIN)
         # (Listed before it has a size: a click then is on nothing.)
@@ -204,13 +205,16 @@ def main():
             tracker = named(menu, "MenuItem", "Open in Tracker")
             check(f"{who}'s Open in Tracker offered", bool(tracker and tracker.get("enabled")), tracker and {k: tracker.get(k) for k in ("name", "enabled")})
     finally:
-        log = f"/var/tmp/olo-dev/{NAME}/olo-rex.log"
+        log = f"{folders.desks}/{NAME}/olo-rex.log"
         if not ok and os.path.exists(log):
             said = [l for l in open(log, errors="replace").read().splitlines() if "panicked" in l or "cycle" in l.lower() or "ERROR" in l]
             print("the app's log:", *said[-6:], sep="\n  ", flush=True)
         ts("stop", NAME)
 
 
-main()
+with runpy.run_path(f"{ROOT}/tools/dev/tsession-paths")["check_folders"](NAME) as folders:
+    SCRATCH = os.environ.get("REX_TREE_DIR") or folders.work
+    ENV.update(TSESSION_DIR=os.environ["TSESSION_DIR"], XDG_RUNTIME_DIR=folders.runtime)
+    main()
 print("ALL OK" if ok else "SOMETHING FAILED")
 sys.exit(0 if ok else 1)

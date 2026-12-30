@@ -5,11 +5,15 @@
 
 use std::{collections::HashMap, path::Path};
 
+use olo_system::process::Id;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Thread {
     pub tid: i32,
+    /// Clock ticks since boot. Older helpers didn't send the start time.
+    #[serde(default)]
+    pub start: u64,
     pub name: String,
     pub state: char,
     /// CPU time so far, in clock ticks (a rate needs two readings).
@@ -255,10 +259,14 @@ fn policy(pid: i32) -> String {
     .into()
 }
 
-/// Everything about `pid` this process may see.
-pub fn read_details(pid: i32) -> Result<Details, String> {
+/// Everything about `process` this one may see.
+pub fn read_details(process: Id) -> Result<Details, String> {
+    let quit = || olo_kit::words::tr("The process has quit.").to_owned();
+    let pid = process.pid;
+    let held = crate::actions::hold(process, &olo_kit::tr!("Process {}", pid)).map_err(|why| why.message)?;
     let dir = Path::new("/proc").join(pid.to_string());
-    let status = read(dir.join("status")).ok_or_else(|| olo_kit::words::tr("The process has quit.").to_owned())?;
+    let status = std::fs::read(dir.join("status")).map_err(|e| e.to_string())?;
+    let status = String::from_utf8_lossy(&status);
     let mut d = Details {
         pid,
         exe: link(dir.join("exe")),
@@ -285,7 +293,8 @@ pub fn read_details(pid: i32) -> Result<Details, String> {
     d.io = read(dir.join("io")).map(|t| t.lines().filter_map(|l| l.split_once(':')).filter_map(|(k, v)| Some((k.trim().to_owned(), v.trim().parse().ok()?))).collect());
     for e in std::fs::read_dir(dir.join("task")).into_iter().flatten().flatten() {
         let Some(tid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-        let stat = read(e.path().join("stat")).unwrap_or_default();
+        let Ok(stat) = std::fs::read(e.path().join("stat")) else { continue };
+        let stat = String::from_utf8_lossy(&stat);
         let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
         let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
         if f.len() < 37 {
@@ -294,6 +303,7 @@ pub fn read_details(pid: i32) -> Result<Details, String> {
         let num = |i: usize| f[i].parse::<u64>().unwrap_or(0);
         d.threads.push(Thread {
             tid,
+            start: num(19),
             name: stat[open + 1..close].to_owned(),
             state: f[0].chars().next().unwrap_or('?'),
             ticks: num(11) + num(12),
@@ -349,7 +359,8 @@ pub fn read_details(pid: i32) -> Result<Details, String> {
             d.namespaces.push((kind.into(), theirs));
         }
     }
-    Ok(d)
+    // (All that was by the number: its own only if it still has it.)
+    if held.has_its_number().map_err(|e| e.to_string())? { Ok(d) } else { Err(quit()) }
 }
 
 #[cfg(test)]
@@ -357,8 +368,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_process_with_a_non_utf8_name_still_has_details() {
+        use std::{
+            io::Read as _,
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("sh").args(["-c", r"printf 'case\377' > /proc/self/comm && printf x && read end"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
+        let id = Id::now(child.id() as i32);
+        let details = read_details(id);
+        child.wait().unwrap();
+        let details = details.unwrap();
+        let thread = details.threads.iter().find(|t| t.tid == id.pid).unwrap();
+        assert_eq!(thread.name, "case\u{fffd}");
+        assert_eq!(Some(thread.start), id.start);
+    }
+
+    #[test]
     fn reads_itself() {
-        let d = read_details(std::process::id() as i32).unwrap();
+        let me = Id::now(std::process::id() as i32);
+        let d = read_details(me).unwrap();
         assert!(d.exe.is_some() && d.cwd.is_some());
         assert!(!d.threads.is_empty());
         assert!(d.files.as_ref().is_some_and(|f| !f.is_empty()));
@@ -373,7 +402,11 @@ mod tests {
             _ => "Normal",
         };
         assert_eq!(d.policy, ours);
-        assert!(read_details(i32::MAX).is_err());
+        // (Another process that had this one's number, and none at all.)
+        assert!(read_details(Id::new(me.pid, me.start.unwrap() + 1)).is_err());
+        assert!(read_details(Id::new(i32::MAX, 1)).is_err());
+        // (Its number alone: which process that was isn't known.)
+        assert!(read_details(Id { pid: me.pid, start: None }).is_err());
     }
 
     #[test]

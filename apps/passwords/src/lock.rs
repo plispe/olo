@@ -211,7 +211,7 @@ impl Lock {
             LockMsg::Finger(fingerprint::Event::Match) => return Some(Proof::Biometric),
             LockMsg::Finger(fingerprint::Event::Ready { swipe }) => self.finger = Finger::Listening(if swipe { "Swipe your finger" } else { "Touch ID or enter your password" }.into()),
             LockMsg::Finger(fingerprint::Event::Retry(s)) => self.finger = Finger::Listening(s),
-            LockMsg::Finger(fingerprint::Event::NoMatch) => self.finger = Finger::Listening(olo_kit::words::tr("Not recognised. Try again").into()),
+            LockMsg::Finger(fingerprint::Event::NoMatch) => self.finger = Finger::Listening(olo_kit::words::tr("Not recognized. Try again").into()),
             LockMsg::Finger(fingerprint::Event::Failed(_)) | LockMsg::NoFinger => {
                 self.stop = None;
                 self.finger = Finger::Off;
@@ -229,6 +229,7 @@ impl Lock {
                 self.error = Some(match e {
                     auth::AuthError::Denied(_) => olo_kit::words::tr("That password isn’t right.").into(),
                     told @ auth::AuthError::Told(..) => told.shown(olo_kit::words::tr("That password isn’t right.")),
+                    auth::AuthError::Asks(question) => olo_kit::tr!("Your password can’t be checked here, because this computer also asks “{}”.", question),
                     other => other.to_string(),
                 });
             }
@@ -246,7 +247,7 @@ impl Lock {
                 self.key_note = Some(olo_kit::tr!("{} Type your password.", why));
             }
             LockMsg::Face(olo_system::face::Look::Match) => return Some(Proof::Biometric),
-            LockMsg::Face(olo_system::face::Look::NotYou) => self.key_note = Some(olo_kit::words::tr("Your face wasn’t recognised. Type your password.").into()),
+            LockMsg::Face(olo_system::face::Look::NotYou) => self.key_note = Some(olo_kit::words::tr("Your face wasn’t recognized. Type your password.").into()),
             LockMsg::Face(_) => {}
         }
         None

@@ -1,6 +1,5 @@
 //! A services request must reach the session even while its main thread
-//! is waiting for the old window server to exit. Programs must reach the
-//! window server when olo-wlproxy can't be started.
+//! is waiting for the old window server to exit.
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -111,18 +110,19 @@ fn server(reader: &mut BufReader<UnixStream>) -> i32 {
     services.iter().find(|s| s.window_server).unwrap().pid
 }
 
-fn with_session(check: impl FnOnce(&mut Session) + Send + 'static) {
-    let no_proxy = |_: &std::path::Path, session: &mut Command| {
-        session.env("OLO_NO_WAYLAND_PROXY", "1");
-    };
-    with_prepared_session(no_proxy, check);
+/// A runtime folder of its own, short enough for the session's sockets.
+fn runtime() -> tempfile::TempDir {
+    test_dir::with_limit("reload-", 107 - "/olo-session-wayland-256.sock".len())
 }
 
-fn with_prepared_session(prepare: impl FnOnce(&std::path::Path, &mut Command), check: impl FnOnce(&mut Session) + Send + 'static) {
-    let dir = test_dir::with_limit("reload-", 107 - "/olo-session-wayland-256.sock".len());
-    let home = dir.path();
+fn with_session(check: impl FnOnce(&mut Session) + Send + 'static) {
+    session_in(runtime().path(), check);
+}
+
+fn session_in(home: &std::path::Path, check: impl FnOnce(&mut Session) + Send + 'static) {
     // Give the real session a stand-in for its sibling olo-app-server.
     // It tells us when reload has sent TERM, then waits for our line.
+    // As app_server does, it writes its handover as it exits.
     let session = home.join("olo-session");
     let exe = env!("CARGO_BIN_EXE_olo-session");
     let preparing = EXECUTABLES.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,12 +130,36 @@ fn with_prepared_session(prepare: impl FnOnce(&std::path::Path, &mut Command), c
         fs::copy(exe, &session).unwrap();
     }
     let server = home.join("olo-app-server");
-    fs::write(&server, "#!/bin/sh\ntrap 'echo stopping; read -r go; exit 0' TERM\necho \"$WAYLAND_DISPLAY $$\"\nread -r end\n").unwrap();
+    // A shell can defer its TERM trap while entering a blocking read. Arm
+    // a wakeup pipe before announcing the PID so even an immediate TERM
+    // stays queued. Also watch stdin so a failed test releases the server.
+    fs::write(
+        &server,
+        r#"#!/usr/bin/python3 -IBS
+import os, select, signal, sys
+from pathlib import Path
+
+display = os.environ["WAYLAND_DISPLAY"]
+note = Path(os.environ["XDG_RUNTIME_DIR"]) / ("olo-handover-" + display)
+reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+signal.set_wakeup_fd(writer)
+signal.signal(signal.SIGTERM, lambda *_: None)
+print(display, os.getpid(), flush=True)
+ready, _, _ = select.select([reader, 0], [], [])
+if reader not in ready or os.read(reader, 1) != bytes([signal.SIGTERM]):
+    sys.exit(1)
+print("stopping", flush=True)
+if sys.stdin.readline() != "go\n":
+    sys.exit(1)
+note.with_suffix(".json").write_text("{}\n")
+note.with_suffix(".secret").write_text("x\n")
+"#,
+    )
+    .unwrap();
     fs::set_permissions(server, fs::Permissions::from_mode(0o700)).unwrap();
     // The priority lookup starts D-Bus workers even if the bus is down.
     let bus = format!("unix:path={}/bus", home.display());
-    let mut command = Command::new(session);
-    command
+    let mut child = Command::new(session)
         .args(["--headless", "1280x800", "--no-shell"])
         .env_clear()
         .env("HOME", home)
@@ -143,10 +167,11 @@ fn with_prepared_session(prepare: impl FnOnce(&std::path::Path, &mut Command), c
         .env("XDG_RUNTIME_DIR", home)
         .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+        .env("OLO_NO_WAYLAND_PROXY", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    prepare(home, &mut command);
-    let mut child = command.spawn().unwrap();
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     drop(preparing);
     let pid = child.id() as i32;
     let gate = child.stdin.take().unwrap();
@@ -189,47 +214,30 @@ fn services_during_reload_report_the_replacement_server() {
     });
 }
 
-/// The window server listens on the socket programs connect to.
-fn assert_public_socket(s: &Session) {
-    let environ = fs::read(format!("/proc/{}/environ", s.server)).unwrap();
-    let fd = environ.split(|b| *b == 0).find_map(|v| v.strip_prefix(b"OLO_WAYLAND_FD=")).expect("a Wayland socket");
-    let link = fs::read_link(format!("/proc/{}/fd/{}", s.server, std::str::from_utf8(fd).unwrap())).unwrap();
-    let inode = link.to_str().unwrap().trim_start_matches("socket:[").trim_end_matches(']');
-    let sockets = fs::read_to_string("/proc/net/unix").unwrap();
-    let path = sockets.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|l| l.get(6) == Some(&inode)).and_then(|l| l.get(7).copied());
-    assert_eq!(path, s.home.join(&s.display).to_str(), "programs connecting to the session wait forever");
-}
-
+/// Olo Rescue, caffeine and the like go on over a reload, and an upgrade's.
+/// The next session on the same display number starts without them.
 #[test]
-fn a_missing_proxy_leaves_the_public_socket_to_the_window_server() {
-    // PATH: never an installed olo-wlproxy.
-    let missing = |home: &std::path::Path, session: &mut Command| {
-        session.env("PATH", home);
-    };
-    with_prepared_session(missing, |s| assert_public_socket(s));
-}
-
-#[test]
-fn a_proxy_that_cannot_be_started_again_gives_the_public_socket_to_a_new_server() {
-    let proxy = |home: &std::path::Path, session: &mut Command| {
-        let program = home.join("olo-wlproxy");
-        fs::write(&program, "#!/bin/sh\necho $$ > \"$HOME/pid\"\nexec /usr/bin/sleep 120\n").unwrap();
-        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
-        session.env("PATH", home);
-    };
-    with_prepared_session(proxy, |s| {
-        let pid = loop {
-            if let Some(pid) = fs::read_to_string(s.home.join("pid")).ok().and_then(|p| p.trim_end().parse::<i32>().ok()) {
-                break pid;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        fs::remove_file(s.home.join("olo-wlproxy")).unwrap();
-        // SAFETY: the stand-in proxy, which the session has not reaped.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+fn a_handover_reaches_the_next_server_but_never_the_next_session() {
+    let runtime = runtime();
+    let notes = ["json", "secret"].map(|end| runtime.path().join(format!("olo-handover-wayland-1.{end}")));
+    let left = |notes: &[std::path::PathBuf; 2]| notes.each_ref().map(|note| note.exists());
+    for note in &notes {
+        fs::write(note, "{}").unwrap();
+    }
+    let handed = notes.clone();
+    session_in(runtime.path(), move |s| {
+        assert_eq!(s.display, "wayland-1");
+        assert_eq!(left(&handed), [false; 2], "a new session was handed the last one's state");
+        s.signal(libc::SIGHUP);
         s.replacement();
-        assert_public_socket(s);
+        assert_eq!(left(&handed), [true; 2], "a reload lost what was handed over");
+        s.install(LISTENER, 0o700);
+        s.signal(libc::SIGHUP);
+        assert_eq!(s.line(), "replacing");
+        s.resume();
+        assert_eq!(left(&handed), [true; 2], "an upgrade lost what was handed over");
     });
+    assert_eq!(left(&notes), [false; 2], "the session left its state for the next one");
 }
 
 const LISTENER: &str = "olo-session/services-listener/1";

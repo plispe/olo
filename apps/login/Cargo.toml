@@ -9,6 +9,12 @@ license.workspace = true
 name = "olo-login"
 path = "src/main.rs"
 
+# A PAM module the tests load (`tests/remote.rs`), built with them.
+[[example]]
+name = "pam_asks"
+path = "../../tools/dev/pam_asks.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 libc = "0.2"
 olo-crash.workspace = true
@@ -22,3 +28,4 @@ libc = "0.2"
 olo-protocol.workspace = true
 # (Waits for a file the daemon or a session writes, as the kernel says.)
 olo-watch.workspace = true
+tempfile = "3"

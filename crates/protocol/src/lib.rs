@@ -29,6 +29,7 @@ pub mod deskbar;
 pub mod diskbackup;
 pub mod doctor;
 pub mod glance;
+pub mod keyboard_capture;
 pub mod keyboards;
 pub mod launch;
 pub mod letters;
@@ -41,12 +42,14 @@ pub mod phone;
 pub mod pool;
 pub mod power_button;
 pub mod power_mode;
+pub mod program;
 pub mod recording;
 pub mod remote_desktop;
 pub mod rescue;
 mod runtime;
 pub mod screen_fill;
 pub mod services;
+pub mod settings_edit;
 pub mod sharing;
 pub mod shortcuts;
 pub mod sound;
@@ -58,8 +61,8 @@ pub use notifications::{AppNotifications, CardSize, HistoryView, NoteApp, NoteLo
 pub use runtime::dir as runtime_dir;
 pub use sharing::SharingState;
 pub use shortcuts::{
-    AppPin, AppWorkspace, AutoTiling, Chord, CommandKey, Dir, KeyboardProfile, Keys, LAYOUT_PRESETS, LayoutChoice, MAX_MAINS, MainCountChoice, MainPlaceChoice, ModeChoice, NewWindowPlace, NewWindows,
-    Pin, Platform, Shortcut, ShortcutSettings, TILING_VERSION, Tile, TilingLayout, TilingSettings, WindowingMode,
+    AppOpacity, AppPin, AppWorkspace, AutoTiling, Chord, CommandKey, Dir, KeyboardProfile, Keys, LAYOUT_PRESETS, LayoutChoice, MAX_MAINS, MIN_OPACITY, MainCountChoice, MainPlaceChoice, ModeChoice,
+    NewWindowPlace, NewWindows, Pin, Platform, Shortcut, ShortcutSettings, TILING_VERSION, Tile, TilingLayout, TilingSettings, WindowingMode,
 };
 
 pub const SOCKET_ENV: &str = "OLO_SOCKET";
@@ -165,6 +168,10 @@ pub enum Request {
         keys: Vec<(String, String)>,
     },
     ListWindows,
+    /// Check Preferences ▸ Experimental and reserve an OTalk launch on
+    /// this connection. Hold it until the window loop exits. This covers
+    /// the gap before a slow launch has a window to show.
+    BeginOtalkLaunch,
     /// A resident app joins the roster for the life of this connection.
     /// Deskbar’s Background Applications widget can list it when it has
     /// no windows. `app_id` is its id (`olo.mail`). The connection takes
@@ -297,6 +304,22 @@ pub enum Request {
     ChooseTabs {
         choice: TabChoice,
     },
+    /// Who asked for the keyboard ([`keyboard_capture`]), and how it is
+    /// with each: [`Reply::KeyboardCapture`].
+    KeyboardCapture,
+    /// End keyboard capture for every program that has it, until the
+    /// person allows it again (Olo Rescue's End Keyboard Capture). The
+    /// answer lists the programs as they are then.
+    ReleaseKeyboardCapture,
+    /// Private to the window menu, as [`Request::TabMenu`]: whether window
+    /// `id` has a Keyboard Capture item. It has one when its program asked
+    /// for the keyboard since it started.
+    KeyboardCaptureMenu {
+        id: WindowId,
+    },
+    /// The person chose that item: what [`Request::KeyboardCaptureMenu`]
+    /// offered on this connection, the other way around. It is spent then.
+    ChooseKeyboardCapture,
     /// The windows being shared now (olo-portal's window shares): each
     /// ringed on screen while it is, so the person knows (none: none).
     SharedWindows {
@@ -419,6 +442,9 @@ pub enum Request {
     /// (`commands.json`), so their programs and arguments never reach
     /// the apps that read settings.
     Commands,
+    /// Backup restored `commands.json`. Read it again without saving an
+    /// edit. A missing or unreadable list leaves the current shortcuts active.
+    ReloadCommands,
     /// Replace the person's command shortcuts with `commands` (an empty
     /// list clears them) and save them. `SetSettings` never changes them.
     SetCommands {
@@ -487,6 +513,12 @@ pub enum Request {
     SetSettings {
         settings: Settings,
     },
+    /// Apply only the settings this client changed. An intervening
+    /// change to the same field refuses the edit.
+    EditSettings {
+        before: Box<Settings>,
+        settings: Box<Settings>,
+    },
     /// Save a PNG of one screen (`output`, or the one the pointer is on)
     /// or of one window, answering once the file is complete.
     Screenshot {
@@ -507,6 +539,23 @@ pub enum Request {
         /// Headless only: what the screen itself holds, as the display
         /// would be sent it (in its colours: P3's numbers, PQ in HDR),
         /// not the sRGB picture a screenshot is.
+        #[serde(default)]
+        as_shown: bool,
+    },
+    /// Like `Screenshot`, for a Unix path that cannot be sent as UTF-8.
+    /// Use `Screenshot` for text paths so earlier servers can still read them.
+    ScreenshotBytes {
+        path: Vec<u8>,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        window: Option<WindowId>,
+        #[serde(default = "yes")]
+        border: bool,
+        #[serde(default)]
+        pointer: bool,
+        #[serde(default)]
+        format: ImageFormat,
         #[serde(default)]
         as_shown: bool,
     },
@@ -554,6 +603,11 @@ pub enum Request {
     /// Change only which Chrome the launcher starts.
     SetChromeChoice {
         use_installed: bool,
+    },
+    /// Save only Browser's engine choice. Browser waits for `Reply::Ok`
+    /// before starting the selected engine.
+    SetBrowserEngine {
+        engine: browser::Engine,
     },
     /// Keep the machine awake (no display sleep, system sleep, screen
     /// saver or lock) until turned off, or for `minutes`. With `lid`,
@@ -889,21 +943,18 @@ pub enum Request {
     Synthetic {
         events: Vec<SyntheticEvent>,
     },
-    /// What this connection presses from here on ([`Request::Synthetic`]:
-    /// a key, a keysym, a button; not a finger on a touch screen) is
-    /// its own: when the connection ends, whatever of it is still down
-    /// is let go. No more than 256 at once: one more is refused, not
-    /// pressed. What was down already by a hand that owns nothing is
-    /// not its own; what another owner had and it pressed is. For
-    /// whoever holds input for as long as it lives (a viewer that has
-    /// taken control of a screen, the helper that carries a person's keys
-    /// to a host's screen): killed with a key down, it left the key down
-    /// for good, with nobody to let it go. Not the rule for every
-    /// connection: a tool that presses in one connection and lets go in
-    /// the next (`tsession down … up`, a drag in steps) keeps what it
-    /// holds. An app_server that doesn't know this answers with an
-    /// error, and things are as they were.
+    /// Track the synthetic keys, buttons and gestures this connection
+    /// presses from now on. When the controller disconnects, app_server
+    /// releases what it still owns and cancels pending taps. A second
+    /// controller can take over a key or button. A controller cannot
+    /// take ownership of a key or button already held by hand. The
+    /// connection can hold up to 256 inputs at once. An ordinary tool
+    /// can still press on one connection and release on another.
     OwnInput,
+    /// End this connection's `OwnInput` and acknowledge the releases
+    /// before another controller can take over the screen. Only an
+    /// older server that rejects this request needs explicit releases.
+    ReleaseInput,
     /// A program may control the computer (olo-portal only: its
     /// RemoteDesktop portal, once the person has said yes): the next
     /// libei connection olo-portal makes to app_server's EIS socket
@@ -1196,6 +1247,14 @@ pub enum Reply {
     Ok,
     TabMenu {
         menu: TabMenu,
+    },
+    /// [`Request::KeyboardCapture`] and [`Request::ReleaseKeyboardCapture`].
+    KeyboardCapture {
+        apps: Vec<keyboard_capture::App>,
+    },
+    /// [`Request::KeyboardCaptureMenu`]: None, no such item.
+    KeyboardCaptureMenu {
+        menu: Option<keyboard_capture::Menu>,
     },
     ScreenFillStarted {
         guard: String,
@@ -1635,6 +1694,12 @@ pub enum EventKind {
     /// from before it, subscribed to all, never meets it. Subscribing
     /// sends the act under way at once, if there is one.
     SessionEnding,
+    /// [`Event::KeyboardCapture`]: only by name (Olo Rescue's), so a
+    /// program from before it, subscribed to all, never meets it.
+    /// Subscribing sends how it is at once. An app_server from before it
+    /// refuses a subscription that names it, so it is asked for on a
+    /// connection of its own.
+    KeyboardCapture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1676,7 +1741,8 @@ pub enum Event {
     },
     /// The key pressed after [`Request::RecordShortcut`], as a [`Chord`]
     /// ("Shift+Cmd+Left"); "" for Backspace or Delete alone (no keys);
-    /// None if it was cancelled (Escape alone, or nothing for a while).
+    /// None if it was cancelled (Escape alone, nothing for a while, or the
+    /// screen locked).
     ShortcutRecorded {
         keys: Option<String>,
     },
@@ -1754,6 +1820,10 @@ pub enum Event {
     /// Where the act of [`Request::EndSession`] is now.
     SessionEnding {
         act: SessionEnding,
+    },
+    /// Who asked for the keyboard, or how it is with one of them, changed.
+    KeyboardCapture {
+        apps: Vec<keyboard_capture::App>,
     },
 }
 
@@ -1851,6 +1921,7 @@ impl Event {
             Event::UsableAreasChanged { .. } => EventKind::UsableAreas,
             Event::AppsChanged { .. } => EventKind::Apps,
             Event::SessionEnding { .. } => EventKind::SessionEnding,
+            Event::KeyboardCapture { .. } => EventKind::KeyboardCapture,
             Event::KeyGrab { .. } | Event::QuitRequested => return None,
         })
     }
@@ -2052,6 +2123,10 @@ pub struct WindowInfo {
     /// Where what the app draws is (inside the tab and border), likewise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Frame>,
+    /// The application's whole Wayland surface when it extends beyond
+    /// the window geometry. GTK 3 includes its shadow in AT-SPI positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_frame: Option<Frame>,
     /// The smallest its frame can be (its app's least size, with the tab
     /// and border): a group is no smaller than its biggest member's.
     /// Likewise only while it is on screen.
@@ -2165,6 +2240,10 @@ pub struct UsableArea {
     /// column below or above a corner Deskbar. Older servers omit it.
     #[serde(default)]
     pub free: Option<Frame>,
+    /// Where Bottom surfaces take clicks above the desktop, in desktop
+    /// coordinates. Full-display surfaces leave the icon layout alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktop_exclusions: Vec<Frame>,
 }
 
 /// Whether auto-tiling is on for a display (its connector).
@@ -2276,9 +2355,15 @@ pub struct OutputInfo {
     pub current_mode: Option<Mode>,
     pub scale: f64,
     pub position: (i32, i32),
-    /// Clockwise rotation in degrees: 0, 90, 180 or 270.
+    /// Rotation chosen in Preferences, in clockwise degrees.
     #[serde(default)]
     pub rotation: u16,
+    /// Rotation on screen now, including a turn from the accelerometer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_rotation: Option<u16>,
+    /// The rectangle app_server gives this display in the desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_bounds: Option<Frame>,
     /// The main display: the desktop lives here.
     #[serde(default)]
     pub main: bool,
@@ -2396,6 +2481,23 @@ pub fn workspace_name(display: Option<i32>, index: u32) -> String {
 }
 
 impl OutputInfo {
+    /// Size of a captured picture, in pixels, with the display turned.
+    pub fn pixel_size(&self) -> (u32, u32) {
+        let Some(mode) = &self.current_mode else { return (0, 0) };
+        let (w, h) = (mode.width.max(0) as u32, mode.height.max(0) as u32);
+        if self.effective_rotation.unwrap_or(self.rotation) % 180 == 90 { (h, w) } else { (w, h) }
+    }
+
+    /// Where windows fit, in logical pixels. Older servers sent only
+    /// the mode, scale, position and configured rotation.
+    pub fn desktop_frame(&self) -> Frame {
+        self.logical_bounds.unwrap_or_else(|| {
+            let (w, h) = self.pixel_size();
+            let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+            Frame { x: self.position.0, y: self.position.1, width: (f64::from(w) / scale).ceil() as i32, height: (f64::from(h) / scale).ceil() as i32 }
+        })
+    }
+
     /// Part of the desktop, with windows of its own. Mirrors and displays
     /// switched off have none.
     pub fn in_desktop(&self) -> bool {
@@ -2528,6 +2630,7 @@ pub struct Settings {
     pub wallpaper: Option<String>,
     pub focus_follows_mouse: bool,
     pub touchpad: TouchpadSettings,
+    #[serde(default = "KeyboardSettings::deserialized_omitted", deserialize_with = "KeyboardSettings::read_with_profiles")]
     pub keyboard: KeyboardSettings,
     pub mouse_speed: f64,
     /// How far a mouse wheel's notch scrolls, 1.0 as Olo's apps scroll a
@@ -2566,6 +2669,7 @@ pub struct Settings {
     /// is taken for the one once ([`Settings::migrate`]); five chosen
     /// after that stays.
     pub unread_dot_fade_read: bool,
+    #[serde(default = "Appearance::omitted")]
     pub appearance: Appearance,
     /// The language Olo's own words are in ("de", "pt-BR": one of
     /// `olo_kit_base::words::LANGUAGES`; empty: English). Every running
@@ -2600,6 +2704,10 @@ pub struct Settings {
     /// client omits the choice when it saves an unrelated setting.
     #[serde(default)]
     pub check_for_system_updates: Option<bool>,
+    /// Preferences ▸ Experimental. A client built before this switch
+    /// omits it when saving unrelated settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otalk_enabled: Option<bool>,
     /// Camera's settings (Preferences ▸ Camera). An older client omits
     /// them when it saves an unrelated setting.
     #[serde(default)]
@@ -2614,6 +2722,14 @@ pub struct Settings {
     pub screen_recording: ScreenRecordingSettings,
     /// Video played (Viewer ▸ View ▸ Decode With).
     pub video: VideoSettings,
+    /// Bluetooth headphones are told whether music plays, and their play
+    /// and pause reach the player, so that headphones with a wear sensor
+    /// pause it when taken off and play it again when put back on
+    /// (Preferences ▸ Bluetooth; `olo_system::media::Remote::headphones`).
+    /// On unless turned off. An older client omits it when it saves an
+    /// unrelated setting, and app_server keeps the one it has.
+    #[serde(default)]
+    pub headphones_pause: Option<bool>,
     /// Olo's start-up sound as a session starts (Preferences ▸ Sound).
     pub startup_sound: bool,
     /// Which start-up sound.
@@ -2757,6 +2873,7 @@ pub const AI_EFFORTS: &[(&str, &str)] = &[("low", "Low"), ("medium", "Medium"), 
 pub struct SecuritySettings {
     #[serde(default = "PasswordsSecurity::deserialized_omitted")]
     pub passwords: PasswordsSecurity,
+    #[serde(default = "SecurityKeySettings::deserialized_omitted")]
     pub keys: SecurityKeySettings,
     /// Some(true) pauses automatic locking. Only an older peer omits
     /// the field. An explicit false restores the saved lock settings.
@@ -2772,7 +2889,7 @@ impl Default for SecuritySettings {
 
 impl SecuritySettings {
     fn deserialized_omitted() -> Self {
-        Self { passwords: PasswordsSecurity::deserialized_omitted(), never_lock_by_itself: None, ..Self::default() }
+        Self { passwords: PasswordsSecurity::deserialized_omitted(), keys: SecurityKeySettings::deserialized_omitted(), never_lock_by_itself: None }
     }
 
     pub fn automatic_locking(&self) -> bool {
@@ -2783,16 +2900,83 @@ impl SecuritySettings {
 /// Security keys (a YubiKey): set up in Preferences ▸ Security, a touch
 /// of one standing for the account password (`olo_fido`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(from = "SecurityKeyWire")]
 pub struct SecurityKeySettings {
-    /// A key's touches type its one-time code only when three come in a
-    /// row: one alone, with nothing waiting for the key, types nothing.
+    /// How many touches in a row type what the key holds, as an Olo from
+    /// before `touches` reads it: three, or none ever.
     pub three_touches_type: bool,
+    /// How many touches in a row type what the key holds: 1 to
+    /// [`MAX_TOUCHES`], or 0 for never. Fewer, with nothing waiting for
+    /// the key, type nothing. Only an older peer omits the field:
+    /// `three_touches_type` says it then (see [`Self::touches`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touches: Option<u8>,
+    /// Set to `true` only when incoming JSON omitted `three_touches_type`.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub three_touches_type_omitted: OmittedFlag,
 }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SecurityKeyWire {
+    three_touches_type: Option<bool>,
+    touches: Option<u8>,
+}
+
+impl From<SecurityKeyWire> for SecurityKeySettings {
+    fn from(w: SecurityKeyWire) -> Self {
+        SecurityKeySettings { three_touches_type: w.three_touches_type.unwrap_or(true), touches: w.touches, three_touches_type_omitted: OmittedFlag(w.three_touches_type.is_none()) }
+    }
+}
+
+/// The most touches in a row that can be asked of a security key, and as
+/// many as are unless fewer are chosen.
+pub const MAX_TOUCHES: u8 = 3;
 
 impl Default for SecurityKeySettings {
     fn default() -> Self {
-        SecurityKeySettings { three_touches_type: true }
+        SecurityKeySettings { three_touches_type: true, touches: Some(MAX_TOUCHES), three_touches_type_omitted: OmittedFlag(false) }
+    }
+}
+
+impl SecurityKeySettings {
+    fn deserialized_omitted() -> Self {
+        SecurityKeyWire::default().into()
+    }
+
+    /// How many touches in a row type what the key holds. 0: never.
+    pub fn touches(&self) -> u8 {
+        self.touches.unwrap_or(if self.three_touches_type { MAX_TOUCHES } else { 0 }).min(MAX_TOUCHES)
+    }
+
+    pub fn set_touches(&mut self, touches: u8) {
+        let touches = touches.min(MAX_TOUCHES);
+        *self = SecurityKeySettings { three_touches_type: touches > 0, touches: Some(touches), ..Self::default() };
+    }
+
+    /// Settings from a client built before `touches`: the number stays as
+    /// chosen, unless the client turned typing on or off.
+    pub fn keep_touches(&mut self, current: &Self) {
+        let kept = self.touches_omitted() || self.touches.is_none() && self.three_touches_type == (current.touches() > 0);
+        self.set_touches(if kept { current.touches() } else { self.touches() });
+    }
+
+    /// Whether these say nothing of when a touch types: they are from before
+    /// there was a choice, or from a client that left it out.
+    pub fn touches_omitted(&self) -> bool {
+        self.touches.is_none() && self.three_touches_type_omitted.0
+    }
+
+    /// Settings kept from before `touches` (a backup's, or as they were when
+    /// a window opened), to be put back as they were: three touches or
+    /// never, whichever they say. Where they say neither, `current`'s
+    /// number stays, and where that isn't known, they still say neither.
+    pub fn put_back_touches(&mut self, current: Option<&Self>) {
+        let said = (!self.touches_omitted()).then(|| self.touches());
+        if let Some(touches) = said.or(current.map(Self::touches)) {
+            self.set_touches(touches);
+        }
     }
 }
 
@@ -3143,6 +3327,12 @@ pub const UNREAD_DOT_FADE_SECONDS: u32 = 1;
 const UNREAD_DOT_FADE_SECONDS_AT_FIRST: u32 = 5;
 
 impl Settings {
+    /// A new desktop and a desktop upgraded from before the switch
+    /// both start with OTalk off.
+    pub fn otalk_enabled(&self) -> bool {
+        self.otalk_enabled == Some(true)
+    }
+
     /// How long a red dot takes to fade out once what it marks has been
     /// looked at: nothing where it doesn't fade.
     pub fn unread_dot_fade(&self) -> std::time::Duration {
@@ -3152,6 +3342,12 @@ impl Settings {
     /// The hot corners' actions (none set in settings from before them).
     pub fn hot_corners(&self) -> HotCorners {
         self.hot_corners.clone().unwrap_or_default()
+    }
+
+    /// Whether Bluetooth headphones pause and play music
+    /// (`headphones_pause`).
+    pub fn headphones_pause(&self) -> bool {
+        self.headphones_pause.unwrap_or(true)
     }
 
     /// Older clients know only the screen saver's two corners. When
@@ -3380,7 +3576,7 @@ pub struct RexHost {
 /// What the sessions of a host may do on this computer: each is asked
 /// by a program on that host (through Olo's bridge there), and done
 /// here only if granted. Nothing is granted to a host until the person
-/// grants it; this computer's own sessions have all of it.
+/// grants it. This computer's sessions have a separate set of defaults.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RexGrants {
@@ -3396,6 +3592,9 @@ pub struct RexGrants {
     pub passwords: bool,
     /// Read and set this computer's clipboard.
     pub clipboard: bool,
+    /// Allow a program on this host to operate the Rex client UI.
+    /// Even local sessions need an explicit grant.
+    pub ui_remote_control: bool,
     /// Sign in from that host with the SSH keys in Passwords (its agent,
     /// forwarded to the host's terminals), each host with the person's
     /// leave as Passwords asks it. Not this computer's own sessions':
@@ -3410,16 +3609,16 @@ pub struct RexGrants {
 }
 
 impl RexGrants {
-    /// Everything: what this computer's own sessions have.
+    /// The initial permissions for sessions on this computer.
     pub const fn all() -> Self {
         // (Not `ssh_keys`: it is a host's alone, and counted here it made
         // this computer's own permissions differ from their defaults.)
-        RexGrants { open_links: true, forward_ports: true, agent_screens: true, passwords: true, clipboard: true, ssh_keys: false, send_files: true, run_commands: true }
+        RexGrants { open_links: true, forward_ports: true, agent_screens: true, passwords: true, clipboard: true, ui_remote_control: false, ssh_keys: false, send_files: true, run_commands: true }
     }
 
     /// Whether anything is granted.
     pub fn any(&self) -> bool {
-        self.open_links || self.forward_ports || self.agent_screens || self.passwords || self.clipboard || self.ssh_keys || self.send_files || self.run_commands
+        self.open_links || self.forward_ports || self.agent_screens || self.passwords || self.clipboard || self.ui_remote_control || self.ssh_keys || self.send_files || self.run_commands
     }
 }
 
@@ -3652,6 +3851,7 @@ pub enum TermFontWeight {
 pub struct TerminalSettings {
     /// Where New Worktree… makes a repository's worktrees:
     /// `<this>/<repository>/<worktree>` (`~` for the home folder).
+    #[serde(deserialize_with = "TerminalSettings::read_worktrees")]
     pub worktrees: String,
     /// Claude Code and Codex in a tab of a group are told the group's
     /// name and the repositories its tabs are in (Terminal's
@@ -3690,6 +3890,13 @@ pub struct TerminalSettings {
 }
 
 impl TerminalSettings {
+    // Older Preferences saved an empty field verbatim while showing
+    // ~/worktrees. Use that folder for saved settings and live updates.
+    fn read_worktrees<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+        let folder = String::deserialize(input)?;
+        Ok(if folder.is_empty() { Self::default().worktrees } else { folder })
+    }
+
     fn deserialized_omitted() -> Self {
         Self { tint_chosen_tab: None, ..Self::default() }
     }
@@ -3811,9 +4018,15 @@ pub struct ScreenSaverSettings {
     pub module: String,
     /// Minutes of idleness before it starts.
     pub run_minutes: u32,
-    /// Lock the screen once idle this long (while the saver runs).
+    /// Lock the screen once the saver has run for `lock_delay`.
     pub lock: bool,
+    /// For an older Olo, which counts this from the last input, as it does
+    /// `run_minutes`: the saver's start and `lock_delay`, in whole minutes.
     pub lock_minutes: u32,
+    /// Seconds from the saver's start to the password lock. Only settings
+    /// from before it, or an older client, omit it: read `lock_delay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_delay_seconds: Option<u32>,
     /// Pointer in this corner: start now.
     pub fade_now: Option<Corner>,
     /// Pointer in this corner: never start.
@@ -3832,11 +4045,53 @@ impl ScreenSaverSettings {
         options.insert("clock".into(), self.show_time.to_string());
         options
     }
+
+    /// Seconds from the saver's start to the password lock. In settings
+    /// from before it was kept, it is what `lock_minutes` left after
+    /// `run_minutes`.
+    pub fn lock_delay(&self) -> u32 {
+        self.lock_delay_seconds.unwrap_or_else(|| self.lock_minutes.saturating_sub(self.run_minutes).saturating_mul(60))
+    }
+
+    /// Lock this many seconds after the saver starts. An older Olo locks
+    /// at the next whole minute.
+    pub fn set_lock_delay(&mut self, seconds: u32) {
+        self.lock_delay_seconds = Some(seconds);
+        self.lock_minutes = self.run_minutes.saturating_add(seconds.div_ceil(60));
+    }
+
+    /// Start after this many minutes. The lock keeps its delay from then.
+    pub fn set_run_minutes(&mut self, minutes: u32) {
+        let delay = self.lock_delay();
+        self.run_minutes = minutes;
+        self.set_lock_delay(delay);
+    }
+
+    /// Settings from a client that may be older than `lock_delay_seconds`:
+    /// the delay in `current` stays unless the client changed a time.
+    pub fn keep_lock_delay(&mut self, current: &Self) {
+        let times = |s: &Self| (s.run_minutes, s.lock_minutes);
+        if self.lock_delay_seconds.is_none() && times(self) == times(current) {
+            self.lock_delay_seconds = current.lock_delay_seconds;
+        }
+        self.set_lock_delay(self.lock_delay());
+    }
 }
 
 impl Default for ScreenSaverSettings {
     fn default() -> Self {
-        ScreenSaverSettings { enabled: true, module: "Night Shift".into(), run_minutes: 5, lock: false, lock_minutes: 5, fade_now: None, never_fade: None, show_time: false, options: Default::default() }
+        ScreenSaverSettings {
+            enabled: true,
+            module: "Night Shift".into(),
+            run_minutes: 5,
+            lock: false,
+            lock_minutes: 5,
+            lock_delay_seconds: Some(0),
+            fade_now: None,
+            never_fade: None,
+            show_time: false,
+            options: Default::default(),
+        }
     }
 }
 
@@ -4321,6 +4576,9 @@ pub struct Appearance {
     /// never written.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub colors: String,
+    /// Skip automatic movement. An older client leaves this out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce_motion: Option<bool>,
     /// A new window glows for a moment, to draw the eye to it.
     pub glow_new_windows: bool,
     /// For how long (seconds).
@@ -4340,6 +4598,15 @@ fn omitted_pointer() -> Option<String> {
 }
 
 impl Appearance {
+    fn omitted() -> Self {
+        Self { reduce_motion: None, ..Self::default() }
+    }
+
+    /// Whether the desktop should place windows and controls without animation.
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion == Some(true)
+    }
+
     /// The cursor theme chosen ([`Self::pointer`]): empty for Olo's own.
     pub fn pointer(&self) -> &str {
         self.pointer.as_deref().unwrap_or_default()
@@ -4461,6 +4728,7 @@ impl Default for Appearance {
             look: olo_theme::looks::DEFAULT.into(),
             custom: BTreeMap::new(),
             colors: String::new(),
+            reduce_motion: Some(false),
             glow_new_windows: false,
             glow_seconds: 5,
             pointer: Some(String::new()),
@@ -4706,6 +4974,12 @@ pub struct KeyboardSettings {
     /// Profiles saved under their own names, and a platform's once changed
     /// ("Mac (Customized)"), to pick again.
     pub profiles: Vec<KeyboardProfile>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub profile_omitted: OmittedFlag,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub profiles_omitted: OmittedFlag,
     /// The keyboards (by name, as `Request::Keyboards` lists them) whose
     /// Alt and Super (Windows) keys change places, left and right: on a
     /// PC keyboard Alt is where a Mac's ⌘ is, so with the Mac profile the
@@ -4983,11 +5257,13 @@ impl Default for Settings {
             chrome: ChromeSettings::default(),
             browser: browser::BrowserSettings::default(),
             check_for_system_updates: Some(true),
+            otalk_enabled: Some(false),
             camera: CameraSettings::default(),
             save_folders: None,
             rex: RexSettings::default(),
             screen_recording: ScreenRecordingSettings::default(),
             video: VideoSettings::default(),
+            headphones_pause: Some(true),
             startup_sound: true,
             startup_chime: StartupChime::default(),
             input_thread: false,
@@ -5119,6 +5395,35 @@ impl ComputerLayout {
 }
 
 impl KeyboardSettings {
+    fn deserialized_omitted() -> Self {
+        Self { profile_omitted: OmittedFlag(true), profiles_omitted: OmittedFlag(true), ..Self::default() }
+    }
+
+    // Older clients can omit either field. An explicit default profile
+    // or empty list resets it. Reject null as before.
+    fn read_with_profiles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+            T::deserialize(d).map(Some)
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default, deserialize_with = "present")]
+            profile: Option<KeyboardProfile>,
+            #[serde(default, deserialize_with = "present")]
+            profiles: Option<Vec<KeyboardProfile>>,
+            #[serde(flatten)]
+            keyboard: KeyboardSettings,
+        }
+        let Wire { profile, profiles, keyboard } = Wire::deserialize(d)?;
+        Ok(Self {
+            profile_omitted: OmittedFlag(profile.is_none()),
+            profiles_omitted: OmittedFlag(profiles.is_none()),
+            profile: profile.unwrap_or(keyboard.profile),
+            profiles: profiles.unwrap_or(keyboard.profiles),
+            ..keyboard
+        })
+    }
+
     /// Whether the layout is the computer's own, not chosen in Olo.
     pub fn layout_from_computer(&self) -> bool {
         self.layout_from_computer.unwrap_or(false)
@@ -5151,8 +5456,15 @@ impl KeyboardSettings {
             }
             self.recorded_on = Some(waiting).filter(|w| !w.is_empty());
         }
-        let mut layouts: Vec<(String, String)> = self.recorded_on.iter().flatten().map(|r| (r.layout.clone(), r.variant.clone())).collect();
-        layouts.dedup();
+        // The first layout named gets first choice of the shortcuts.
+        // Interleaved profiles can name that layout again later.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut layouts = Vec::new();
+        for r in self.recorded_on.iter().flatten() {
+            if seen.insert((&r.layout, &r.variant)) {
+                layouts.push((r.layout.clone(), r.variant.clone()));
+            }
+        }
         let mut named = false;
         for (layout, variant) in layouts {
             if let Some(letters) = letters(&KeyboardSettings { layout: layout.clone(), variant: variant.clone(), ..Default::default() }) {
@@ -5277,6 +5589,8 @@ impl Default for KeyboardSettings {
             repeat_rate_hz: 35,
             profile: KeyboardProfile::default(),
             profiles: Vec::new(),
+            profile_omitted: OmittedFlag(false),
+            profiles_omitted: OmittedFlag(false),
             swap_alt_super: Vec::new(),
             fkeys_first: Vec::new(),
             asus_display_key: None,
@@ -5305,22 +5619,22 @@ impl Settings {
         self.workspace_colors.get(index as usize).or_else(|| self.workspace_colors.first()).copied().unwrap_or([51, 102, 152])
     }
 
-    /// Settings saved before keyboard profiles: their command key, Caps
-    /// Lock, tap and shortcuts become the profile's, a Mac's (named
-    /// "Mac (Customized)" if they aren't as a Mac's come). Done on load
-    /// and on every change given (a backup restored from then). And
-    /// settings from the dots' first day: their five seconds become the
-    /// one the dots come with now, once.
+    /// Move the old command key, Caps Lock, tap and shortcuts into the
+    /// selected profile. A file from before profiles starts with Mac.
+    /// For a live `SetSettings`, app_server keeps the active profile if
+    /// the client omitted it. Also update the original five-second fade
+    /// for unread dots once.
     pub fn migrate(&mut self) {
         if !std::mem::replace(&mut self.unread_dot_fade_read, true) && self.unread_dot_fade_seconds == UNREAD_DOT_FADE_SECONDS_AT_FIRST {
             self.unread_dot_fade_seconds = UNREAD_DOT_FADE_SECONDS;
         }
         let k = &mut self.keyboard;
-        let old = self.shortcuts.take();
+        let old = self.shortcuts.take().filter(|keys| !keys.is_empty());
         if k.command_key.is_none() && k.caps_lock_control.is_none() && k.find_on_command_tap.is_none() && old.is_none() {
             return;
         }
         let p = &mut k.profile;
+        let before = (p.command_key, p.caps_lock_control, p.palette_on_tap);
         if let Some(on) = k.command_key.take() {
             p.command_key = if on { CommandKey::Command } else { CommandKey::Control };
         }
@@ -5329,6 +5643,11 @@ impl Settings {
         }
         if let Some(on) = k.find_on_command_tap.take() {
             p.palette_on_tap = on;
+        }
+        // Saving an unchanged profile would undo an explicit list clear.
+        let same_shortcuts = old.as_ref().is_none_or(|keys| keys.iter().all(|(id, bindings)| p.shortcuts.get(id) == Some(bindings)));
+        if same_shortcuts && before == (p.command_key, p.caps_lock_control, p.palette_on_tap) {
+            return;
         }
         p.shortcuts.extend(old.unwrap_or_default());
         k.profile_changed();
@@ -5350,10 +5669,46 @@ impl KeyboardSettings {
     pub fn profile_changed(&mut self) {
         let was = self.profile.name.clone();
         self.profile.changed();
+        // An older client editing stock Mac could overwrite a saved
+        // "Mac (Customized)" it never saw, including that profile's Hyper key.
+        if self.profiles_omitted.0 && self.profile.name != was && self.profile.name == KeyboardProfile::customized_name(self.profile.platform) {
+            let taken: std::collections::HashSet<_> = self.profiles.iter().map(|p| p.name.as_str()).collect();
+            let base = self.profile.name.clone();
+            let mut n = 2;
+            while taken.contains(self.profile.name.as_str()) {
+                self.profile.name = format!("{base} {n}");
+                n += 1;
+            }
+        }
         self.copied(&was);
         if !Platform::ALL.iter().any(|b| b.name() == self.profile.name) {
             self.save_profile();
         }
+    }
+
+    /// The Hyper key of each profile whose settings said nothing of one,
+    /// as they came from a client older than it: that of the profile of its
+    /// name in `current`. Such a client's change of anything else in the
+    /// settings turned the Hyper key off.
+    pub fn keep_omitted_hyper(&mut self, current: &KeyboardSettings) {
+        for p in std::iter::once(&mut self.profile).chain(&mut self.profiles) {
+            if p.hyper.omitted.0 {
+                p.hyper = current.all_profiles().find(|c| c.name == p.name).map_or_else(Default::default, |c| c.hyper);
+                p.hyper.omitted.0 = false;
+            }
+        }
+    }
+
+    /// Whether [`Self::reset_profile`] would change anything.
+    pub fn profile_resets(&self) -> bool {
+        self.profile != self.profile.as_it_comes()
+    }
+
+    /// The profile in use as its platform's comes, but for its shortcuts:
+    /// All Default Keys has those. Every other saved profile stays as it is.
+    pub fn reset_profile(&mut self) {
+        self.profile = self.profile.as_it_comes();
+        self.profile_changed();
     }
 
     /// Save the profile in use as `name`, over the one that has the name if
@@ -5422,19 +5777,18 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
     if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(left) }
 }
 
-fn open_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+fn open_until(address: &rustix::net::SocketAddrUnix, deadline: Instant) -> io::Result<UnixStream> {
     use rustix::{
         io::Errno,
-        net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+        net::{self, AddressFamily, SocketFlags, SocketType},
     };
 
-    let address = SocketAddrUnix::new(path)?;
     loop {
         let socket = UnixStream::from(net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?);
         // On Linux, the send timeout also limits connect's wait for
         // room in a Unix socket's accept queue.
         socket.set_write_timeout(Some(time_left(deadline)?))?;
-        match net::connect(&socket, &address) {
+        match net::connect(&socket, address) {
             Ok(()) => {
                 time_left(deadline)?;
                 return Ok(socket);
@@ -5448,7 +5802,15 @@ fn open_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
 
 impl UnixDeadlineStream {
     pub fn connect_until(path: &Path, deadline: Instant) -> io::Result<Self> {
-        Ok(Self::from_stream_until(open_until(path, deadline)?, deadline))
+        let address = rustix::net::SocketAddrUnix::new(path)?;
+        Ok(Self::from_stream_until(open_until(&address, deadline)?, deadline))
+    }
+
+    /// Connect to a Linux abstract socket. Pass the name without a leading NUL.
+    #[cfg(target_os = "linux")]
+    pub fn connect_abstract_until(name: &[u8], deadline: Instant) -> io::Result<Self> {
+        let address = rustix::net::SocketAddrUnix::new_abstract_name(name)?;
+        Ok(Self::from_stream_until(open_until(&address, deadline)?, deadline))
     }
 
     /// Read and write an already connected blocking socket within one deadline.
@@ -5582,6 +5944,12 @@ impl Client {
             match self.read()? {
                 // Events can interleave with replies on a subscribed connection.
                 Reply::Event { .. } => continue,
+                Reply::Error { message } if message.starts_with("bad request: unknown variant `edit_settings`,") => {
+                    if let Request::EditSettings { before, settings } = req {
+                        return self.edit_older_server(before, settings);
+                    }
+                    return Err(ClientError::Server(message));
+                }
                 Reply::Error { message } => return Err(ClientError::Server(message)),
                 reply => return Ok(reply),
             }
@@ -5591,6 +5959,9 @@ impl Client {
     pub fn send(&mut self, req: &Request) -> Result<(), ClientError> {
         self.reader.get_ref().check_deadline()?;
         let mut line = serde_json::to_vec(req)?;
+        if matches!(req, Request::EditSettings { .. }) && line.len() > settings_edit::MAX_BYTES {
+            return Err(ClientError::Io(io::Error::new(io::ErrorKind::InvalidInput, "Settings edit too large.")));
+        }
         line.push(b'\n');
         self.reader.get_mut().write_all(&line)?;
         self.reader.get_ref().check_deadline()?;
@@ -5880,6 +6251,23 @@ mod tests {
         }
     }
 
+    /// Clearing the field in older Preferences saved an empty string
+    /// while showing ~/worktrees. Terminal then used its working folder.
+    #[test]
+    fn terminal_uses_the_folder_preferences_showed_when_worktrees_was_empty() {
+        for (file, folder) in [
+            (r#"{"terminal":{"worktrees":""}}"#, "~/worktrees"),
+            (r#"{"terminal":{}}"#, "~/worktrees"),
+            (r#"{"terminal":{"worktrees":"~/Projects/Work trees "}}"#, "~/Projects/Work trees "),
+            (r#"{"terminal":{"worktrees":"/"}}"#, "/"),
+        ] {
+            let settings: Settings = serde_json::from_str(file).unwrap();
+            assert_eq!(settings.terminal.worktrees, folder);
+            let wire = serde_json::to_value(&settings).unwrap();
+            assert_eq!(wire["terminal"]["worktrees"], folder);
+        }
+    }
+
     /// Tracker's columns: a settings file from before the width was
     /// saved has the width Tracker comes with; one that says anything
     /// is held to the least and the most where it is used, and kept as
@@ -5961,6 +6349,75 @@ mod tests {
         assert_eq!(ten.unread_dot_fade_seconds, 10);
     }
 
+    /// Before `lock_delay_seconds`, both of the saver's times counted from
+    /// the last input. The lock comes when it did.
+    #[test]
+    fn the_lock_delay_comes_from_the_two_times_saved_before_it() {
+        let read = |run: u32, lock: u32| serde_json::from_value::<ScreenSaverSettings>(serde_json::json!({ "run_minutes": run, "lock_minutes": lock })).unwrap();
+        for (run, lock, delay) in [(5, 5, 0), (4, 5, 60), (5, 30, 25 * 60), (10, 1, 0)] {
+            let mut saver = read(run, lock);
+            assert_eq!(saver.lock_delay(), delay, "start {run}, lock {lock}");
+            // Another start keeps the delay, and says it to an older Olo.
+            saver.set_run_minutes(20);
+            assert_eq!((saver.lock_delay(), saver.lock_minutes), (delay, 20 + delay / 60));
+        }
+        let mut saver = read(4, 5);
+        saver.set_lock_delay(5);
+        assert_eq!(saver.lock_minutes, 5, "an older Olo locks at the next whole minute");
+        let saved: ScreenSaverSettings = serde_json::from_str(&serde_json::to_string(&saver).unwrap()).unwrap();
+        assert_eq!(saved.lock_delay(), 5);
+    }
+
+    /// An older client sends back settings without the delay: it stays,
+    /// unless the client moved one of the two times it knows.
+    #[test]
+    fn an_older_client_keeps_the_lock_delay_unless_it_changes_a_time() {
+        let mut current = ScreenSaverSettings::default();
+        current.set_lock_delay(5);
+        let sent = |change: &dyn Fn(&mut ScreenSaverSettings)| {
+            let mut sent = ScreenSaverSettings { lock_delay_seconds: None, ..current.clone() };
+            change(&mut sent);
+            sent.keep_lock_delay(&current);
+            (sent.lock_delay(), sent.lock_minutes)
+        };
+        assert_eq!(sent(&|s| s.module = "Lens".into()), (5, 6));
+        assert_eq!(sent(&|s| s.lock_minutes = 15), (10 * 60, 15));
+        assert_eq!(sent(&|s| s.run_minutes = 10), (0, 10));
+        // A client that knows the delay is taken at its word.
+        assert_eq!(sent(&|s| s.lock_delay_seconds = Some(30)), (30, 6));
+    }
+
+    #[test]
+    fn a_shortcut_migration_retries_an_unavailable_layout_on_the_next_load() {
+        let mut keyboard = KeyboardSettings::default();
+        let recorded = |layout: &str, variant: &str, id: &str, keys: &str| Recorded {
+            layout: layout.into(),
+            variant: variant.into(),
+            profile: keyboard.profile.name.clone(),
+            shortcut: id.into(),
+            keys: keys.into(),
+        };
+        let first = recorded("fr", "bepo", "lock", "Cmd+L");
+        let last = recorded("fr", "bepo", "help", "Cmd+H");
+        let tags = vec![first.clone(), recorded("de", "", "read", "Cmd+R"), last.clone(), recorded("fr", "", "edit", "Cmd+E")];
+        for tag in &tags {
+            keyboard.profile.shortcuts.insert(tag.shortcut.clone(), vec![tag.keys.clone()]);
+        }
+        keyboard.recorded_on = Some(tags);
+        // The missing layout becomes available while the other layouts load.
+        // Both shortcuts on it must wait together, in their original order.
+        let available = std::cell::Cell::new(false);
+        assert!(keyboard.from_before_letters(|on| {
+            if on.layout == "de" {
+                available.set(true);
+            }
+            available.get().then(letters::Letters::default)
+        }));
+        assert_eq!(keyboard.recorded_on, Some(vec![first, last]));
+        assert!(keyboard.from_before_letters(|_| Some(letters::Letters::default())));
+        assert!(keyboard.recorded_on.is_none());
+    }
+
     #[test]
     fn settings_before_profiles_become_one() {
         // As saved before: nothing changed but Caps Lock.
@@ -6006,6 +6463,8 @@ mod tests {
             scale: 1.0,
             position: (x, 0),
             rotation: 0,
+            effective_rotation: None,
+            logical_bounds: None,
             main: false,
             mirror_of: mirror.map(Into::into),
             off: false,

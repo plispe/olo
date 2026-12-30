@@ -9,6 +9,7 @@
 use olo_kit::{
     WindowOptions,
     lint::{Lint, assert_clean},
+    words::label_name,
 };
 use olo_protocol::{Mode, OutputInfo, PowerStatus, Settings};
 
@@ -32,6 +33,8 @@ fn outputs() -> Vec<OutputInfo> {
         scale,
         position,
         rotation: 0,
+        effective_rotation: None,
+        logical_bounds: None,
         main,
         mirror_of: None,
         off: false,
@@ -146,6 +149,125 @@ pub(super) fn click(window: &olo_kit::WindowHandle<PanelView>, role: &'static st
     olo_kit::lint::nodes(window)
 }
 
+#[test]
+fn an_agent_screen_has_no_bluetooth_controls_in_either_panel() {
+    if olo_kit::lint::own_program_with("lint::an_agent_screen_has_no_bluetooth_controls_in_either_panel", |child| {
+        child.env("OLO_SCREEN", "private-agent").env("OLO_REAL_SESSION", "1").env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent").env_remove("OLO_BLUETOOTH_DEMO").env_remove("OLO_PHONE_DEMO");
+    })
+    .is_some()
+    {
+        return;
+    }
+    let mut lint = Lint::new();
+    fresh();
+    for panel in [Panel::Bluetooth, Panel::Phone] {
+        let (w, h) = PanelView::design(panel);
+        let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
+        let nodes = lint.tree_after(&options, move |cx| PanelView::new(panel, Settings::default(), cx), |_, _| {});
+        let shows = |text| nodes.iter().any(|n| n.name.as_deref() == Some(text) || n.value.as_deref() == Some(text));
+        assert!(shows(olo_kit::words::tr("Bluetooth isn’t available on this screen.")), "{}", panel.window_title());
+        assert!(!nodes.iter().any(|n| n.role == "CheckBox" && n.name.as_deref() == Some(olo_kit::words::tr("Bluetooth"))));
+        for action in ["Turn On Bluetooth", "Pair", "Connect", "Disconnect", "Search", "Searching…"] {
+            assert!(!shows(olo_kit::words::tr(action)), "{action}");
+        }
+    }
+}
+
+#[test]
+fn open_panels_follow_language_changes_without_losing_the_selected_tab() {
+    use olo_kit::lint::{drawn, nodes, settle};
+    if olo_kit::lint::own_program_with(std::thread::current().name().unwrap(), |child| {
+        child.env("OLO_LANGUAGE", "en");
+    })
+    .is_some()
+    {
+        return;
+    }
+
+    let _lint = Lint::new();
+    fresh();
+    let panel = Panel::HotCorners;
+    let (width, height) = PanelView::design(panel);
+    let options = WindowOptions { fixed: true, ..WindowOptions::new(panel.window_title(), width, height).fits_content() };
+    let corners = olo_kit::open_window(options, move |cx| PanelView::new(panel, Settings::default(), cx));
+    let panel = Panel::Performance;
+    let options = WindowOptions::new(panel.window_title(), 700.0, 700.0).fits_content();
+    let performance = olo_kit::open_window(options, move |cx| PanelView::new(panel, Settings::default(), cx));
+    let panel = Panel::Backgrounds;
+    let (width, height) = PanelView::design(panel);
+    let options = WindowOptions { fixed: true, ..WindowOptions::new(panel.window_title(), width, height).fits_content() };
+    let backgrounds = olo_kit::open_window(options, move |cx| PanelView::new(panel, Settings::default(), cx));
+    settle(&corners);
+    settle(&performance);
+    settle(&backgrounds);
+    click(&performance, "Tab", "Watchdog");
+
+    for language in ["fr", "ja", "nl", "ru", "en"] {
+        olo_kit::words::set(language);
+        for window in [&corners, &performance, &backgrounds] {
+            window.update(|_, cx| cx.invalidate());
+            settle(window);
+        }
+        let (width, title) = drawn(&corners, |cx| (f32::from(cx.viewport_size().width), cx.window_title()));
+        let menus = nodes(&corners).into_iter().filter(|n| n.role == "ComboBox").collect::<Vec<_>>();
+        assert_eq!(menus.len(), 4);
+        assert!(menus.iter().all(|m| !m.offscreen && m.x >= 0.0 && m.x + m.width <= width), "{language}, {width}: {menus:?}");
+        assert_eq!(width, PanelView::design(Panel::HotCorners).0);
+        assert_eq!(title.as_ref(), Panel::HotCorners.window_title());
+        assert_eq!(drawn(&performance, |cx| f32::from(cx.viewport_size().width)), 700.0);
+        assert_eq!(drawn(&performance, |cx| cx.window_title()).as_ref(), Panel::Performance.window_title());
+        assert!(nodes(&performance).iter().any(|n| n.role == "Tab" && n.name.as_deref() == Some(olo_kit::words::tr("Watchdog")) && n.selected == Some(true)));
+        let hint = olo_kit::words::tr("A picture of your own");
+        assert!(drawn(&backgrounds, olo_kit::review::drawn_text).iter().any(|t| t.label == hint), "{language} should show {hint}");
+    }
+    backgrounds.close();
+    corners.close();
+    performance.close();
+}
+
+fn check_translated_panel(language: &str, panel: Panel) {
+    crate::test_language::in_language(language, || {
+        let mut lint = Lint::new();
+        fresh();
+        let (width, height) = PanelView::design(panel);
+        let options = WindowOptions { fixed: true, ..WindowOptions::new(panel.window_title(), width, height).fits_content() };
+        let found = lint.window(&options, move |cx| PanelView::new(panel, Settings::default(), cx));
+        assert_clean(panel.title(), &found);
+    });
+}
+
+#[test]
+fn translated_layout_keeps_all_three_rgb_digits_in_russian() {
+    check_translated_panel("ru", Panel::Backgrounds);
+}
+
+#[test]
+fn the_account_search_hint_follows_the_window_language() {
+    use olo_kit::lint::{drawn, nodes, settle};
+    crate::test_language::in_language("en", || {
+        let _lint = Lint::new();
+        fresh();
+        let panel = Panel::Integrations;
+        let at = panel.section_called("IMAP").unwrap();
+        let (w, h) = panel.design();
+        let window = olo_kit::open_window(WindowOptions::new(panel.window_title(), w, h).fits_content(), move |cx| PanelView::at(panel, at, Settings::default(), cx));
+        for lang in ["en", "nl", "ru", "en"] {
+            olo_kit::words::set(lang);
+            window.update(|_, cx| cx.invalidate());
+            settle(&window);
+            let hint = olo_kit::words::tr("Find an account…");
+            assert!(nodes(&window).iter().any(|n| n.role == "TextInput" && n.name.as_deref() == Some(hint)), "{lang} {hint}");
+            assert!(drawn(&window, olo_kit::review::drawn_text).iter().any(|t| t.label == hint), "{lang} {hint}");
+        }
+        window.close();
+    });
+}
+
+#[test]
+fn translated_layout_shows_the_whole_french_password_manager_tab() {
+    check_translated_panel("fr", Panel::Security);
+}
+
 /// Doctor cut the Russian Performance row while the tree still gave
 /// agents its whole name. Check the room the window gives that row.
 #[test]
@@ -153,15 +275,11 @@ fn translated_sections_fit_beside_the_doctor_page() {
     use olo_kit::widgets::sidebar::{Row, width};
 
     // The language belongs to the process.
-    const CHILD: &str = "OLO_TEST_DOCTOR_SIDEBAR";
-    if std::env::var_os(CHILD).is_none() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "lint::translated_sections_fit_beside_the_doctor_page", "--nocapture"])
-            .env(CHILD, "1")
-            .env("OLO_LANGUAGE", "ru")
-            .output()
-            .unwrap();
-        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&run.stderr));
+    if olo_kit::lint::own_program_with("lint::translated_sections_fit_beside_the_doctor_page", |child| {
+        child.env("OLO_LANGUAGE", "ru");
+    })
+    .is_some()
+    {
         return;
     }
 
@@ -173,7 +291,7 @@ fn translated_sections_fit_beside_the_doctor_page() {
     let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
     let nodes = lint.tree_after(&options, move |cx| PanelView::new(panel, Settings::default(), cx), |_, _| {});
     let row = Row::new("performance", "Performance");
-    let shown = nodes.iter().find(|n| n.role == "ListItem" && n.name.as_deref() == Some(row.label.as_ref())).unwrap();
+    let shown = nodes.iter().find(|n| n.role == "Tab" && n.name.as_deref() == Some(row.label.as_ref())).unwrap();
     let needed = width(&[row]);
     // The drawn row stops one pixel before the sidebar's edge at 1×.
     assert!(shown.width + 1.0 >= needed, "{shown:?} needs {needed} pt with its edge");
@@ -181,6 +299,31 @@ fn translated_sections_fit_beside_the_doctor_page() {
     let least = panel.narrowest().unwrap();
     assert!(least <= w && w <= olo_kit::screen_room_across());
     assert!(least >= needed + Panel::Performance.least_width().unwrap());
+}
+
+#[test]
+fn an_empty_app_rules_table_can_highlight_both_settings_by_their_headings() {
+    let _lint = Lint::new();
+    let mut settings = Settings::default();
+    settings.tiling.floating_apps.clear();
+    settings.tiling.app_workspaces.clear();
+    settings.tiling.app_opacity = Some(Vec::new());
+    crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
+    let panel = Panel::Windows;
+    let (w, h) = panel.design();
+    let window = olo_kit::open_window(WindowOptions::new(panel.window_title(), w, h).fits_content(), move |cx| PanelView::new(panel, settings, cx));
+    click(&window, "Tab", "App Rules");
+    olo_kit::lint::settle(&window);
+    for name in ["Always float", "Open on"] {
+        let shown = olo_kit::words::tr(name);
+        assert!(
+            olo_kit::lint::drawn(&window, move |cx| {
+                olo_kit::agent::tree(cx).nodes.iter().any(|n| n.role == "ColumnHeader" && !n.offscreen && n.name.as_deref() == Some(shown)) && olo_kit::spotlight::show(cx, None, shown)
+            }),
+            "the {name} column is not reachable"
+        );
+    }
+    window.close();
 }
 
 #[test]
@@ -209,7 +352,8 @@ fn the_pointer_menu_keeps_its_theme_while_appearance_reopens() {
     use std::{fs, sync::mpsc};
 
     let mut lint = Lint::new();
-    let icons = std::env::temp_dir().join(format!("olo-pointer-themes-{}", std::process::id()));
+    let scratch = test_dir::new("olo-pointer-themes-");
+    let icons = scratch.path().join("icons");
     fs::create_dir_all(icons.join("studio/cursors")).unwrap();
     fs::write(icons.join("studio/index.theme"), "[Icon Theme]\nName=Studio Pointer\n").unwrap();
     let folder = icons.clone();
@@ -226,7 +370,7 @@ fn the_pointer_menu_keeps_its_theme_while_appearance_reopens() {
         let settings = settings.clone();
         lint.tree_after(&options, move |cx| PanelView::new(panel, settings.clone(), cx), |_, _| {})
             .into_iter()
-            .find(|node| node.role == "ComboBox" && node.name.as_deref() == Some(olo_kit::tr!("Pointer:").trim_end_matches(':')))
+            .find(|node| node.role == "ComboBox" && node.name.as_deref() == Some(label_name(olo_kit::words::tr("Pointer:"))))
             .and_then(|node| node.value)
     };
     assert_eq!(pointer_shown().as_deref(), Some("Studio Pointer"));
@@ -239,7 +383,6 @@ fn the_pointer_menu_keeps_its_theme_while_appearance_reopens() {
     let during_refresh = pointer_shown();
     resume.send(()).unwrap();
     worker.join().unwrap();
-    fs::remove_dir_all(icons).unwrap();
     assert_eq!(during_refresh.as_deref(), Some("Studio Pointer"));
 }
 
@@ -295,7 +438,7 @@ fn ui_lint_security_controls_are_on_their_own_tabs() {
         for (tab, nodes) in lint.trees(&options, move |cx| PanelView::new(panel, Settings::default(), cx)) {
             for node in nodes {
                 if let Some(name) = node.name {
-                    locations.entry(name.trim_end_matches(':').to_owned()).or_default().push((panel, tab.clone().unwrap_or_default()));
+                    locations.entry(label_name(&name).to_owned()).or_default().push((panel, tab.clone().unwrap_or_default()));
                 }
             }
         }
@@ -303,8 +446,6 @@ fn ui_lint_security_controls_are_on_their_own_tabs() {
     for (name, tab) in [
         ("Lock on sleep and follow the settings below", "Screen Lock"),
         ("Never lock by itself", "Screen Lock"),
-        ("Password lock", "Screen Lock"),
-        ("Lock after", "Screen Lock"),
         ("Lock when the displays turn off", "Screen Lock"),
         ("Lock when you walk away", "Screen Lock"),
         ("Lock after idle for", "Password Manager"),
@@ -312,6 +453,10 @@ fn ui_lint_security_controls_are_on_their_own_tabs() {
         ("Copy a code no tab is waiting for", "Codes & Secrets"),
     ] {
         assert_eq!(locations.get(name), Some(&vec![(Panel::Security, tab.to_owned())]), "{name}");
+    }
+    // The saver's password lock is beside its start too.
+    for name in ["Password lock", "Lock after the screen saver starts"] {
+        assert_eq!(locations.get(name), Some(&vec![(Panel::Security, "Screen Lock".to_owned()), (Panel::ScreenSaver, "Fade".to_owned())]), "{name}");
     }
     let links = &locations["Screen Lock…"];
     assert!(links.iter().any(|(panel, _)| *panel == Panel::ScreenSaver));
@@ -332,7 +477,7 @@ fn ui_lint_never_pauses_the_saved_controls_only_on_a_supported_host() {
         settings.screen_saver.enabled = true;
         settings.screen_saver.run_minutes = 5;
         settings.screen_saver.lock = true;
-        settings.screen_saver.lock_minutes = 30;
+        settings.screen_saver.set_lock_delay(30);
         settings.power.lock_when_away_seconds = 60;
         crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
         {
@@ -346,9 +491,9 @@ fn ui_lint_never_pauses_the_saved_controls_only_on_a_supported_host() {
             continue;
         }
         let (_, nodes) = tree.iter().find(|(name, _)| name.as_deref() == Some("Screen Lock")).unwrap();
-        let enabled = |name: &str| nodes.iter().find(|n| n.name.as_deref().is_some_and(|s| s.trim_end_matches(':') == name)).map(|n| n.enabled);
+        let enabled = |name: &str| nodes.iter().find(|n| n.name.as_deref().is_some_and(|s| label_name(s) == name)).map(|n| n.enabled);
         assert_eq!(enabled("Never lock by itself"), Some(policy.is_some()));
-        for name in ["Password lock", "Lock after", "Lock when the displays turn off", "Lock when you walk away"] {
+        for name in ["Password lock", "Lock after the screen saver starts", "Lock when the displays turn off", "Lock when you walk away"] {
             assert_eq!(enabled(name), Some(policy != Some(true)), "{name}");
         }
         for name in ["Power…", "Screen Saver…"] {
@@ -357,8 +502,9 @@ fn ui_lint_never_pauses_the_saved_controls_only_on_a_supported_host() {
     }
 }
 
-/// Screen Lock never shows a lock time earlier than the screen saver's
-/// start, and it shows no battery timeout on a computer without a battery.
+/// Both pages with the saver's password lock show its delay and when it
+/// comes, and Screen Lock shows no battery timeout on a computer without a
+/// battery.
 #[ignore = "live: rendering, headless windows"]
 #[test]
 fn ui_lint_screen_lock_shows_when_the_screen_locks_and_the_displays_turn_off() {
@@ -366,24 +512,32 @@ fn ui_lint_screen_lock_shows_when_the_screen_locks_and_the_displays_turn_off() {
     if olo_kit::words::current().code != "en" {
         return;
     }
-    let panel = Panel::Security;
-    let (w, h) = panel.design();
-    let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
-    for battery in [false, true] {
+    // On battery the displays turn off first, and lock the screen as they do.
+    for (battery, on_battery, total) in [(false, false, "10 minutes and 5 seconds"), (true, false, "10 minutes and 5 seconds"), (true, true, "5 minutes")] {
         let mut settings = Settings::default();
         settings.security.never_lock_by_itself = Some(false);
         settings.screen_saver.enabled = true;
         settings.screen_saver.run_minutes = 10;
         settings.screen_saver.lock = true;
-        settings.screen_saver.lock_minutes = 1;
+        settings.screen_saver.set_lock_delay(5);
         settings.power.display_off_minutes = 20;
         settings.power.battery_display_off_minutes = Some(5);
-        let policy = olo_protocol::power_mode::State { percent: battery.then_some(79), ..Default::default() };
+        let policy = olo_protocol::power_mode::State { percent: battery.then_some(79), on_battery, ..Default::default() };
         crate::set_for_tests(Prefs { settings: Some(settings.clone()), power: Some(PowerStatus { policy, ..Default::default() }), ..fresh_prefs() });
-        let tree = lint.trees(&options, move |cx| PanelView::new(panel, settings.clone(), cx));
-        let (_, nodes) = tree.iter().find(|(name, _)| name.as_deref() == Some("Screen Lock")).unwrap();
-        let lock_after = nodes.iter().find(|n| n.role == "Slider" && n.name.as_deref() == Some("Lock after")).expect("Lock after");
-        assert_eq!(lock_after.value.as_deref(), Some("10 minutes"));
+        let [saver, security] = [(Panel::ScreenSaver, "Fade"), (Panel::Security, "Screen Lock")].map(|(panel, tab)| {
+            let (w, h) = panel.design();
+            let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
+            let settings = settings.clone();
+            let tree = lint.trees(&options, move |cx| PanelView::new(panel, settings.clone(), cx));
+            tree.into_iter().find(|(name, _)| name.as_deref() == Some(tab)).unwrap().1
+        });
+        for nodes in [&saver, &security] {
+            let delay = nodes.iter().find(|n| n.role == "Slider" && n.name.as_deref() == Some("Lock after the screen saver starts")).expect("the delay's slider");
+            assert_eq!(delay.value.as_deref(), Some("5 seconds"));
+            let lines: Vec<_> = nodes.iter().filter_map(|n| n.name.as_deref()).filter(|name| name.starts_with("Locks after")).collect();
+            assert_eq!(lines, [format!("Locks after {total} without use.")], "battery: {battery}, in use: {on_battery}");
+        }
+        let nodes = &security;
         let timeout = if battery { "Display timeout on battery: 5 minutes. Plugged in: 20 minutes." } else { "Display timeout: 20 minutes." };
         let notes: Vec<_> = nodes.iter().filter_map(|n| n.name.as_deref()).filter(|name| name.starts_with("Display timeout")).collect();
         assert_eq!(notes, [timeout], "battery: {battery}");
@@ -408,6 +562,60 @@ fn click_button(window: &olo_kit::WindowHandle<PanelView>, label: &'static str) 
 }
 
 #[test]
+fn experimental_checkbox_can_be_reverted_reset_and_undone() {
+    let _lint = Lint::new();
+    fresh();
+    let panel = Panel::Experimental;
+    let (w, h) = panel.design();
+    let window = olo_kit::open_window(WindowOptions::new(panel.title(), w, h).fits_content(), move |cx| PanelView::new(panel, Settings::default(), cx));
+    let enabled = || crate::prefs().settings.as_ref().unwrap().otalk_enabled();
+    assert!(!enabled());
+    for button in ["Revert", "Defaults"] {
+        click(&window, "CheckBox", "Enable OTalk");
+        assert!(enabled());
+        click(&window, "Button", button);
+        assert!(!enabled());
+    }
+    crate::prefs().undo_redo(false);
+    assert!(enabled());
+    crate::prefs().undo_redo(true);
+    assert!(!enabled());
+    window.close();
+}
+
+#[test]
+fn the_preferences_search_uses_the_current_profiles_key_names() {
+    crate::test_language::in_language("de", || {
+        use olo_protocol::shortcuts::{KeyboardProfile, Platform};
+        for (platform, key) in [(Platform::Beos, "Option"), (Platform::Windows, "Windows"), (Platform::Mac, "⌘")] {
+            olo_kit_base::keys::set(&KeyboardProfile::builtin(platform));
+            let tap = crate::destinations("Befehlspalette", false);
+            let tap = tap.iter().find(|r| r.panel == "keyboard" && r.name.contains("Befehlspalette")).unwrap();
+            assert!(tap.name.contains(key), "{platform:?} shows {}", tap.name);
+            let shift = crate::destinations("Hyper Umschalt", false);
+            let shift = shift.iter().find(|r| r.panel == "keyboard").unwrap();
+            assert_eq!(shift.name.contains('⇧'), platform == Platform::Mac);
+        }
+    });
+}
+
+#[test]
+fn experimental_is_searchable_before_otalk_is_enabled() {
+    let panel = "experimental";
+    for enabled in [false, true] {
+        let results = crate::destinations("Experimental", enabled);
+        assert!(results.iter().any(|item| item.panel == panel && item.setting.is_none()));
+        let otalk = crate::destinations("otalk", enabled);
+        assert_eq!(otalk.len(), usize::from(enabled));
+        if enabled {
+            assert_eq!(otalk[0].panel, panel);
+            let setting = otalk[0].setting.unwrap();
+            assert_eq!((setting.name, setting.tab, setting.group, setting.role), ("Enable OTalk", "", "", "CheckBox"));
+        }
+    }
+}
+
+#[test]
 fn preferences_home_lists_every_panel_and_finds_settings_in_both_tabs() {
     let mut lint = Lint::new();
     fresh();
@@ -421,10 +629,48 @@ fn preferences_home_lists_every_panel_and_finds_settings_in_both_tabs() {
             assert_eq!(buttons.iter().filter(|s| **s == name).count(), 1, "{panel:?}: {buttons:?}");
         }
     }
-    for (query, panel) in [("hot corners", Panel::HotCorners), ("trackpad", Panel::Touchpad), ("mail model", Panel::Mail)] {
+    for (query, panel) in [
+        ("hot corners", Panel::HotCorners),
+        ("trackpad", Panel::Touchpad),
+        ("mail model", Panel::Mail),
+        ("desktop colour", Panel::Backgrounds),
+        ("everything else's brightness", Panel::Display),
+        ("everything else’s brightness", Panel::Display),
+        ("favour the front app", Panel::Power),
+    ] {
         let nodes = lint.tree_after(&options, crate::Launcher::new, move |v, cx| v.search.update(cx, |s, cx| s.choose(query, cx)));
         assert!(nodes.iter().any(|n| n.role == "Row" && n.name.as_deref().is_some_and(|name| name.contains(olo_kit::words::tr(panel.title())))), "{query}: {nodes:?}");
     }
+}
+
+#[test]
+fn changing_language_keeps_the_selected_setting_in_preferences_search() {
+    use olo_kit::lint::{drawn, nodes, settle};
+    crate::test_language::in_language("en", || {
+        let _lint = Lint::new();
+        fresh();
+        let window = olo_kit::open_window(WindowOptions::new("Preferences", 746., 200.).fits_content(), crate::Launcher::new);
+        window.update(|v, cx| v.search.update(cx, |s, cx| s.choose("keyboard", cx)));
+        settle(&window);
+        window.update(|v, cx| {
+            let row = v.results.iter().position(|r| r.panel == "keyboard" && r.setting.is_some_and(|s| s.tab == "Shortcuts" && s.name == "Profile")).unwrap();
+            v.selection.select_row(row);
+            v.selection.reveal(cx, row);
+            cx.invalidate();
+        });
+        for language in ["en", "fr", "en"] {
+            olo_kit::words::set(language);
+            window.update(|_, cx| cx.invalidate());
+            settle(&window);
+            let rows = nodes(&window);
+            let selected = rows.iter().find(|n| n.role == "Row" && n.selected == Some(true)).expect("selected search result");
+            let label = selected.name.as_deref().unwrap();
+            assert!(!selected.offscreen && ["Profile", "Keyboard", "Shortcuts"].iter().all(|key| label.contains(olo_kit::words::tr(key))), "{language} {label}");
+            assert!(rows.iter().any(|n| n.value.as_deref() == Some("keyboard") && n.name.as_deref() == Some(olo_kit::words::tr("Find a setting…"))));
+            assert_eq!(drawn(&window, |cx| cx.window_title()).as_ref(), olo_kit::words::tr("Preferences"));
+        }
+        window.close();
+    });
 }
 
 #[ignore = "live: rendering, headless windows"]
@@ -465,6 +711,85 @@ fn removing_a_filtered_widget_and_undoing_it_keeps_the_other_widgets() {
     assert_eq!(prefs.settings.as_ref().unwrap().deskbar.widgets, settings.deskbar.widgets);
 }
 
+/// Keyboard Profile's Reset puts back what its box shows, to what the
+/// profile's own platform comes with. It emptied the list of saved profiles,
+/// and it made an untouched Windows profile a Mac's.
+#[test]
+fn a_keyboard_profiles_reset_keeps_the_saved_profiles_and_the_platform() {
+    use olo_protocol::shortcuts::{CommandKey, Hyper, HyperKey, HyperTap, KeyboardProfile, Platform};
+
+    let _lint = Lint::new();
+    // Preferences with the profile `named`, as `change` leaves it, in use.
+    let open = |named: &str, change: fn(&mut KeyboardProfile)| {
+        let mut settings = Settings::default();
+        let k = &mut settings.keyboard;
+        for own in ["Mine", "Travel"] {
+            k.profile.shortcuts.insert("lock".into(), vec!["Ctrl+Cmd+L".into()]);
+            k.save_profile_as(own);
+            k.profile = KeyboardProfile::builtin(Platform::Mac);
+        }
+        assert!(k.pick_profile(named));
+        change(&mut k.profile);
+        k.profile_changed();
+        let k = k.clone();
+        crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
+        let panel = Panel::Keyboard;
+        let (w, h) = panel.design();
+        let window = olo_kit::open_window(WindowOptions::new(panel.window_title(), w, h).fits_content(), move |cx| PanelView::new(panel, settings, cx));
+        click(&window, "Tab", "Shortcuts");
+        olo_kit::lint::settle(&window);
+        let nodes = olo_kit::lint::nodes(&window);
+        (window, nodes, k)
+    };
+    let keys = |p: &mut KeyboardProfile| {
+        (p.command_key, p.caps_lock_control, p.palette_on_tap) = (CommandKey::Alt, !p.caps_lock_control, !p.palette_on_tap);
+        p.hyper = Hyper { key: HyperKey::CapsLock, shift: true, tap: HyperTap::Escape, ..Default::default() };
+    };
+    for (named, change, then) in [
+        // As the Mac's comes again. What was saved of the change stays.
+        ("Mac", keys as fn(&mut KeyboardProfile), "Mac"),
+        // Its own shortcuts stay, and so does its name.
+        (
+            "Mac",
+            |p: &mut KeyboardProfile| {
+                p.palette_on_tap = true;
+                p.shortcuts.insert("lock".into(), vec!["Ctrl+Cmd+K".into()]);
+            },
+            "Mac (Customized)",
+        ),
+        ("Mine", keys, "Mine"),
+        ("Windows", keys, "Windows"),
+        ("BeOS", keys, "BeOS"),
+    ] {
+        let (window, _, before) = open(named, change);
+        click(&window, "Button", "Reset");
+        window.close();
+        let mut prefs = crate::prefs();
+        let k = prefs.settings.as_ref().unwrap().keyboard.clone();
+        let platform = before.profile.platform;
+        assert_eq!(k.profile, KeyboardProfile { name: then.into(), shortcuts: before.profile.shortcuts.clone(), ..KeyboardProfile::builtin(platform) }, "{named}");
+        // The profile in use is saved as it is now, under a name of its
+        // own. No other changed, and none is gone.
+        let saved: Vec<_> = before.profiles.iter().map(|p| if p.name == then { k.profile.clone() } else { p.clone() }).collect();
+        assert_eq!(k.profiles, saved, "{named}");
+        prefs.undo_redo(false);
+        assert_eq!(prefs.settings.as_ref().unwrap().keyboard, before, "{named}: undone");
+    }
+    // Nothing to put back: no Reset. A changed shortcut is All Default Keys'.
+    for (named, change) in [("Windows", (|_| ()) as fn(&mut KeyboardProfile)), ("BeOS", |_| ()), ("Mine", |_| ())] {
+        let (window, nodes, _) = open(named, change);
+        window.close();
+        assert!(nodes.iter().any(|n| n.role == "ComboBox" && n.name.as_deref() == Some("Command key")), "{named}: {nodes:?}");
+        let tap = match named {
+            "BeOS" => "Tap Option (the Super key) on its own for the command palette",
+            "Windows" => "Tap the Windows key on its own for the command palette",
+            _ => "Tap ⌘ (the Super key) on its own for the command palette",
+        };
+        assert!(nodes.iter().any(|n| n.name.as_deref() == Some(tap)), "{named}: missing {tap}");
+        assert!(!nodes.iter().any(|n| n.name.as_deref() == Some("Reset")), "{named}");
+    }
+}
+
 /// Opening Modules must show the selection, even for a saved module
 /// near the end of the list. The clock belongs to all modules.
 #[test]
@@ -490,26 +815,25 @@ fn the_screen_saver_opens_with_its_selected_row_and_clock_in_view() {
     }
 }
 
-/// The Screen Saver box's Reset follows the lock time saved, not the
-/// start of the saver the "Lock after" slider shows in its place.
+/// The Screen Saver box's Reset is there for a lock delay that isn't the
+/// default, whenever the saver starts, and leaves that start alone.
 #[ignore = "live: rendering, headless windows"]
 #[test]
-fn ui_lint_screen_lock_reset_follows_the_saved_lock_time() {
+fn ui_lint_screen_lock_reset_follows_the_lock_delay() {
     let mut lint = Lint::new();
     let panel = Panel::Security;
     let (w, h) = panel.design();
     let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
     let defaults = Settings::default().screen_saver;
-    // (The saver's start, which the slider shows; the lock time saved.)
-    for (run, lock, reset) in [(defaults.run_minutes * 2, defaults.lock_minutes, false), (defaults.run_minutes, 1, true), (defaults.run_minutes * 2, 1, true)] {
+    for (run, delay, reset) in [(defaults.run_minutes * 2, defaults.lock_delay(), false), (defaults.run_minutes, 5, true), (defaults.run_minutes * 2, 60, true)] {
         let mut settings = Settings::default();
-        settings.screen_saver.run_minutes = run;
-        settings.screen_saver.lock_minutes = lock;
+        settings.screen_saver.set_run_minutes(run);
+        settings.screen_saver.set_lock_delay(delay);
         crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
         let tree = lint.trees(&options, move |cx| PanelView::new(panel, settings.clone(), cx));
         let (_, nodes) = tree.iter().find(|(name, _)| name.as_deref() == Some(olo_kit::words::tr("Screen Lock"))).unwrap();
         let resets = nodes.iter().filter(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr("Reset"))).count();
-        assert_eq!(resets, usize::from(reset), "saver after {run} minutes, lock after {lock}");
+        assert_eq!(resets, usize::from(reset), "saver after {run} minutes, lock {delay} seconds later");
         if reset {
             let settings = crate::prefs().settings.clone().unwrap();
             let window = olo_kit::open_window(options.clone(), move |cx| {
@@ -522,19 +846,213 @@ fn ui_lint_screen_lock_reset_follows_the_saved_lock_time() {
             window.close();
         }
         let saved = crate::prefs().settings.as_ref().unwrap().screen_saver.clone();
-        assert_eq!((saved.run_minutes, saved.lock_minutes), (run, defaults.lock_minutes));
-        // Moving the start later can mask the saved lock time. Moving it
-        // back must reveal the default, even after a one-step slider.
+        assert_eq!((saved.run_minutes, saved.lock_delay()), (run, defaults.lock_delay()));
+        // Another start isn't another delay.
         for start in [180, 1] {
-            crate::prefs().edit(|s| s.screen_saver.run_minutes = start);
+            crate::prefs().edit(|s| s.screen_saver.set_run_minutes(start));
             let settings = crate::prefs().settings.clone().unwrap();
             let tree = lint.trees(&options, move |cx| PanelView::new(panel, settings.clone(), cx));
             let (_, nodes) = tree.iter().find(|(name, _)| name.as_deref() == Some(olo_kit::words::tr("Screen Lock"))).unwrap();
-            let slider = nodes.iter().find(|n| n.role == "Slider" && n.name.as_deref() == Some(olo_kit::words::tr("Lock after"))).unwrap();
-            assert_eq!(slider.value, Some(crate::power::minutes_text(start.max(defaults.lock_minutes))));
+            let slider = nodes.iter().find(|n| n.role == "Slider" && n.name.as_deref() == Some(olo_kit::words::tr("Lock after the screen saver starts"))).unwrap();
+            assert_eq!(slider.value.as_deref(), Some(olo_kit::words::tr("Immediately")));
             assert!(!nodes.iter().any(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr("Reset"))));
         }
     }
+}
+
+/// With an app_server from before the lock's delay in seconds and the
+/// number of a security key's touches, Defaults and Revert on their pages
+/// are there only for what it can put back. They stayed enabled, and a
+/// click changed nothing.
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_an_older_server_offers_no_reset_that_changes_nothing() {
+    let mut lint = Lint::new();
+    let mut settings = Settings::default();
+    settings.security.never_lock_by_itself = None;
+    settings.screen_saver.lock_delay_seconds = None;
+    settings.security.keys.touches = None;
+    // Its lock can be set to come before the saver starts, and then comes
+    // as the saver does.
+    let mut early = settings.clone();
+    early.screen_saver.lock_minutes = 1;
+    let mut locks = settings.clone();
+    locks.screen_saver.lock = true;
+    let mut never = settings.clone();
+    never.security.keys.three_touches_type = false;
+    let lock = [("defaults", &settings, Some(false)), ("an early lock", &early, None), ("password lock on", &locks, Some(true))];
+    let keys = [("defaults", &settings, Some(false)), ("no touch types", &never, Some(true))];
+    for (panel, tab, cases) in [(Panel::ScreenSaver, "Fade", &lock[..]), (Panel::Security, "Screen Lock", &lock[..]), (Panel::Security, "Sign In", &keys[..])] {
+        for &(case, settings, defaults) in cases {
+            crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
+            let (w, h) = panel.design();
+            let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
+            let settings = settings.clone();
+            let tree = lint.trees(&options, move |cx| PanelView::new(panel, settings.clone(), cx));
+            let (_, nodes) = tree.iter().find(|(name, _)| name.as_deref() == Some(olo_kit::words::tr(tab))).unwrap();
+            let enabled = |label: &'static str| nodes.iter().find(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr(label))).expect(label).enabled;
+            if let Some(defaults) = defaults {
+                assert_eq!(enabled("Defaults"), defaults, "{tab}, {case}");
+            }
+            assert!(!enabled("Revert"), "{tab}, {case}: nothing has changed since the window opened");
+        }
+    }
+}
+
+/// The Bluetooth panel sends a person to the AirPods panel for this
+/// setting only while AirPods of theirs are in its list. The window grows
+/// for the note, and the buttons stay where they are: the pointer may be
+/// on one.
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_bluetooth_points_to_the_airpods_panel_for_airpods_alone() {
+    let mut lint = Lint::new();
+    fresh();
+    let panel = Panel::Bluetooth;
+    let (w, h) = panel.design();
+    let options = WindowOptions::new(panel.window_title(), w, h).fits_content();
+    // Whether it points there, how high the window is, and where the buttons
+    // right under its list are.
+    let mut shown = || {
+        let said = Some(olo_kit::words::tr("For AirPods, set this in Preferences ▸ AirPods."));
+        let nodes = lint.trees(&options, move |cx| PanelView::new(panel, Settings::default(), cx)).swap_remove(0).1;
+        let search = nodes.iter().find(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr("Searching…"))).expect("the first button");
+        (nodes.iter().any(|n| n.name.as_deref() == said || n.value.as_deref() == said), nodes[0].height, search.y)
+    };
+    let (pointed, height, buttons) = shown();
+    assert!(pointed && height > h, "the test's devices have a pair: {height}");
+    // (The panel's own link, made as it opened; its devices are put back
+    // for the other tests, which wait for this one's lint.)
+    let link = crate::bluetooth::link(olo_kit::Proxy::new(|_| {}));
+    let was = link.shared.lock().unwrap().status.clone();
+    let with = |paired: Option<bool>| {
+        let mut status = was.clone().unwrap().unwrap();
+        status.devices.retain_mut(|d| {
+            let airpods = d.modalias.as_deref().is_some_and(olo_system::airpods::is_airpods);
+            if airpods {
+                d.paired = paired == Some(true);
+            }
+            !airpods || paired.is_some()
+        });
+        link.shared.lock().unwrap().status = Some(Ok(status));
+    };
+    with(Some(false));
+    let unpaired = shown();
+    with(None);
+    let none = shown();
+    link.shared.lock().unwrap().status = was.clone();
+    assert_eq!(unpaired, (false, h, buttons), "AirPods near by, but another person's");
+    assert_eq!(none, (false, h, buttons), "other headphones alone");
+
+    let refusal = "Bluetooth couldn’t connect to the Studio headphones in the recording room because the headset refused the connection. Put the headset in pairing mode and choose Connect again.";
+    let saved = link.shared.lock().unwrap().error.replace(refusal.into());
+    let nodes = lint.trees(&options, move |cx| PanelView::new(panel, Settings::default(), cx)).swap_remove(0).1;
+    link.shared.lock().unwrap().error = saved;
+    let message = nodes.iter().find(|n| n.name.as_deref() == Some(refusal)).expect("the Bluetooth refusal");
+    assert!(message.x + message.width <= nodes[0].width && message.height > olo_kit::metrics::CONTROL_HEIGHT, "refusal outside the pane: {message:?}");
+}
+
+/// The menu of a security key's touches offers what app_server knows: one
+/// from before the number of them, three or never. That stays so after a
+/// choice, its Undo and Reset, which all write the number. (Fault: “After
+/// one touch” chosen there, which that app_server takes for three.)
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_an_older_server_is_offered_the_touches_it_knows() {
+    use olo_kit::{lint::drawn, menu};
+
+    let _lint = Lint::new();
+    if olo_kit::words::current().code != "en" {
+        return;
+    }
+    let every = ["After one touch", "After two touches in a row", "After three touches in a row", "Never"];
+    for (touches, offered) in [(None, &every[2..]), (Some(3), &every[..])] {
+        let mut settings = Settings::default();
+        settings.security.keys.touches = touches;
+        crate::set_for_tests(Prefs { settings: Some(settings.clone()), ..fresh_prefs() });
+        let panel = Panel::Security;
+        let (w, h) = panel.design();
+        let window = olo_kit::open_window(WindowOptions::new(panel.window_title(), w, h).fits_content(), move |cx| PanelView::new(panel, settings, cx));
+        click(&window, "Tab", "Sign In");
+        // The menu opened: what it offers, and the one chosen.
+        let open = || {
+            click(&window, "ComboBox", "Type the key’s code");
+            let items = drawn(&window, menu::shown).expect("the menu opens").items;
+            let actions = items.into_iter().filter_map(|item| if let menu::MenuItem::Action(a) = item { Some((a.label.to_string(), a.checked)) } else { None });
+            let (offered, checked): (Vec<_>, Vec<_>) = actions.unzip();
+            let chosen = offered[checked.iter().position(|checked| *checked).expect("one is chosen")].clone();
+            (offered, chosen)
+        };
+        let choose = |i: usize| assert!(drawn(&window, move |cx| menu::choose_shown(cx, &i.to_string())), "choice {i}");
+        let typed = || {
+            let keys = crate::prefs().settings.as_ref().unwrap().security.keys.clone();
+            (keys.three_touches_type, keys.touches.is_some())
+        };
+        let is = |chosen: &str| (offered.iter().map(|o| o.to_string()).collect::<Vec<_>>(), chosen.to_owned());
+        assert_eq!(open(), is(every[2]), "as it opens");
+        choose(offered.len() - 1);
+        assert_eq!((open(), typed()), (is("Never"), (false, touches.is_some())), "Never chosen");
+        choose(offered.len() - 1);
+        click(&window, "Button", "Reset");
+        assert_eq!((open(), typed()), (is(every[2]), (true, touches.is_some())), "after Reset");
+        choose(offered.len() - 2);
+        crate::prefs().undo_redo(false);
+        assert_eq!((open(), typed()), (is("Never"), (false, touches.is_some())), "after Undo");
+        window.close();
+    }
+}
+
+/// app_server upgraded while Preferences is open: Revert, Undo and Redo
+/// still put back the touches there were. (Fault: with one touch chosen
+/// after it, Revert left one, and stayed enabled. Undo and Redo of a choice
+/// made before it changed nothing.)
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_touches_go_back_after_the_server_is_upgraded() {
+    let _lint = Lint::new();
+    let older = |on: bool| {
+        let mut settings = Settings::default();
+        (settings.security.keys.three_touches_type, settings.security.keys.touches) = (on, None);
+        settings
+    };
+    let chosen = || {
+        let keys = crate::prefs().settings.as_ref().unwrap().security.keys.clone();
+        assert_eq!(keys.three_touches_type, keys.touches() > 0);
+        keys.touches
+    };
+    let upgraded = |touches: u8| {
+        let mut settings = Settings::default();
+        settings.security.keys.set_touches(touches);
+        let mut prefs = crate::prefs();
+        let edit = prefs.server.latest_edit();
+        prefs.message(crate::Msg::Settings(settings.into(), edit));
+    };
+    crate::set_for_tests(Prefs { settings: Some(older(true)), ..fresh_prefs() });
+    let panel = Panel::Security;
+    let (w, h) = panel.design();
+    let window = olo_kit::open_window(WindowOptions::new(panel.window_title(), w, h).fits_content(), move |cx| PanelView::new(panel, older(true), cx));
+    click(&window, "Tab", "Sign In");
+    let revert = || click(&window, "Button", "Revert").into_iter().find(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr("Revert"))).unwrap().enabled;
+
+    // Never chosen, and then the upgrade.
+    crate::prefs().edit(|s| s.security.keys.set_touches(0));
+    assert_eq!(chosen(), None);
+    upgraded(0);
+    crate::prefs().undo_redo(false);
+    assert_eq!(chosen(), Some(3), "Undo of Never");
+    crate::prefs().undo_redo(true);
+    assert_eq!(chosen(), Some(0), "Redo of it");
+    // Another number chosen elsewhere meanwhile.
+    upgraded(1);
+    crate::prefs().undo_redo(false);
+    assert_eq!(chosen(), Some(3), "Undo of Never over one touch");
+    crate::prefs().edit(|s| s.security.keys.set_touches(1));
+    assert!(revert(), "one touch isn't what it opened with");
+    assert_eq!(chosen(), Some(3), "Revert");
+    assert!(!revert(), "nothing is left to put back");
+    crate::prefs().undo_redo(false);
+    assert_eq!(chosen(), Some(1), "Undo of Revert");
+    window.close();
 }
 
 #[ignore = "live: rendering, headless windows"]
@@ -764,7 +1282,7 @@ fn ui_lint_display_colour() {
         }
         view
     });
-    assert_clean("Display's Colour tab", &found);
+    assert_clean("Display's Color tab", &found);
 }
 
 /// The selected values in Display use the catalog even when a reason or
@@ -784,7 +1302,7 @@ fn ui_lint_display_automatic_choices_are_localized() {
             ("Farbstreifen", "Automatisch: Unbekannt (von Olo geschätzt)"),
             ("Text", "Automatisch: Graustufen mit Hinting"),
         ],
-        "en" => &[("Use as", "Extended desktop"), ("Technology", "Automatic: Mini-LED LCD (Olo's guess)"), ("Stripes", "Automatic: Unknown (Olo's guess)"), ("Text", "Automatic: Grey-scale, hinted")],
+        "en" => &[("Use as", "Extended desktop"), ("Technology", "Automatic: Mini-LED LCD (Olo’s guess)"), ("Stripes", "Automatic: Unknown (Olo’s guess)"), ("Text", "Automatic: Grayscale, hinted")],
         "ja" => &[("使用方法：", "拡張デスクトップ"), ("回転：", "標準")],
         "ru" => &[("Использовать как", "Расширенный рабочий стол"), ("Поворот", "Стандарт")],
         _ => return,
@@ -805,11 +1323,55 @@ fn ui_lint_scheduled_night_mode() {
     let night = &mut settings.appearance.night_light;
     night.mode = olo_protocol::NightLightMode::Scheduled;
     night.gradual = true;
-    crate::prefs().settings = Some(settings.clone());
     let (w, h) = Panel::Appearance.size();
     let options = WindowOptions::new(Panel::Appearance.window_title(), w as f32, h as f32).fits_content();
-    let found = lint.window(&options, move |cx| PanelView::new(Panel::Appearance, settings.clone(), cx));
-    assert_clean("Appearance with a gradual shift", &found);
+    crate::appearance::read_pointer_themes(Vec::new).join().unwrap();
+    for pointer in [None, Some("Missing theme".to_owned())] {
+        let mut settings = settings.clone();
+        settings.appearance.pointer = pointer;
+        crate::prefs().settings = Some(settings.clone());
+        let found = lint.window(&options, move |cx| PanelView::new(Panel::Appearance, settings.clone(), cx));
+        assert_clean("Appearance with a gradual shift", &found);
+    }
+}
+
+/// AirPlay & Chromecast with a Chromecast chosen, and with a receiver
+/// from before AirPlay 2: the warning of each, which the panel lint, with
+/// nothing chosen, never draws, and the row chosen still in sight in the
+/// shorter list over it.
+#[ignore = "live: rendering, headless windows"]
+#[test]
+fn ui_lint_airplay_with_a_chromecast_chosen() {
+    use crate::{airplay, panel::State};
+    let mut lint = Lint::new();
+    fresh();
+    let (w, h) = Panel::AirPlay.size();
+    let options = WindowOptions::new(Panel::AirPlay.window_title(), w as f32, h as f32).fits_content();
+    let panel = |change: fn(&mut airplay::State, &mut olo_kit::WindowCx)| {
+        move |cx: &mut olo_kit::Cx<PanelView>| {
+            let mut view = PanelView::new(Panel::AirPlay, Settings::default(), cx);
+            if let State::AirPlay(st) = &mut view.state {
+                change(st, cx);
+            }
+            view
+        }
+    };
+    let found = lint.window(&options, panel(|st, _| airplay::choose(st, "Kitchen")));
+    assert_clean("AirPlay & Chromecast with a Chromecast chosen", &found);
+    let found = lint.window(&options, panel(|st, _| airplay::choose(st, "Projector in the Meeting Room")));
+    assert_clean("AirPlay & Chromecast with an older receiver chosen", &found);
+    let found = lint.window(&options, panel(|st, _| airplay::choose(st, "Study")));
+    assert_clean("AirPlay & Chromecast with a paired older receiver chosen", &found);
+
+    let nodes = lint.tree_after(&options, panel(|st, cx| airplay::list_more(st, 20, cx)), |view, cx| {
+        if let State::AirPlay(st) = &mut view.state {
+            airplay::choose(st, "Kitchen");
+        }
+        cx.notify();
+    });
+    let one = |role: &str| nodes.iter().find(|n| n.role == role && n.name.as_ref().is_some_and(|name| name.contains("Kitchen"))).unwrap_or_else(|| panic!("no {role}: {nodes:?}"));
+    let (row, warning) = (one("Row"), one("Warning"));
+    assert!(row.selected == Some(true) && row.height == olo_kit::metrics::LIST_ROW && row.y + row.height < warning.y, "{row:?} {warning:?}");
 }
 
 /// Keyboard's Keyboards tab (beside the Keyboard tab the panel lint
@@ -950,7 +1512,7 @@ fn ui_lint_rex_host() {
             };
             let fields = nodes("settings");
             let grants = nodes("permissions");
-            let named = |node: &olo_kit::commands::UiNode, text: &'static str| node.name.as_deref().is_some_and(|s| s.trim_end_matches(':') == olo_kit::words::tr(text));
+            let named = |node: &olo_kit::commands::UiNode, text: &'static str| node.name.as_deref().is_some_and(|s| label_name(s) == olo_kit::words::tr(text));
             assert_eq!(fields.iter().find(|n| named(n, "Address") && n.role == "TextInput").map(|n| n.enabled), Some(remote), "{key}: {fields:?}");
             assert!(!fields.iter().any(|n| named(n, "Open links on this computer")));
             assert!(!grants.iter().any(|n| named(n, "Address")));
@@ -984,6 +1546,22 @@ fn ui_lint_rex_host() {
     // Its Rex server, looked after as root: the pane's own window.
     let options = crate::rex_server::options();
     assert_clean("a host’s Rex server", &lint.window(&options, |cx| crate::rex_server::ServerWindow::of("dev-box", cx)));
+}
+
+#[test]
+fn the_host_settings_window_translates_remembered_choices() {
+    use crate::{rex_live, rex_windows as windows};
+    use olo_rex_manage::Page;
+
+    crate::test_language::in_language("de", || {
+        let mut lint = Lint::new();
+        fresh();
+        rex_live::made_up_state(Page::Carry, "remembered");
+        let nodes = lint.tree_after(&windows::carry_options(), |cx| windows::CarryWindow::of("dev-box", cx), |_, _| {});
+        for label in ["Änderungen", "Gemerkt (3)", "Alle vergessen"] {
+            assert!(nodes.iter().any(|n| n.name.as_deref() == Some(label)), "missing {label:?}");
+        }
+    });
 }
 
 /// Olo Rex Client's other windows of a host, which are the pane's own: a
@@ -1031,6 +1609,37 @@ fn ui_lint_rex_windows() {
     }
     seen("a host’s backup restore".into(), lint.window(&windows::backup_restore_options(), |cx| windows::BackupRestoreWindow::of("dev-box", cx)));
     assert_clean("Olo Rex Client’s windows of a host", &found);
+}
+
+#[test]
+fn a_long_rex_setup_keeps_back_and_set_up_in_view() {
+    use olo_kit::{lint, point, px};
+
+    use crate::{rex_live, rex_windows as windows};
+
+    let _lint = Lint::new();
+    fresh();
+    rex_live::made_up_state(olo_rex_manage::Page::Setup, "confirm-sudo");
+    // A 1920 × 1080 display at 1.5× leaves 656 points for the sheet.
+    lint::set_room_for_tests(Some(656.));
+    let window = olo_kit::open_window(windows::add_host_options(), windows::AddHostWindow::made_up);
+    lint::settle(&window);
+    let nodes = lint::nodes(&window);
+    let frame = lint::drawn(&window, |cx| lint::frame_scroll(cx.window_id()).map(|(_, limit)| limit.height));
+    lint::drawn(&window, |cx| cx.headless_wheel(point(px(100.), px(140.)), point(px(0.), px(1000.)))).recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    lint::settle(&window);
+    let end = lint::nodes(&window);
+    window.close();
+    lint::set_room_for_tests(None);
+    assert!(frame.is_none_or(|range| f32::from(range) <= 0.5), "the entire setup window scrolls by {frame:?}");
+    let bar = nodes.iter().find(|n| n.role == "ScrollBar" && n.enabled).expect("the setup steps can scroll");
+    let scrolled = end.iter().find(|n| n.role == "ScrollBar" && n.enabled).unwrap();
+    assert_ne!(bar.value, scrolled.value, "the wheel should reach the last setup step");
+    for name in ["Back", "Set Up"] {
+        let button = nodes.iter().find(|n| n.role == "Button" && n.name.as_deref() == Some(olo_kit::words::tr(name))).unwrap();
+        assert!(!button.offscreen && button.y >= bar.y + bar.height && button.y + button.height <= 656., "{button:?}");
+        assert!(end.iter().any(|n| n.role == "Button" && n.name == button.name && !n.offscreen && n.y == button.y));
+    }
 }
 
 /// Add an IMAP Account in each of its states. (Every field is there in
@@ -1165,7 +1774,7 @@ fn generic_group(group: &str, name: &str) -> String {
 /// What the palette finds of Preferences: every control of every panel
 /// (each of its tabs too) and of every app's own sections of its pane,
 /// drawn headlessly as it shows, with the box it's in, written to
-/// `olo_xdg::settings` (`OLO_WRITE_SETTINGS=1 cargo ui-lint` to write it
+/// `olo_preferences_index` (`OLO_WRITE_SETTINGS=1 cargo ui-lint` to write it
 /// again). Fails when the panels have a setting it lacks or one they
 /// don't, so a new one is found without listing it. A pane's section that
 /// is one of the desktop's pages is indexed there, once, and not again
@@ -1234,7 +1843,9 @@ fn ui_lint_settings_index() {
             // Each selection exposes a different set of controls. Use
             // the same route as a search result in Preferences or Palette.
             let selections: Vec<_> = match panel {
-                Panel::Performance => crate::performance::CONDITIONS.iter().map(|g| ("Watchdog", Some(*g), None)).chain([("Supervisor", None, Some("Background"))]).collect(),
+                Panel::Performance => {
+                    crate::performance::CONDITIONS.iter().map(|g| ("Watchdog", Some(*g), None)).chain([("Supervisor", None, Some("Background")), ("Supervisor", None, Some("Cores"))]).collect()
+                }
                 Panel::DefaultApps => crate::default_apps::KINDS.iter().flat_map(|(_, kinds)| kinds.iter().map(|k| ("File Types", None, Some(k.name)))).collect(),
                 _ => Vec::new(),
             };
@@ -1243,12 +1854,20 @@ fn ui_lint_settings_index() {
                     &options,
                     move |cx| PanelView::new(panel, Settings::default(), cx),
                     move |v, cx| {
+                        // (A computer with one kind of core.)
+                        if panel == Panel::Performance && name == Some("Cores") {
+                            crate::performance::one_kind_of_core(v);
+                        }
                         olo_kit::View::message(v, crate::PanelMsg::Show { tab: Some(tab.into()), group: group.map(String::from), name: name.map(String::from) }, cx);
                     },
                 );
                 if let Some(kind) = name {
-                    let role = if panel == Panel::Performance { "TextInput" } else { "ComboBox" };
-                    assert!(nodes.iter().any(|n| n.role == role && n.name.as_deref().unwrap_or("").trim_end_matches(':') == kind), "missing {kind} control");
+                    let role = match (panel, kind) {
+                        (Panel::Performance, "Cores") => "Slider",
+                        (Panel::Performance, _) => "TextInput",
+                        _ => "ComboBox",
+                    };
+                    assert!(nodes.iter().any(|n| n.role == role && label_name(n.name.as_deref().unwrap_or("")) == kind), "missing {kind} control");
                 } else {
                     assert!(nodes.iter().any(|n| n.role == "Group" && n.name.as_deref() == group), "missing {group:?} thresholds");
                 }
@@ -1291,8 +1910,13 @@ fn ui_lint_settings_index() {
                 let (cx, cy) = (n.x + n.width / 2.0, n.y + n.height / 2.0);
                 o.x <= cx && cx <= o.x + o.width && o.y <= cy && cy <= o.y + o.height
             };
-            for n in nodes.iter().filter(|n| ROLES.contains(&n.role.as_str()) && n.role != "Window") {
-                let name = n.name.as_deref().unwrap_or("").trim().trim_end_matches(':').trim().to_owned();
+            // These settings share a column with every app. Its heading
+            // stays visible even before the first rule exists.
+            for n in nodes.iter().filter(|n| {
+                ROLES.contains(&n.role.as_str())
+                    || panel == Panel::Windows && tab.as_deref() == Some("App Rules") && n.role == "ColumnHeader" && matches!(n.name.as_deref(), Some("Always float" | "Open on"))
+            }) {
+                let name = label_name(n.name.as_deref().unwrap_or("").trim_start()).to_owned();
                 // (A list's rows are what's in it, not settings: a device's
                 // buttons, a made-up one's name.)
                 // (A row scrolled out of sight is under nothing: the kit
@@ -1381,12 +2005,12 @@ fn ui_lint_settings_index() {
         let _ = writeln!(out, "    Setting {{ panel: {}, tab: {}, group: {}, name: {}, role: {} }},", q(panel), q(tab), q(group), q(name), q(role));
     }
     out.push_str("];\n");
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/xdg/src/settings.rs");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/preferences-index/src/lib.rs");
     let now = std::fs::read_to_string(&path).unwrap_or_default();
     if std::env::var_os("OLO_WRITE_SETTINGS").is_some() {
         std::fs::write(&path, &out).unwrap();
     } else {
-        assert!(now == out, "crates/xdg/src/settings.rs isn't the panels' settings as drawn now: OLO_WRITE_SETTINGS=1 cargo ui-lint writes it again");
+        assert!(now == out, "crates/preferences-index/src/lib.rs isn't the panels' settings as drawn now: OLO_WRITE_SETTINGS=1 cargo ui-lint writes it again");
     }
 }
 
@@ -1398,15 +2022,17 @@ fn opening_language_leaves_other_programs_alone() {
     use std::{fs, io::Read, os::fd::FromRawFd, path::PathBuf, process::Command};
 
     const CHILD: &str = "OLO_TEST_LANGUAGE_HOME";
+    const TEST: &str = "lint::opening_language_leaves_other_programs_alone";
+    let invocation = crate::test_invocation::Invocation { marker: "OLO_TEST_LANGUAGE_PARENT", test: TEST, args: &["--exact", TEST, "--show-output"] };
     const BEFORE: &str = "LANG=it_IT.UTF-8\nLANGUAGE=fr_FR:fr\n";
     const HANG_GUARD: u32 = 75;
-    let Some(home) = std::env::var_os(CHILD) else {
+    let Some(home) = std::env::var_os(CHILD).filter(|_| invocation.is_child()) else {
         let home = test_dir::new("language-");
         let config = home.path().join("config");
         fs::create_dir(&config).unwrap();
         fs::write(config.join("locale.conf"), BEFORE).unwrap();
-        let result = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "lint::opening_language_leaves_other_programs_alone", "--show-output"])
+        let result = invocation
+            .prepare(&mut Command::new(std::env::current_exe().unwrap()))
             .env(CHILD, home.path())
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", config)
@@ -1460,6 +2086,5 @@ fn opening_language_leaves_other_programs_alone() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "LANG=it_IT.UTF-8\nLANGUAGE=\"en_US:en\"\n");
 }
 
-#[cfg(target_os = "linux")]
 #[path = "../../../tools/dev/test_dir.rs"]
 mod test_dir;

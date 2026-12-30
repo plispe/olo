@@ -4,7 +4,6 @@
 // So silence this useless warning for the CI.
 #![cfg_attr(not(any(feature = "winit", feature = "udev")), allow(dead_code, unused_imports))]
 
-#[cfg(feature = "udev")]
 pub mod capture;
 pub mod chord;
 pub mod close_group;
@@ -12,6 +11,7 @@ pub mod color;
 pub mod color_management;
 pub mod computer_layout;
 pub mod contacts;
+pub mod copy_answers;
 pub mod cursor;
 pub mod drawing;
 pub mod focus;
@@ -46,10 +46,12 @@ pub mod felt;
 pub mod frames;
 pub mod handover;
 pub mod hot_corners;
+pub mod hyper;
 pub mod identify;
 pub mod insert;
 pub mod ipc;
 pub mod key_repeat;
+pub mod keyboard_capture;
 pub mod keymap;
 pub mod layout;
 pub mod letters;

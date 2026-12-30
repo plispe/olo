@@ -17,12 +17,12 @@ use std::sync::Arc;
 use olo_armada_proto::project::{checked_name, name_key, project_id};
 use olo_armada_proto::{Request, ResponseData, TreeSummary};
 use olo_kit::{
-    Child, Cx, Element, IntoElement as _, ParentElement as _, Styled as _, View, WindowOptions, div, metrics as m, open_window, px,
+    Child, Cx, Element, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, View, WindowOptions, div, metrics as m, open_window, px,
     widgets::{Button, MenuField, StringView, TextControl, TextField, TextFieldEvent, button_row, divider_for, inline_error},
 };
 use olo_theme::Hue;
 
-use crate::remote_folder_dialog::RemoteFolderDialog;
+use crate::remote_folder_dialog::{RemoteFolderDialog, host_folder, path_in};
 use crate::transport::ArmadaConn;
 use olo_kit::widgets::WARNING_AMBER;
 
@@ -66,6 +66,8 @@ pub struct ProjectDialog {
     trees: Vec<TreeSummary>,
     name: Child<TextField>,
     folder: Child<TextField>,
+    /// The folder last chosen with Choose….
+    chosen: Option<String>,
     busy: bool,
     name_error: Option<String>,
     folder_error: Option<String>,
@@ -128,7 +130,7 @@ impl ProjectDialog {
             TextFieldEvent::Entered => this.message(ProjectMsg::Submit, cx),
         });
         name.focus(cx);
-        Self { conn, host_label, home, ask, projects, accents, accent: 0, trees, name, folder, busy: false, name_error: None, folder_error: None, error: None, make_asked: None, on_done }
+        Self { conn, host_label, home, ask, projects, accents, accent: 0, trees, name, folder, chosen: None, busy: false, name_error: None, folder_error: None, error: None, make_asked: None, on_done }
     }
 
     /// Whether it asks for an accent colour: a new project, on a host that keeps one.
@@ -161,6 +163,10 @@ impl ProjectDialog {
         project_id(name, |id| self.trees.iter().any(|t| t.tree_id == id))
     }
 
+    fn folder_typed(&self, cx: &Cx<Self>) -> String {
+        path_in(self.folder.read(cx).text(), self.chosen.as_deref()).to_owned()
+    }
+
     fn submit(&mut self, make_folder: bool, cx: &mut Cx<Self>) {
         if self.busy || (self.make_asked.is_some() && !make_folder) {
             return;
@@ -168,7 +174,7 @@ impl ProjectDialog {
         let name = match checked_name(self.name.read(cx).text()) {
             Ok(name) => name,
             Err(why) => {
-                self.name_error = Some(why);
+                self.name_error = Some(olo_kit::words::of_said(&why));
                 cx.invalidate();
                 return;
             }
@@ -178,7 +184,7 @@ impl ProjectDialog {
             cx.invalidate();
             return;
         }
-        let folder = self.folder.read(cx).text().trim().to_owned();
+        let folder = self.folder_typed(cx);
         let request = match &self.ask {
             ProjectAsk::Rename { tree_id, .. } => Ok(Request::ProjectEdit { tree_id: tree_id.clone(), name: Some(name), root_cwd: None, make_folder: false, accent: None }),
             ProjectAsk::New if folder.is_empty() => {
@@ -186,7 +192,7 @@ impl ProjectDialog {
                 cx.invalidate();
                 return;
             }
-            ProjectAsk::New if self.projects => Ok(Request::ProjectCreate { name, root_cwd: folder, make_folder, accent: self.accent_chosen() }),
+            ProjectAsk::New if self.projects => Ok(Request::ProjectCreate { name, root_cwd: host_folder(folder), make_folder, accent: self.accent_chosen() }),
             ProjectAsk::New => Err((name, folder)),
         };
         self.busy = true;
@@ -214,7 +220,7 @@ fn asked(conn: &ArmadaConn, request: Request) -> Result<(String, Vec<TreeSummary
     match reply.data {
         Some(ResponseData::Project { tree_id, trees }) if reply.ok => Ok((tree_id, trees)),
         _ if reply.ok => Err(Refused::said(olo_kit::words::tr("The host answered something else than the project."))),
-        _ => Err(Refused { code: reply.error_code, words: reply.error.unwrap_or_else(|| olo_kit::words::tr("daemon error").into()) }),
+        _ => Err(Refused { code: reply.error_code, words: reply.error.as_deref().map(olo_kit::words::of_said).unwrap_or_else(|| olo_kit::words::tr("daemon error").into()) }),
     }
 }
 
@@ -226,13 +232,14 @@ fn made_as_a_tree(conn: &ArmadaConn, name: &str, folder: &str, home: &str, taken
         _ if folder.starts_with("~/") => format!("{}/{}", home.trim_end_matches('/'), &folder[2..]),
         _ => folder.to_owned(),
     };
-    let listed = conn.call(Request::FsList { path: Some(path), show_hidden: false, with_files: false });
+    let listed = conn.call(Request::FsList { path: Some(host_folder(path)), show_hidden: false, with_files: false });
     let Ok(ResponseData::DirListing(listing)) = listed else {
         return Err(Refused {
             code: Some("invalid_folder".into()),
             words: olo_kit::tr!(
-                "There’s no folder {} on this host, and its Olo Agent Armada is older than this app: it can’t make one. Make the folder there, or update the host (Armada ▸ Set Up This Host Again…).",
-                folder
+                "Armada couldn’t find the folder {} on this host. The host’s older version of Armada can’t create it. Create the folder on the host or choose {} to update Armada.",
+                folder,
+                olo_kit::words::menu_path(&["Armada", "Set Up This Host Again…"])
             ),
         });
     };
@@ -266,7 +273,7 @@ impl View for ProjectDialog {
                 }
             }
             ProjectMsg::ChooseFolder => {
-                let start = self.folder.read(cx).text().trim().to_owned();
+                let start = self.folder_typed(cx);
                 let messenger = cx.messenger();
                 RemoteFolderDialog::open(
                     self.conn.clone(),
@@ -278,6 +285,7 @@ impl View for ProjectDialog {
                 );
             }
             ProjectMsg::FolderChosen(folder) => {
+                self.chosen = Some(folder.clone());
                 self.folder.update(cx, |f, cx| f.set_text(folder, cx));
                 self.folder_error = None;
                 self.make_asked = None;
@@ -305,7 +313,7 @@ impl View for ProjectDialog {
                 // the folder; a folder not there asked about, there.)
                 match refused.code.as_deref() {
                     Some("invalid_name" | "name_taken") => self.name_error = Some(refused.words),
-                    Some("folder_missing") => self.make_asked = Some(self.folder.read(cx).text().trim().to_owned()),
+                    Some("folder_missing") => self.make_asked = Some(self.folder_typed(cx)),
                     Some("invalid_folder" | "not_a_folder" | "folder_unreadable" | "folder_unmade") => self.folder_error = Some(refused.words),
                     _ => self.error = Some(refused.words),
                 }
@@ -319,9 +327,15 @@ impl View for ProjectDialog {
         let new = matches!(self.ask, ProjectAsk::New);
         let asks_accent = self.asks_accent();
         // (The fields start after the longest label shown.)
-        let div_x = if asks_accent { divider_for(&["Name:", "Folder:", "Accent colour:"]) } else { divider_for(&["Name:", "Folder:"]) };
+        let div_x = if asks_accent { divider_for(&["Name:", "Folder:", "Accent color:"]) } else { divider_for(&["Name:", "Folder:"]) };
         let typed = self.name.read(cx).text().to_owned();
         let mut col = div()
+            .on_window_key_down(cx.listener(|v: &mut Self, e: &olo_kit::KeyDownEvent, cx| {
+                if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() && !e.is_held {
+                    cx.stop_propagation();
+                    cx.send(if v.make_asked.is_some() { ProjectMsg::DontMakeFolder } else { ProjectMsg::Cancel });
+                }
+            }))
             .w_full()
             .flex()
             .flex_col()
@@ -357,7 +371,7 @@ impl View for ProjectDialog {
             let options = std::iter::once("None").chain(COLOURS.iter().map(|hue| hue.name())).map(Into::into).collect();
             let swatches = std::iter::once(None).chain(COLOURS.iter().map(|&hue| Some((palette.hue(hue), crate::accent::said(hue))))).collect();
             let field = MenuField::new("project-accent", options, self.accent)
-                .label("Accent colour:")
+                .label("Accent color:")
                 .divider(div_x)
                 .swatches(swatches)
                 .enabled(!self.busy)
@@ -403,13 +417,12 @@ impl View for ProjectDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::projects::test_host::{comes_to_show, drained, project, serve};
+    use crate::projects::test_host::{comes_to_show, project, serve};
     use olo_armada_proto::{AuthLevel, DirListing, TreeManifest, UserIdentity};
     use std::sync::mpsc;
 
-    /// New Project… on `sock`'s host (one that makes projects, or one from before, and one
-    /// that keeps accent colours or not), its projects `trees`; and the ids it says were made.
-    fn dialog_on(sock: &std::path::Path, projects: bool, accents: bool, trees: Vec<TreeSummary>) -> (olo_kit::WindowHandle<ProjectDialog>, mpsc::Receiver<String>) {
+    /// A project dialog on the private host and the IDs it reports.
+    fn dialog_on(sock: &std::path::Path, ask: ProjectAsk, projects: bool, accents: bool, trees: Vec<TreeSummary>) -> (olo_kit::WindowHandle<ProjectDialog>, mpsc::Receiver<String>) {
         let user = UserIdentity { handle: "zoe".into(), email: String::new(), display_name: String::new(), auth_level: AuthLevel::LocalPeer { uid: 0 } };
         let conn = Arc::new(ArmadaConn::LocalUnix { sock_path: sock.to_owned(), user, next_id: Default::default(), wait: crate::transport::ANSWER_WAIT });
         let (made, made_rx) = mpsc::channel();
@@ -417,8 +430,11 @@ mod tests {
         let on_done: OnProject = Arc::new(move |tree_id, _| {
             let _ = made.lock().unwrap().send(tree_id);
         });
-        let opts = ProjectDialog::options("New Project");
-        let window = olo_kit::open_window(opts, move |cx| ProjectDialog::new(conn, crate::HostName::Named("build-box".into()), "/home/zoe".into(), ProjectAsk::New, projects, accents, trees, on_done, cx));
+        let opts = ProjectDialog::options(match ask {
+            ProjectAsk::New => "New Project",
+            ProjectAsk::Rename { .. } => "Rename Project",
+        });
+        let window = olo_kit::open_window(opts, move |cx| ProjectDialog::new(conn, crate::HostName::Named("build-box".into()), "/home/zoe".into(), ask, projects, accents, trees, on_done, cx));
         (window, made_rx)
     }
 
@@ -431,6 +447,57 @@ mod tests {
             d.folder.update(cx, |f, cx| f.set_text(folder, cx));
             d.message(ProjectMsg::Submit, cx);
         });
+    }
+
+    #[test]
+    fn new_and_renamed_projects_refuse_bad_names_in_german() {
+        use crate::projects::test_host::{alone_in, ask};
+        use olo_armada_proto::project::MAX_NAME_LETTERS;
+        if !alone_in("de", "project_dialog::tests::new_and_renamed_projects_refuse_bad_names_in_german") {
+            return;
+        }
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::TestDir::new("project-names");
+        let sock = dir.join("d.sock");
+        let asked = serve(&sock, |_| Ok(ResponseData::Ok));
+        for task in [ProjectAsk::New, ProjectAsk::Rename { tree_id: "site".into(), name: "Site".into() }] {
+            let (window, _made) = dialog_on(&sock, task, true, false, vec![project("site", "Site", 0)]);
+            for (name, reason) in [
+                (" ".to_owned(), "braucht einen Namen".to_owned()),
+                ("A\u{7}B".to_owned(), "Steuerzeichen".to_owned()),
+                ("x".repeat(MAX_NAME_LETTERS + 1), format!("höchstens {MAX_NAME_LETTERS} Zeichen")),
+            ] {
+                ask(&window, move |d, cx| {
+                    d.name.update(cx, |field, cx| field.set_text(name, cx));
+                    d.message(ProjectMsg::Submit, cx);
+                });
+                let error = olo_kit::lint::nodes(&window).into_iter().find(|n| n.role == "Error").and_then(|n| n.name);
+                assert!(error.as_deref().is_some_and(|s| s.contains(&reason)), "expected {reason}, saw {error:?}");
+            }
+            window.close();
+        }
+        assert!(asked.try_recv().is_err(), "an invalid project name reached the host");
+    }
+
+    #[test]
+    fn a_missing_folder_on_an_older_host_names_the_menu_action_in_german() {
+        use crate::projects::test_host::{alone_in, drawn_until};
+        if !alone_in("de", "project_dialog::tests::a_missing_folder_on_an_older_host_names_the_menu_action_in_german") {
+            return;
+        }
+        let _lint = olo_kit::lint::Lint::new();
+        let dir = crate::test_dir::TestDir::new("old-project-host");
+        let sock = dir.join("old.sock");
+        let asked = serve(&sock, |_| Err(("not_found".into(), "no such folder".into())));
+        let (window, made) = dialog_on(&sock, ProjectAsk::New, false, false, Vec::new());
+        let folder = "~/src/Archive O'Neil";
+        typed(&window, "Site", folder);
+        let error = drawn_until(&window, |nodes| nodes.iter().find(|n| n.role == "Error").and_then(|n| n.name.clone())).unwrap();
+        let menu = olo_kit::words::menu_path(&["Armada", "Set Up This Host Again…"]);
+        assert!(error.contains(folder) && error.contains(&menu), "{error}");
+        assert!(matches!(asked.try_recv(), Ok(Request::FsList { .. })));
+        assert!(asked.try_recv().is_err() && made.try_recv().is_err());
+        window.close();
     }
 
     /// A project is made as its host makes one: from its name and its folder by a daemon
@@ -449,19 +516,19 @@ mod tests {
             Request::ProjectCreate { make_folder: true, .. } => Ok(ResponseData::Project { tree_id: "été-2026".into(), trees: vec![project("site", "Site", 0), project("été-2026", "Été 2026", 0)] }),
             _ => Ok(ResponseData::Ok),
         });
-        let (window, made) = dialog_on(&sock, true, true, vec![project("site", "Site", 0)]);
+        let (window, made) = dialog_on(&sock, ProjectAsk::New, true, true, vec![project("site", "Site", 0)]);
         typed(&window, " SITE ", "~/src/site");
         // (The words in the person's language, so the test passes in German too.)
         let taken = olo_kit::tr!("There’s already a project named “{}” on this host. Choose another name.", "Site");
         assert!(comes_to_show(&window, &taken), "a name taken isn't said under the name");
-        assert!(drained(&asked).is_empty(), "a name taken was asked of the host");
+        assert!(matches!(asked.try_recv(), Err(mpsc::TryRecvError::Empty)), "a name taken was asked of the host");
         typed(&window, "Été 2026", "~/src/x");
         assert!(comes_to_show(&window, olo_kit::words::tr("Make Folder")), "a folder that isn't there isn't asked about");
         assert!(made.try_recv().is_err(), "made with no folder");
         window.update(|d, cx| d.message(ProjectMsg::MakeFolder, cx));
         assert_eq!(made.recv_timeout(crate::projects::test_host::WAIT).as_deref(), Ok("été-2026"));
-        let creates: Vec<(String, String, bool)> = drained(&asked)
-            .into_iter()
+        let creates: Vec<(String, String, bool)> = asked
+            .try_iter()
             .filter_map(|r| match r {
                 Request::ProjectCreate { name, root_cwd, make_folder, .. } => Some((name, root_cwd, make_folder)),
                 _ => None,
@@ -473,23 +540,27 @@ mod tests {
         // A daemon from before projects: its tree made, in the folder it lists.
         let sock = dir.join("old.sock");
         let asked = serve(&sock, |request| match request {
-            Request::FsList { path: Some(path), .. } if path == "/home/zoe/src/x" => Ok(ResponseData::DirListing(DirListing { path: path.clone(), home: "/home/zoe".into(), ..Default::default() })),
+            Request::FsList { path: Some(path), .. } => Ok(ResponseData::DirListing(DirListing { path: path.trim().trim_end_matches('/').to_owned(), home: "/home/zoe".into(), ..Default::default() })),
             Request::FsList { .. } => Err(("not_found".into(), "no such folder".into())),
             Request::TreeList => Ok(ResponseData::Trees(vec![project("été-2026", "Été 2026", 0)])),
             _ => Ok(ResponseData::Ok),
         });
-        let (window, made) = dialog_on(&sock, false, false, Vec::new());
-        typed(&window, "Été 2026", "~/src/x");
+        let (window, made) = dialog_on(&sock, ProjectAsk::New, false, false, Vec::new());
+        window.update(|d, cx| {
+            d.name.update(cx, |f, cx| f.set_text("Été 2026", cx));
+            d.message(ProjectMsg::FolderChosen("~/src/x ".into()), cx);
+            d.message(ProjectMsg::Submit, cx);
+        });
         assert_eq!(made.recv_timeout(crate::projects::test_host::WAIT).as_deref(), Ok("été-2026"));
-        let manifest: TreeManifest = drained(&asked)
-            .into_iter()
+        let manifest: TreeManifest = asked
+            .try_iter()
             .find_map(|r| match r {
                 Request::TreeCreate { manifest } => Some(manifest),
                 _ => None,
             })
             .expect("the tree made");
         let defaults: TreeManifest = serde_json::from_value(serde_json::json!({ "tree_id": "", "name": "", "root_cwd": "" })).unwrap();
-        assert_eq!((manifest.tree_id.as_str(), manifest.name.as_str(), manifest.root_cwd.as_str()), ("été-2026", "Été 2026", "/home/zoe/src/x"));
+        assert_eq!((manifest.tree_id.as_str(), manifest.name.as_str(), manifest.root_cwd.as_str()), ("été-2026", "Été 2026", "/home/zoe/src/x "));
         assert!(
             manifest.redaction_enabled && manifest.retention_days == defaults.retention_days && manifest.default_stagger_ms == defaults.default_stagger_ms,
             "made without a manifest's defaults: {manifest:?}"
@@ -508,7 +579,7 @@ mod tests {
             Request::ProjectCreate { .. } => Err(("folder_missing".into(), "There’s no folder ~/src/x on this host.".into())),
             _ => Ok(ResponseData::Ok),
         });
-        let (window, _made) = dialog_on(&sock, true, true, Vec::new());
+        let (window, made) = dialog_on(&sock, ProjectAsk::New, true, true, Vec::new());
         let height = || {
             olo_kit::lint::settle(&window);
             crate::projects::test_host::ask(&window, |_, cx| f32::from(cx.viewport_size().height))
@@ -520,11 +591,12 @@ mod tests {
         assert!(comes_to_show(&window, make), "a folder that isn't there isn't asked about");
         let asking = height();
         assert!(asking > first + 40.0, "asking, the window is {asking} tall; {first} before");
-        window.update(|d, cx| d.message(ProjectMsg::DontMakeFolder, cx));
+        crate::projects::test_host::ask(&window, |_, cx| cx.headless_key("escape")).recv_timeout(crate::projects::test_host::WAIT).unwrap();
         let answered = height();
         assert!(!crate::projects::test_host::shows(&window, make), "the question stays after Don’t Make It");
         assert_eq!(answered, first, "the question answered");
-        window.close();
+        window.update(|_, cx| drop(cx.headless_key("escape")));
+        assert_eq!(made.recv_timeout(std::time::Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected), "Escape cancels New Project");
     }
 
     /// New Project asks for an accent colour on a host that keeps them, with None chosen
@@ -537,14 +609,14 @@ mod tests {
         use crate::projects::test_host::{choose, open_field, read_menu};
         let _lint = olo_kit::lint::Lint::new();
         let dir = crate::test_dir::TestDir::new("new-project-accent");
-        let field = olo_kit::words::label_name(olo_kit::words::tr("Accent colour:")).to_owned();
+        let field = olo_kit::words::label_name(olo_kit::words::tr("Accent color:")).to_owned();
         for (i, (keeps, chosen, sent)) in [(true, Some("1"), Some("teal")), (true, None, None), (false, None, None)].into_iter().enumerate() {
             let sock = dir.join(format!("{i}.sock"));
             let asked = serve(&sock, |request| match request {
                 Request::ProjectCreate { name, .. } => Ok(ResponseData::Project { tree_id: "site".into(), trees: vec![project("site", name, 0)] }),
                 _ => Ok(ResponseData::Ok),
             });
-            let (window, made) = dialog_on(&sock, true, keeps, Vec::new());
+            let (window, made) = dialog_on(&sock, ProjectAsk::New, true, keeps, Vec::new());
             crate::projects::test_host::ask(&window, |_, _| ());
             let value = olo_kit::lint::nodes(&window).into_iter().find(|n| n.role == "ComboBox" && n.name.as_deref() == Some(field.as_str())).map(|n| n.value.unwrap_or_default());
             if !keeps {
@@ -561,8 +633,8 @@ mod tests {
             }
             typed(&window, "Site", "~/src/site");
             assert_eq!(made.recv_timeout(crate::projects::test_host::WAIT).as_deref(), Ok("site"));
-            let accents: Vec<Option<String>> = drained(&asked)
-                .into_iter()
+            let accents: Vec<Option<String>> = asked
+                .try_iter()
                 .filter_map(|r| match r {
                     Request::ProjectCreate { accent, .. } => Some(accent),
                     _ => None,

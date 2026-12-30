@@ -28,6 +28,40 @@ use pw::properties::properties;
 use pw::spa::{self, utils::Direction};
 
 const VOICE: &str = env!("CARGO_BIN_EXE_olo-voice");
+
+#[test]
+fn a_non_utf8_setting_is_a_usage_error_and_changes_nothing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new("calls");
+    let settings = sandbox.path().join("voice-settings.json");
+    let before = fs::read(&settings).unwrap();
+    let output = sandbox.command(VOICE).args(["--set", "mode=recording"]).arg(OsStr::from_bytes(b"noise=\xff")).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read(settings).unwrap(), before);
+}
+
+#[test]
+fn status_distinguishes_a_failed_noise_model_from_the_saved_setting() {
+    let sandbox = Sandbox::with(serde_json::json!({"noise": "moderate"}));
+    let state = sandbox.path().join("olo-voice.json");
+    for unavailable in [true, false] {
+        let mut report = serde_json::json!({"pid": std::process::id(), "running": true});
+        // Earlier services didn't have this field.
+        if unavailable {
+            report["noise_unavailable"] = true.into();
+        }
+        fs::write(&state, report.to_string()).unwrap();
+        let status = sandbox.command(VOICE).env("OLO_LANGUAGE", "de").arg("--status").output().unwrap();
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8(status.stdout).unwrap().contains("Noise suppression is unavailable"), unavailable);
+        let output = sandbox.command(VOICE).args(["--status", "--json"]).output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["state"]["noise_unavailable"], unavailable);
+        assert_eq!(json["settings"]["noise"], "moderate");
+    }
+}
+
 const MIC: &str = "olo_voice.microphone";
 const ECHO: &str = "olo_voice.echo_reference";
 /// Ends a test that is broken, and judges nothing. (A busy disk can hold up
@@ -309,24 +343,6 @@ impl Sandbox {
     /// itself. It can be removed or replaced like any other.
     fn keep_unreadable(&self) {
         std::os::unix::fs::symlink("olo-voice-mutes.json", self.kept_names()).unwrap();
-    }
-
-    /// In its place a pipe: the service waits where it reads it next.
-    fn keep_waiting(&self) {
-        let new = self.path().join("names.new");
-        pipe(&new);
-        fs::rename(new, self.kept_names()).unwrap();
-    }
-
-    /// Waits until it does. It goes on when this is dropped, with no names.
-    fn names_awaited(&self) -> fs::File {
-        let mut end = None;
-        wait_for("the service to read the names", || {
-            // (Refused while nothing reads.)
-            end = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(self.kept_names()).ok();
-            end.is_some()
-        });
-        end.unwrap()
     }
 
     /// Whether that is still there.
@@ -740,7 +756,7 @@ fn pipe(path: &Path) {
 /// waits.
 struct Unread {
     path: PathBuf,
-    _reader: fs::File,
+    reader: fs::File,
 }
 
 impl Unread {
@@ -748,7 +764,7 @@ impl Unread {
         let path = sandbox.path().join("log");
         pipe(&path);
         let reader = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap();
-        Self { path, _reader: reader }
+        Self { path, reader }
     }
 
     /// The end a program writes to, and waits at.
@@ -1481,6 +1497,36 @@ fn keeps_the_gain_of_an_app_that_began_recording_while_the_default_was_set() {
     assert_eq!(sandbox.volume(&source), Some(0.40), "the recording app keeps its gain");
 }
 
+/// A native reader can come and go while the service waits for Pulse
+/// to make the processed microphone the default.
+#[test]
+#[ignore = "live: holds a default change on a private Pulse server through a whole recording"]
+fn resets_the_gain_of_a_recording_that_ended_while_the_default_was_set() {
+    let sandbox = Sandbox::new("calls");
+    let _server = sandbox.server();
+    let _voice = sandbox.voice();
+    let graph = Graph::connect(&sandbox);
+    let _player = graph.tone(Rc::new(Cell::new(0.12)));
+    let (calls, write, number) = graph.default_taken(&sandbox);
+    let peak = Rc::new(Cell::new(0.0f32));
+    let reader = graph.listener(peak.clone());
+    graph.wait("the recording to hear the tone", || peak.get() > 0.05);
+    let source = graph.node(NODE).unwrap().to_string();
+    assert!(sandbox.wpctl(&["set-volume", &source, "0.40"]).status.success());
+    wait_for("the reader's gain", || sandbox.volume(&source) == Some(0.40));
+    drop(reader);
+    graph.wait("the recording's end", || graph.links(NODE, "test-reader").is_empty());
+    graph.round_trip("the reader to leave the graph");
+    drop(calls);
+    write.done(number);
+
+    // Wait for a later service pass, after the engine's notifications.
+    wait_for("the processed microphone to become the default", || sandbox.default_source().as_deref() == Some(NODE));
+    sandbox.boost("mic", 3.0);
+    wait_for("the service to read the boost", || sandbox.status().boost_db == 3.0);
+    assert_eq!(sandbox.volume(&source), Some(1.0), "the next reader inherited the last recording's gain");
+}
+
 /// The reset asked whether anything recorded before it reached the sound
 /// server, which takes two requests and their answers. An app that began to
 /// record meanwhile and set its gain had it put to 100%.
@@ -1719,12 +1765,13 @@ fn a_service_asked_to_quit_while_it_looks_writes_no_default() {
 /// same. It then read the devices twice before the mute, and a sound server
 /// can take seconds for each.
 #[test]
-#[ignore = "live: holds a file the service reads while it quits"]
+#[ignore = "live: holds the service's log while it quits"]
 fn a_service_asked_to_quit_before_it_looks_does_not_look() {
     let sandbox = Sandbox::new("calls");
     let _server = sandbox.server();
     sandbox.keep_unreadable();
-    let mut voice = sandbox.voice();
+    let mut log = Unread::new(&sandbox);
+    let mut voice = Process(sandbox.command(VOICE).arg("--service").stderr(log.writer()).spawn().expect("start the voice service"));
     let graph = Graph::connect(&sandbox);
     let (calls, write, _) = graph.default_taken(&sandbox);
     // (Once it says the boost, it has done with whatever came before: the
@@ -1734,10 +1781,23 @@ fn a_service_asked_to_quit_before_it_looks_does_not_look() {
     sandbox.boost("mic", 3.0);
     let deadline = Instant::now() + HANG_GUARD;
     while calls.next_asking_by(deadline, "the service to say the boost", writes, || sandbox.status().boost_db == 3.0).is_some() {}
-    sandbox.keep_waiting();
-    let names = sandbox.names_awaited();
+    // Hold the service in the same pass, after its first signal check
+    // but before the device lookup. It can no longer wait on a pipe in
+    // place of the names, so hold the warning about a damaged list.
+    let new = sandbox.path().join("names.new");
+    fs::write(&new, b"[").unwrap();
+    log.fill();
+    fs::rename(new, sandbox.kept_names()).unwrap();
+    let call = format!("/proc/{}/syscall", voice.0.id());
+    wait_for("the service writing the warning", || {
+        let call = fs::read_to_string(&call).unwrap();
+        let mut fields = call.split_whitespace();
+        fields.next().and_then(|n| n.parse().ok()) == Some(libc::SYS_write) && fields.next() == Some("0x2")
+    });
     graph.mute(&sandbox);
-    quits_muting_first(&sandbox, &mut voice, &calls, || drop(names));
+    quits_muting_first(&sandbox, &mut voice, &calls, || {
+        log.reader.read_exact(&mut [0; 4096]).unwrap();
+    });
 }
 
 /// Asked to quit during a write of the default, the service went on to put

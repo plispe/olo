@@ -33,11 +33,12 @@ calls made while it waits share. A call made once (Tracker's Copy) has a
 guard of its own and isn't repeated.
 
 Needs olo-app-server, olo-styled-edit, olo-screenshot, olo-tracker,
-olo-pb and olo-pb's `offer` example built in the dev profile (`jato
-build -p app_server -p olo-styled-edit -p olo-screenshot -p olo-tracker
--p olo-pb`, then `jato build -p olo-pb --example offer`). Run it with
+olo-pb and olo-pb's `offer` example built in the dev profile (`tools/dev/dev-build
+-p app_server -p olo-styled-edit -p olo-screenshot -p olo-tracker
+-p olo-pb`, then `tools/dev/dev-build -p olo-pb --example offer`). Run it with
 `/usr/bin/python3 -I`.
 """
+import runpy
 import json
 import os
 from pathlib import Path
@@ -47,13 +48,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-BUILT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / os.environ.get("TSESSION_PROFILE", "debug")
+BUILT = runpy.run_path(HERE / "dev-build")["bin_dir"]()
 NAME = f"paste-picture-{os.getpid()}"
 # How long any one wait may take before the check calls it hung.
 HANG_GUARD = 75
@@ -66,11 +68,9 @@ def scratch():
     tmp = Path(os.environ.get("TMPDIR") or "/nonexistent")
     if not tmp.is_absolute() or not tmp.is_dir() or tmp.resolve().is_relative_to("/tmp"):
         sys.exit("paste-picture-check: TMPDIR must name a folder of your own on disk, not in /tmp")
-    return tmp / f"olo-paste-picture-{os.getpid()}"
+    return Path(tempfile.mkdtemp(prefix="olo-paste-picture-", dir=tmp))
 
 
-SCRATCH = scratch()
-HOME = SCRATCH / "home"
 # The test desktop's environment for its clients (`tsession env`).
 DESKTOP = {}
 KEEP = "--keep" in sys.argv[1:]
@@ -204,18 +204,20 @@ def colour_in(pid):
     return next((n for n, colour in Image.open(shot).convert("RGB").crop(box).getcolors(1 << 24) if colour == COLOUR), 0)
 
 
-def main():
+def require_programs():
     missing = [p for p in ("olo-app-server", "olo-styled-edit", "olo-screenshot", "olo-tracker", "olo-pbcopy", "olo-pbpaste", "examples/offer") if not (BUILT / p).exists()]
     if missing:
         sys.exit(f"paste-picture-check: not built in {BUILT}: {', '.join(missing)}")
+
+
+def main():
     pictures = HOME / "pictures"
-    SCRATCH.mkdir(mode=0o700)
-    pictures.mkdir(parents=True)
-    Image.new("RGB", (160, 100), COLOUR).save(pictures / "green.png")
-    ts("start", NAME, "1280x800", "--light", "--scale", "1", "--home", HOME, check=True)
     ok = False
     offer = None
     try:
+        pictures.mkdir(parents=True)
+        Image.new("RGB", (160, 100), COLOUR).save(pictures / "green.png")
+        ts("start", NAME, "1280x800", "--light", "--scale", "1", "--home", HOME, check=True)
         DESKTOP.update(desktop_env())
         editor = run("olo-styled-edit")
         until("StyledEdit's status line", lambda: window_of(editor) and status(editor))
@@ -280,4 +282,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    require_programs()
+    with runpy.run_path(HERE / "tsession-paths")["check_folders"](NAME, keep=KEEP):
+        SCRATCH = scratch()
+        HOME = SCRATCH / "home"
+        main()

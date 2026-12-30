@@ -510,7 +510,7 @@ fn draw(p: &Palette, shown: &Shown, here: Option<usize>, s: f64) -> Pixmap {
             let tw = text::measure(&n, size, true);
             let color = if r == shown.row { p.panel_text } else { p.tab_text_unfocused };
             let y = text::top_for_centre(px(top) as f32 + px(CELL) as f32 / 2.0, size, true);
-            text::draw(&mut pm, &n, (px(PAD) as f32 + (px(GUTTER) as f32 - tw) / 2.0).round(), y, size, true, color);
+            text::draw(&mut pm, &n, (px(PAD) as f32 + (px(GUTTER) as f32 - tw) / 2.0).round(), y, (size, s), true, color);
         }
     }
     for (cell, at) in cell_places(shown, &lay) {
@@ -526,7 +526,7 @@ fn draw(p: &Palette, shown: &Shown, here: Option<usize>, s: f64) -> Pixmap {
         let y = text::top_for_centre(px(lh - PAD - LABEL) as f32 + px(LABEL) as f32 / 2.0, size, true);
         let left = ((w as f32 - tw - gap as f32) / 2.).round() as i32;
         mark.draw(&mut pm, left, px(lh - PAD - LABEL) as f32 + px(LABEL) as f32 / 2., s, p.panel_text);
-        text::draw(&mut pm, &label, (left + gap) as f32, y, size, true, p.panel_text);
+        text::draw(&mut pm, &label, (left + gap) as f32, y, (size, s), true, p.panel_text);
     }
     pm
 }
@@ -633,7 +633,15 @@ fn display_box(pm: &mut Pixmap, p: &Palette, (x, bw): (i32, i32), (top, bottom):
     fill(pm, sx + (sw - foot) / 2, sy + sh + u, foot, u, ink);
     let ty = text::top_for_centre(y0 as f32, size, true);
     let color = if here { p.panel_text } else { p.tab_text_unfocused };
-    text::draw(pm, name, (sx + sw + px(SCREEN_GAP)) as f32, ty, size, true, color);
+    text::draw(pm, name, (sx + sw + px(SCREEN_GAP)) as f32, ty, (size, s), true, color);
+}
+
+/// Aim the pointer at the cells as drawn, in logical coordinates on the display.
+#[cfg(test)]
+pub(crate) fn cell_centres(shown: &Shown, output_size: (i32, i32)) -> impl ExactSizeIterator<Item = ((usize, usize), (f64, f64))> {
+    let lay = layout(shown);
+    let origin = ((output_size.0 - lay.size.0) as f64 / 2.0, (output_size.1 - lay.size.1) as f64 / 2.0);
+    cell_places(shown, &lay).into_iter().map(move |(cell, (x, y))| (cell, (origin.0 + x as f64 + CELL as f64 / 2.0, origin.1 + y as f64 + CELL as f64 / 2.0)))
 }
 
 #[cfg(test)]
@@ -669,14 +677,13 @@ mod tests {
         let lay = layout(&shown);
         let out = (1600, 1000);
         let origin = ((out.0 - lay.size.0) as f64 / 2.0, (out.1 - lay.size.1) as f64 / 2.0);
-        // The middle of each cell is that cell; between them and outside, none.
-        for (cell, (x, y)) in cell_places(&shown, &lay) {
-            let mid = (origin.0 + x as f64 + CELL as f64 / 2.0, origin.1 + y as f64 + CELL as f64 / 2.0);
+        let cells = cell_centres(&shown, out);
+        assert_eq!(cells.len(), 3);
+        for (cell, mid) in cells {
             assert_eq!(cell_at(&shown, out, mid), Some(cell));
         }
         assert_eq!(cell_at(&shown, out, (origin.0 + 1.0, origin.1 + 1.0)), None);
         assert_eq!(cell_at(&shown, out, (5.0, 5.0)), None);
-        assert_eq!(cell_places(&shown, &lay).len(), 3);
     }
 
     #[test]

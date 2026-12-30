@@ -58,6 +58,8 @@ pub trait View: Sized + 'static {
 
     /// The person asked to close the window (for the window's own view):
     /// whether it may go now. BeOS's `QuitRequested`.
+    /// Return false to refuse. While waiting for a worker or a reply,
+    /// call [`WindowCx::defer_close`] before returning false.
     fn close_requested(&mut self, _cx: &mut Cx<Self>) -> bool {
         true
     }
@@ -70,6 +72,12 @@ pub trait View: Sized + 'static {
     /// keeps even a minimized window drawing.
     /// See [`WindowCx::is_window_shown`].
     fn window_shown(&mut self, _shown: bool, _cx: &mut Cx<Self>) {}
+
+    /// The window's keys are all its own now, or no longer: what it asked
+    /// for with [`WindowCx::set_keyboard_capture`] began, paused (another
+    /// window has the keyboard, the screen is locked, the person released
+    /// it) or ended. (For the window's own view.)
+    fn keyboard_captured(&mut self, _on: bool, _cx: &mut Cx<Self>) {}
 
     /// The window is closing (for the window's own view): the last
     /// thing it's told.
@@ -146,6 +154,7 @@ pub(crate) trait AnyView: 'static {
     fn close_requested(&mut self, id: ViewId, cx: &mut WindowCx) -> bool;
     fn window_activated(&mut self, id: ViewId, active: bool, cx: &mut WindowCx);
     fn window_shown(&mut self, id: ViewId, shown: bool, cx: &mut WindowCx);
+    fn keyboard_captured(&mut self, id: ViewId, on: bool, cx: &mut WindowCx);
     fn window_closing(&mut self, id: ViewId, cx: &mut WindowCx);
     fn displays_changed(&mut self, id: ViewId, cx: &mut WindowCx);
     fn save_state(&mut self, id: ViewId, cx: &mut WindowCx) -> Option<String>;
@@ -188,6 +197,10 @@ impl<V: View> AnyView for V {
         View::window_shown(self, shown, &mut Cx::new(cx, id))
     }
 
+    fn keyboard_captured(&mut self, id: ViewId, on: bool, cx: &mut WindowCx) {
+        View::keyboard_captured(self, on, &mut Cx::new(cx, id))
+    }
+
     fn takes_drops(&self) -> bool {
         View::takes_drops(self)
     }
@@ -226,6 +239,9 @@ pub(crate) struct ViewSlot {
     pub(crate) root: Option<crate::tree::NodeId>,
     /// Its `body` is to run again.
     pub(crate) dirty: bool,
+    /// A detached view skipped its last `body`. Rebuild it when it returns,
+    /// even if an ancestor is the view that rejoins the window.
+    pub(crate) missed: bool,
     /// Its `body` asked the window's size: it runs again when that
     /// changes.
     pub(crate) reads_size: bool,
@@ -543,6 +559,13 @@ impl<'a, 'b, V: View> Cx<'a, 'b, V> {
     /// worker).
     pub fn view_ref(&self) -> ViewRef<V> {
         ViewRef { id: self.view, window: self.window.core.id, _view: PhantomData }
+    }
+
+    /// Address this view from another thread, even when embedded in a larger
+    /// window. Removing the view retires its messages and updates. Window
+    /// operations such as closing still apply to the whole window.
+    pub fn view_handle(&self) -> crate::WindowHandle<V> {
+        crate::WindowHandle::for_view(self.window.core.id, self.window.looper.handle(), self.view)
     }
 
     /// A messenger to this view, for other threads.

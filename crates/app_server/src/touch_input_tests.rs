@@ -17,10 +17,11 @@ use wayland_client::{
     },
 };
 use wayland_protocols::ext::session_lock::v1::client::{
-    ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ext_session_lock_v1::ExtSessionLockV1,
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1, ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1}, ext_session_lock_v1::ExtSessionLockV1,
 };
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
-    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
 };
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_confined_pointer_v1::ZwpConfinedPointerV1,
@@ -34,6 +35,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
+use wayland_protocols_misc::server_decoration::client::{org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration, org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
@@ -82,8 +84,11 @@ impl Rig {
         let stream = UnixStream::connect(olo_protocol::socket_path().unwrap()).unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut listener = BufReader::new(stream);
-        serde_json::to_writer(listener.get_mut(), request).unwrap();
-        listener.get_mut().write_all(b"\n").unwrap();
+        // (In one write: whole settings, a few bytes at a time, fill the
+        // socket before anything reads it.)
+        let mut line = serde_json::to_vec(request).unwrap();
+        line.push(b'\n');
+        listener.get_mut().write_all(&line).unwrap();
         let reply = self.read_reply(&mut listener);
         (reply, listener)
     }
@@ -128,6 +133,7 @@ struct SeenOutput {
     name: String,
     geometry: Option<(i32, i32)>,
     logical: Option<(i32, i32)>,
+    size: Option<(i32, i32)>,
     // The kit reads both positions at wl_output.done.
     published: Option<((i32, i32), (i32, i32))>,
 }
@@ -135,7 +141,9 @@ struct SeenOutput {
 #[derive(Default)]
 struct Client {
     locker: Option<ExtSessionLockManagerV1>,
+    lock_size: Option<(u32, u32)>,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wayland_client::protocol::wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     icons: Option<XdgToplevelIconManagerV1>,
     shell: Option<xdg_wm_base::XdgWmBase>,
@@ -146,9 +154,11 @@ struct Client {
     wants_touch: bool,
     frame: bool,
     manager: Option<ZxdgDecorationManagerV1>,
+    kde: Option<OrgKdeKwinServerDecorationManager>,
     decoration: Option<ZxdgToplevelDecorationV1>,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_path: Vec<(&'static str, f64, f64)>,
     constraints: Option<ZwpPointerConstraintsV1>,
     gestures: Option<ZwpPointerGesturesV1>,
     swipe: Option<swipe::ZwpPointerGestureSwipeV1>,
@@ -157,15 +167,27 @@ struct Client {
     swiping: Option<(u32, f64)>,
     swipes: Vec<(u32, f64, bool)>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    command_global: Option<(wl_registry::WlRegistry, u32)>,
+    pending_command: Option<(wl_surface::WlSurface, u32, u32, bool, bool)>,
+    command_focus: Option<wl_surface::WlSurface>,
+    commands: Vec<(u32, bool, bool)>,
     /// How many times the keyboard came to its surface.
     enters: usize,
     keys: Vec<u32>,
+    /// Each key that went down or came up (true: down).
+    strokes: Vec<(u32, bool)>,
+    /// Whether the last of its requests for the keyboard was granted.
+    /// Each time it was told that it captures the keyboard, or no longer.
+    captured: Vec<bool>,
     modifiers: Vec<u32>,
     received: Vec<Touch>,
     touch_frames: usize,
     buttons: Vec<wl_pointer::ButtonState>,
     closes: usize,
     layer_closes: usize,
+    layer_frames: usize,
+    layer_hidden: bool,
+    layer_buffer_sent: bool,
     synced: usize,
     outputs: std::collections::HashMap<u32, SeenOutput>,
     xdg_outputs: Option<ZxdgOutputManagerV1>,
@@ -211,20 +233,23 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
             c.outputs.remove(&name);
         } else if let wl_registry::Event::Global { name, interface, version } = event {
             match interface.as_str() {
+                "olo_key_cancel_v1" => c.command_global = Some((registry.clone(), name)),
                 "ext_session_lock_manager_v1" => c.locker = Some(registry.bind(name, 1, qh, ())),
                 "wl_output" => {
                     let wl = registry.bind(name, version.min(4), qh, name);
-                    c.outputs.insert(name, SeenOutput { wl, name: String::new(), geometry: None, logical: None, published: None });
+                    c.outputs.insert(name, SeenOutput { wl, name: String::new(), geometry: None, logical: None, size: None, published: None });
                 }
                 "zxdg_output_manager_v1" => c.xdg_outputs = Some(registry.bind(name, 3, qh, ())),
                 "wl_compositor" => c.compositor = Some(registry.bind(name, version.min(4), qh, ())),
                 "xdg_toplevel_icon_manager_v1" => c.icons = Some(registry.bind(name, 1, qh, ())),
+                "wl_subcompositor" => c.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => c.shm = Some(registry.bind(name, 1, qh, ())),
                 "xdg_wm_base" => c.shell = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_layer_shell_v1" => c.layers = Some(registry.bind(name, version.min(4), qh, ())),
                 "zwp_keyboard_shortcuts_inhibit_manager_v1" => c.inhibits = Some(registry.bind(name, 1, qh, ())),
                 "zwp_virtual_keyboard_manager_v1" => c.virtual_keyboards = Some(registry.bind(name, 1, qh, ())),
                 "zxdg_decoration_manager_v1" if c.frame => c.manager = Some(registry.bind(name, 1, qh, ())),
+                "org_kde_kwin_server_decoration_manager" => c.kde = Some(registry.bind(name, 1, qh, ())),
                 "wl_seat" => c.seat = Some(registry.bind(name, version.min(5), qh, ())),
                 "zwp_pointer_constraints_v1" => c.constraints = Some(registry.bind(name, 1, qh, ())),
                 "zwp_pointer_gestures_v1" => c.gestures = Some(registry.bind(name, 1, qh, ())),
@@ -253,10 +278,11 @@ delegate_noop!(Client: ignore ZwpVirtualKeyboardV1);
 
 impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for Client {
     fn event(c: &mut Self, _: &zxdg_output_v1::ZxdgOutputV1, event: zxdg_output_v1::Event, global: &u32, _: &Connection, _: &QueueHandle<Self>) {
-        if let zxdg_output_v1::Event::LogicalPosition { x, y } = event
-            && let Some(seen) = c.outputs.get_mut(global)
-        {
-            seen.logical = Some((x, y));
+        let Some(seen) = c.outputs.get_mut(global) else { return };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => seen.logical = Some((x, y)),
+            zxdg_output_v1::Event::LogicalSize { width, height } => seen.size = Some((width, height)),
+            _ => {}
         }
     }
 }
@@ -282,11 +308,25 @@ impl Dispatch<wl_seat::WlSeat, ()> for Client {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
     fn event(c: &mut Self, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            wl_keyboard::Event::Enter { keys, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                c.command_focus = Some(surface);
                 c.enters += 1;
                 c.keys.extend(keys.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes));
             }
-            wl_keyboard::Event::Key { key, .. } => c.keys.push(key),
+            wl_keyboard::Event::Leave { .. } => {
+                assert!(c.pending_command.is_none());
+                c.command_focus = None;
+            }
+            wl_keyboard::Event::Key { serial, key, state, .. } => {
+                if let Some((surface, expected, code, control, shift)) = c.pending_command.take() {
+                    assert_eq!(c.command_focus.as_ref(), Some(&surface));
+                    assert_eq!((serial, key), (expected, code));
+                    assert_eq!(state, wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed));
+                    c.commands.push((key, control, shift));
+                }
+                c.keys.push(key);
+                c.strokes.push((key, state == wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)));
+            }
             wl_keyboard::Event::Modifiers { mods_depressed, .. } => c.modifiers.push(mods_depressed),
             _ => {}
         }
@@ -311,11 +351,16 @@ impl Dispatch<wl_touch::WlTouch, ()> for Client {
 
 impl Dispatch<wl_pointer::WlPointer, ()> for Client {
     fn event(c: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_pointer::Event::Button { serial, state: wayland_client::WEnum::Value(state), .. } = event {
-            if state == wl_pointer::ButtonState::Pressed {
-                c.pointer_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => c.pointer_path.push(("enter", surface_x, surface_y)),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => c.pointer_path.push(("move", surface_x, surface_y)),
+            wl_pointer::Event::Button { serial, state: wayland_client::WEnum::Value(state), .. } => {
+                if state == wl_pointer::ButtonState::Pressed {
+                    c.pointer_serial = Some(serial);
+                }
+                c.buttons.push(state);
             }
-            c.buttons.push(state);
+            _ => {}
         }
     }
 }
@@ -345,6 +390,14 @@ delegate_noop!(Client: ignore ZwpConfinedPointerV1);
 impl Dispatch<wl_callback::WlCallback, ()> for Client {
     fn event(c: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         c.synced += 1;
+    }
+}
+
+struct LayerFrame;
+
+impl Dispatch<wl_callback::WlCallback, LayerFrame> for Client {
+    fn event(c: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &LayerFrame, _: &Connection, _: &QueueHandle<Self>) {
+        c.layer_frames += 1;
     }
 }
 
@@ -391,6 +444,9 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, wl_surface::WlSurface> 
             c.layer_closes += 1;
         } else if let zwlr_layer_surface_v1::Event::Configure { serial, width, height } = event {
             layer.ack_configure(serial);
+            if c.layer_hidden {
+                return;
+            }
             let (w, h) = if width > 0 && height > 0 { (width as i32, height as i32) } else { (WIDTH, HEIGHT) };
             let file = tempfile::tempfile().unwrap();
             let size = w * h * 4;
@@ -399,17 +455,36 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, wl_surface::WlSurface> 
             let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ());
             surface.attach(Some(&buffer), 0, 0);
             surface.commit();
+            c.layer_buffer_sent = true;
         }
     }
 }
 
 delegate_noop!(Client: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 delegate_noop!(Client: ignore ZwpKeyboardShortcutsInhibitManagerV1);
-delegate_noop!(Client: ignore ZwpKeyboardShortcutsInhibitorV1);
+delegate_noop!(Client: ignore OrgKdeKwinServerDecorationManager);
+delegate_noop!(Client: ignore OrgKdeKwinServerDecoration);
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for Client {
+    fn event(c: &mut Self, _: &ZwpKeyboardShortcutsInhibitorV1, event: zwp_keyboard_shortcuts_inhibitor_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        c.captured.push(matches!(event, zwp_keyboard_shortcuts_inhibitor_v1::Event::Active));
+    }
+}
+
 delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+delegate_noop!(Client: ignore wayland_client::protocol::wl_region::WlRegion);
+delegate_noop!(Client: ignore wayland_client::protocol::wl_subcompositor::WlSubcompositor);
+delegate_noop!(Client: ignore wayland_client::protocol::wl_subsurface::WlSubsurface);
 delegate_noop!(Client: ignore ExtSessionLockManagerV1);
 delegate_noop!(Client: ignore ExtSessionLockV1);
-delegate_noop!(Client: ignore ExtSessionLockSurfaceV1);
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for Client {
+    fn event(c: &mut Self, surface: &ExtSessionLockSurfaceV1, event: ext_session_lock_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = event {
+            surface.ack_configure(serial);
+            c.lock_size = Some((width, height));
+        }
+    }
+}
 delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore XdgToplevelIconManagerV1);
 delegate_noop!(Client: ignore XdgToplevelIconV1);
@@ -475,6 +550,128 @@ pub(crate) struct Window {
     _toplevel: xdg_toplevel::XdgToplevel,
 }
 
+#[allow(non_upper_case_globals, non_camel_case_types, unused_imports, dead_code, missing_docs, clippy::all)]
+mod shortcut_wire {
+    use wayland_client::{self, protocol::*};
+    pub mod __interfaces {
+        use wayland_client::{backend as wayland_backend, protocol::__interfaces::*};
+        wayland_scanner::generate_interfaces!("../interface/protocols/olo-key-cancel-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("../interface/protocols/olo-key-cancel-v1.xml");
+}
+
+use shortcut_wire::olo_key_cancel_v1::{self as shortcuts, OloKeyCancelV1};
+
+impl Dispatch<OloKeyCancelV1, ()> for Client {
+    fn event(c: &mut Self, _: &OloKeyCancelV1, event: shortcuts::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let shortcuts::Event::TerminalCommand { surface, serial, key, control, shift } = event {
+            assert!(c.pending_command.replace((surface, serial, key, control != 0, shift != 0)).is_none());
+        }
+    }
+}
+
+#[test]
+fn only_the_focused_terminal_with_version_two_receives_a_command_notice() {
+    isolated("input_handler::touch_input_tests::only_the_focused_terminal_with_version_two_receives_a_command_notice", || {
+        let mut rig = Rig::start();
+        let bind = |rig: &mut Rig, window: &mut Window, version| {
+            let (registry, name) = window.client.command_global.as_ref().unwrap();
+            let binding: OloKeyCancelV1 = registry.bind(*name, version, &window.queue.handle(), ());
+            window.sync(rig);
+            binding
+        };
+        let mut old = Window::framed(&mut rig, 0);
+        old.app_id(&mut rig, "olo.terminal");
+        let first = rig.state.all_windows().pop().unwrap();
+        let _old = bind(&mut rig, &mut old, 1);
+        let mut new = Window::framed(&mut rig, 1);
+        new.app_id(&mut rig, "olo.rex");
+        let second = rig.state.all_windows().into_iter().find(|w| w.app_id() == "olo.rex").unwrap();
+        let _new = bind(&mut rig, &mut new, 2);
+        rig.state.focus_window(&first);
+        rig.state.press_physical(&[125, 46]);
+        let copy = [(97, true), (42, true), (46, true), (46, false), (42, false), (97, false)];
+        assert_eq!(old.take_strokes(&mut rig), copy, "the old terminal still needs Ctrl+Shift+C");
+        assert!(old.client.commands.is_empty());
+        rig.state.focus_window(&second);
+        rig.state.press_physical(&[125, 46]);
+        assert_eq!(new.take_strokes(&mut rig), copy);
+        rig.state.press_physical(&[125, 42, 34]);
+        rig.state.press_physical(&[54, 125, 34]);
+        rig.state.press_physical(&[29, 125, 42, 47]);
+        rig.state.focus_window(&first);
+        rig.state.press_physical(&[125, 34]);
+        old.sync(&mut rig);
+        new.sync(&mut rig);
+        assert!(old.client.commands.is_empty() && old.client.pending_command.is_none());
+        assert_eq!(std::mem::take(&mut new.client.commands), [(46, false, false), (34, false, true), (34, false, true), (47, true, true)]);
+        new.app_id(&mut rig, "olo.test.editor");
+        rig.state.focus_window(&second);
+        rig.state.press_physical(&[125, 46]);
+        new.sync(&mut rig);
+        assert!(new.client.commands.is_empty() && new.client.pending_command.is_none());
+    });
+}
+
+/// A client that predates Olo's pointer entry event recognises a real
+/// move by the motion after enter. Ending a grab at rest sends only enter.
+#[test]
+fn restoring_pointer_focus_after_a_drag_does_not_signal_another_move() {
+    use olo_protocol::SyntheticEvent::{Button, Move};
+    isolated("input_handler::touch_input_tests::restoring_pointer_focus_after_a_drag_does_not_signal_another_move", || {
+        let mut rig = Rig::start();
+        let mut first = Window::on_panel(&mut rig, 0, false);
+        let mut second = Window::on_panel(&mut rig, 1, false);
+        let left = || Move { x: 100., y: 120. };
+        assert!(rig.state.synthetic_input(left()));
+        first.sync(&mut rig);
+        second.sync(&mut rig);
+        first.client.pointer_path.clear();
+        second.client.pointer_path.clear();
+        let button = |pressed| Button { button: 0x110, pressed };
+        for event in [button(true), Move { x: f64::from(WIDTH + 100), y: 120. }] {
+            assert!(rig.state.synthetic_input(event));
+        }
+        // Cancel the grab as app_server does when it puts a menu away.
+        // A normal click release leaves focus unchanged until repoint.
+        let pointer = rig.state.pointer.clone();
+        assert!(pointer.is_grabbed());
+        pointer.unset_grab(&mut rig.state, smithay::utils::SERIAL_COUNTER.next_serial(), smithay::backend::input::InputTime::now());
+        pointer.frame(&mut rig.state);
+        assert!(rig.state.synthetic_input(button(false)));
+        first.sync(&mut rig);
+        first.client.pointer_path.clear();
+        assert!(rig.state.synthetic_input(left()));
+        first.sync(&mut rig);
+        second.sync(&mut rig);
+        assert_eq!(first.client.pointer_path, [("enter", 100., 120.), ("move", 100., 120.)]);
+        assert_eq!(second.client.pointer_path, [("enter", 100., 120.)]);
+    });
+}
+
+#[test]
+fn releasing_a_kde_frame_keeps_only_the_frame_xdg_still_asks_for() {
+    isolated("input_handler::touch_input_tests::releasing_a_kde_frame_keeps_only_the_frame_xdg_still_asks_for", || {
+        let mut rig = Rig::start();
+        let mut frames = Vec::new();
+        for xdg in [false, true] {
+            let mut app = if xdg { Window::framed(&mut rig, 1) } else { Window::on_panel(&mut rig, 0, false) };
+            let window = rig.state.space.elements().find(|w| w.app_id() == format!("olo.test.touch-{}", u8::from(xdg))).unwrap().clone();
+            let kde = app.client.kde.as_ref().unwrap().create(&app._surface, &app.queue.handle(), ());
+            app.sync(&mut rig);
+            assert!(window.decorated());
+            if !xdg {
+                rig.request_ok(Request::Minimize { id: window.id() });
+            }
+            kde.release();
+            app.sync(&mut rig);
+            frames.push(window.decorated());
+        }
+        assert_eq!(frames, [false, true], "a minimized window dropped its frame and the other kept its XDG frame");
+    });
+}
+
 #[test]
 fn minimizing_windows_leaves_only_a_visible_windows_menu_grab() {
     isolated("input_handler::touch_input_tests::minimizing_windows_leaves_only_a_visible_windows_menu_grab", || {
@@ -490,6 +687,9 @@ fn minimizing_windows_leaves_only_a_visible_windows_menu_grab() {
 
         let menu = owner.open_menu(&mut rig);
         let popup = keyboard.current_focus();
+        let (Reply::Windows { windows }, _) = rig.ask(&Request::ListWindows) else { panic!("no window list") };
+        let focused: Vec<_> = windows.iter().filter(|w| w.focused).map(|w| w.id).collect();
+        assert_eq!(focused, [owner_id], "a window keeps focus in the list while its menu has the keyboard");
         rig.request_ok(Request::Minimize { id: background });
         let kept_menu = keyboard.current_focus() == popup && keyboard.is_grabbed() && rig.state.pointer.is_grabbed();
         rig.request_ok(Request::Minimize { id: owner_id });
@@ -508,6 +708,32 @@ fn minimizing_windows_leaves_only_a_visible_windows_menu_grab() {
 }
 
 #[test]
+fn a_clipboard_helper_returns_the_keyboard_unless_someone_else_has_it() {
+    isolated("input_handler::touch_input_tests::a_clipboard_helper_returns_the_keyboard_unless_someone_else_has_it", || {
+        let mut rig = Rig::start();
+        let mut previous = Window::framed(&mut rig, 0);
+        let _typing = Window::framed(&mut rig, 1);
+        let id = |app: &str| rig.state.space.elements().find(|w| w.app_id() == app).unwrap().id();
+        let (before, editor) = (id("olo.test.touch-0"), id("olo.test.touch-1"));
+        for moved in [false, true] {
+            let mut helper = Window::framed(&mut rig, 2);
+            rig.request_ok(Request::Activate { id: before });
+            helper.app_id(&mut rig, "io.github.bugaevc.wl-clipboard");
+            assert!(rig.state.focused_window().is_none(), "the helper takes the keyboard off screen");
+            if moved {
+                rig.request_ok(Request::Activate { id: editor });
+            }
+            previous.take_enters(&mut rig);
+            helper.accept_close(&mut rig);
+            rig.step();
+            let expected = if moved { editor } else { before };
+            assert_eq!(rig.state.focused_window().map(|w| w.id()), Some(expected));
+            assert_eq!(previous.take_enters(&mut rig), usize::from(!moved));
+        }
+    });
+}
+
+#[test]
 fn closing_a_layer_menu_skips_the_window_minimized_while_it_was_open() {
     isolated("input_handler::touch_input_tests::closing_a_layer_menu_skips_the_window_minimized_while_it_was_open", || {
         use zwlr_layer_surface_v1::KeyboardInteractivity;
@@ -521,8 +747,8 @@ fn closing_a_layer_menu_skips_the_window_minimized_while_it_was_open() {
         let keyboard = rig.state.seat.get_keyboard().unwrap();
         let mut results = Vec::new();
 
-        for expected in [Some(fallback_id), None] {
-            if expected.is_none() {
+        for (expected, unmap) in [(Some(fallback_id), false), (None, false), (None, true)] {
+            if expected.is_none() && !unmap {
                 rig.request_ok(Request::Minimize { id: fallback_id });
             }
             rig.request_ok(Request::Activate { id: previous_id });
@@ -535,7 +761,11 @@ fn closing_a_layer_menu_skips_the_window_minimized_while_it_was_open() {
             let popup = keyboard.current_focus();
             assert!(matches!(popup, Some(crate::focus::KeyboardFocusTarget::Popup(_))));
 
-            rig.request_ok(Request::Minimize { id: previous_id });
+            if unmap {
+                previous.unmap_for_good(&mut rig);
+            } else {
+                rig.request_ok(Request::Minimize { id: previous_id });
+            }
             assert_eq!(keyboard.current_focus(), popup);
             assert!(keyboard.is_grabbed() && rig.state.pointer.is_grabbed(), "the layer menu keeps both grabs while it is open");
             menu.destroy();
@@ -546,7 +776,7 @@ fn closing_a_layer_menu_skips_the_window_minimized_while_it_was_open() {
             let enters = previous.take_enters(&mut rig);
             results.push((returned, keyboard.current_focus().is_none(), enters));
         }
-        assert_eq!(results, [(Some(fallback_id), false, 0), (None, true, 0)], "the closing menu gives focus only to a remaining window");
+        assert_eq!(results, [(Some(fallback_id), false, 0), (None, true, 0), (None, true, 0)], "the closing menu gives focus only to a remaining window");
     });
 }
 
@@ -557,6 +787,11 @@ impl Window {
 
     pub(crate) fn framed(rig: &mut Rig, n: i32) -> Self {
         Self::open(rig, n, false, true)
+    }
+
+    /// A framed window of process `pid`, not the test's own.
+    pub(crate) fn framed_by(rig: &mut Rig, n: i32, pid: u32) -> Self {
+        Self::open_as(rig, n, false, true, ClientState { pid: Some(pid as i32), ..ClientState::default() })
     }
 
     /// Framed, and taking touch as touch.
@@ -580,8 +815,25 @@ impl Window {
     }
 
     fn open(rig: &mut Rig, n: i32, wants_touch: bool, frame: bool) -> Self {
+        Self::open_as(rig, n, wants_touch, frame, ClientState::default())
+    }
+
+    fn open_as(rig: &mut Rig, n: i32, wants_touch: bool, frame: bool, state: ClientState) -> Self {
+        let (window, mapped) = Self::mapped(rig, n, wants_touch, frame, state);
+        // The fixture has two outputs. Further windows share those panels.
+        let n = n % 2;
+        rig.state.space.map_element(mapped, (n * WIDTH, 0), false);
+        let center = (f64::from(n * WIDTH + WIDTH / 2), f64::from(HEIGHT / 2)).into();
+        let target = rig.state.surface_under(center);
+        assert!(matches!(&target, Some((PointerFocusTarget::WlSurface(_), _))), "the drawn client takes input on panel {n}: {target:?}");
+        assert_eq!(rig.state.takes_touch(&target), wants_touch);
+        window
+    }
+
+    /// Leave the window where app_server placed it, including on reload.
+    fn mapped(rig: &mut Rig, n: i32, wants_touch: bool, frame: bool, state: ClientState) -> (Self, crate::shell::WindowElement) {
         let (server, peer) = UnixStream::pair().unwrap();
-        rig.state.display_handle.insert_client(server, std::sync::Arc::new(ClientState::default())).unwrap();
+        rig.state.display_handle.insert_client(server, std::sync::Arc::new(state)).unwrap();
         let connection = Connection::from_socket(peer).unwrap();
         let mut queue = connection.new_event_queue();
         let qh = queue.handle();
@@ -609,14 +861,7 @@ impl Window {
             }
             assert!(Instant::now() < deadline, "hit the hang guard waiting for the Wayland surface to map");
         };
-        // The fixture has two outputs. Further windows share those panels.
-        let n = n % 2;
-        rig.state.space.map_element(mapped, (n * WIDTH, 0), false);
-        let center = (f64::from(n * WIDTH + WIDTH / 2), f64::from(HEIGHT / 2)).into();
-        let target = rig.state.surface_under(center);
-        assert!(matches!(&target, Some((PointerFocusTarget::WlSurface(_), _))), "the drawn client takes input on panel {n}: {target:?}");
-        assert_eq!(rig.state.takes_touch(&target), wants_touch);
-        window
+        (window, mapped)
     }
 
     fn roundtrip(rig: &mut Rig, connection: &Connection, queue: &mut EventQueue<Client>, client: &mut Client) {
@@ -634,6 +879,67 @@ impl Window {
             queue.dispatch_pending(client).unwrap();
             assert!(Instant::now() < deadline, "hit the Wayland round-trip hang guard");
         }
+    }
+
+    /// An opaque black page over the window's black background, like Browser's
+    /// page surface. Odd edges exercise rounding at fractional scales.
+    pub(super) fn add_page(&mut self, rig: &mut Rig) -> wl_surface::WlSurface {
+        self.add_page_at(rig, (61, 53))
+    }
+
+    pub(super) fn add_page_at(&mut self, rig: &mut Rig, (x, y): (i32, i32)) -> wl_surface::WlSurface {
+        let qh = self.queue.handle();
+        let surface = self.client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let sub = self.client.subcompositor.as_ref().unwrap().get_subsurface(&surface, &self._surface, &qh, ());
+        sub.set_position(x, y);
+        let (w, h) = (121, 107);
+        let file = tempfile::tempfile().unwrap();
+        file.set_len((w * h * 4) as u64).unwrap();
+        let pool = self.client.shm.as_ref().unwrap().create_pool(file.as_fd(), w * h * 4, &qh, ());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        self._surface.commit();
+        self.sync(rig);
+        surface
+    }
+
+    /// An ARGB page can change one corner pixel and its opaque region
+    /// together, or update the region alone while keeping the same buffer.
+    pub(super) fn update_page(&mut self, rig: &mut Rig, page: &wl_surface::WlSurface, opaque: bool, attach: bool) {
+        self.argb_page(rig, page, if opaque { &[(0, 0, 121, 107)] } else { &[] }, attach, (!opaque).then_some((0, 0)));
+    }
+
+    pub(super) fn argb_page(&mut self, rig: &mut Rig, page: &wl_surface::WlSurface, regions: &[(i32, i32, i32, i32)], attach: bool, transparent: Option<(i32, i32)>) {
+        let qh = self.queue.handle();
+        let (w, h) = (121, 107);
+        if attach {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut pixels = 0xff000000u32.to_ne_bytes().repeat((w * h) as usize);
+            if let Some((x, y)) = transparent {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 4].fill(0);
+            }
+            file.write_all(&pixels).unwrap();
+            let pool = self.client.shm.as_ref().unwrap().create_pool(file.as_fd(), w * h * 4, &qh, ());
+            let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, &qh, ());
+            page.attach(Some(&buffer), 0, 0);
+            let (x, y) = transparent.unwrap_or_default();
+            page.damage(x, y, 1, 1);
+        }
+        if !regions.is_empty() {
+            let region = self.client.compositor.as_ref().unwrap().create_region(&qh, ());
+            for &(x, y, w, h) in regions {
+                region.add(x, y, w, h);
+            }
+            page.set_opaque_region(Some(&region));
+            region.destroy();
+        } else {
+            page.set_opaque_region(None);
+        }
+        page.commit();
+        self._surface.commit();
+        self.sync(rig);
     }
 
     pub(super) fn sync(&mut self, rig: &mut Rig) {
@@ -851,14 +1157,16 @@ impl Window {
     }
 
     pub(crate) fn accept_close(&mut self, rig: &mut Rig) {
-        self.client.decoration.take().unwrap().destroy();
+        if let Some(decoration) = self.client.decoration.take() {
+            decoration.destroy();
+        }
         self._toplevel.destroy();
         self._xdg.destroy();
         self.sync(rig);
     }
 
     /// It asks for every key, shortcuts too, as a remote desktop's viewer
-    /// does (Olo grants it at once).
+    /// does.
     pub(crate) fn inhibit_shortcuts(&mut self, rig: &mut Rig) -> ZwpKeyboardShortcutsInhibitorV1 {
         let qh = self.queue.handle();
         let inhibitor = self.client.inhibits.as_ref().expect("the server's shortcuts inhibitor").inhibit_shortcuts(&self._surface, self.client.seat.as_ref().unwrap(), &qh, ());
@@ -895,6 +1203,19 @@ impl Window {
         self.sync(rig);
         assert!(self.client.keyboard.is_some());
         std::mem::take(&mut self.client.keys)
+    }
+
+    /// Each key it saw go down or come up since this was last asked.
+    pub(super) fn take_strokes(&mut self, rig: &mut Rig) -> Vec<(u32, bool)> {
+        self.sync(rig);
+        std::mem::take(&mut self.client.strokes)
+    }
+
+    /// What it was told of capturing the keyboard since this was last
+    /// asked: that it does, or no longer.
+    pub(super) fn take_captured(&mut self, rig: &mut Rig) -> Vec<bool> {
+        self.sync(rig);
+        std::mem::take(&mut self.client.captured)
     }
 
     /// How many times it was given the keyboard since this was last asked.
@@ -996,6 +1317,27 @@ impl KeyboardLayer {
     }
 
     fn open_with_keyboard(rig: &mut Rig, namespace: &str, keyboard: zwlr_layer_surface_v1::KeyboardInteractivity) -> Self {
+        let mut bar = Self::before_first_buffer(rig, namespace, keyboard);
+        let deadline = Instant::now() + HANG_GUARD;
+        // The first commit registers the layer. Its configure tells
+        // this client what to draw. Wait for the server to handle
+        // the buffer commit before the test sends a key.
+        while !bar.client.layer_buffer_sent {
+            bar.sync(rig);
+            assert!(Instant::now() < deadline, "waiting for the layer's first configure");
+        }
+        bar.sync(rig);
+        assert!(layer_shows(rig, namespace), "{namespace} did not map its first buffer");
+        bar
+    }
+
+    fn before_first_buffer(rig: &mut Rig, namespace: &str, keyboard: zwlr_layer_surface_v1::KeyboardInteractivity) -> Self {
+        let bar = Self::uncommitted(rig, namespace, keyboard);
+        bar._surface.commit();
+        bar
+    }
+
+    fn uncommitted(rig: &mut Rig, namespace: &str, keyboard: zwlr_layer_surface_v1::KeyboardInteractivity) -> Self {
         let (server, peer) = UnixStream::pair().unwrap();
         rig.state.display_handle.insert_client(server, std::sync::Arc::new(ClientState::default())).unwrap();
         let connection = Connection::from_socket(peer).unwrap();
@@ -1009,13 +1351,13 @@ impl KeyboardLayer {
         use zwlr_layer_surface_v1::Anchor;
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_keyboard_interactivity(keyboard);
-        surface.commit();
-        let deadline = Instant::now() + HANG_GUARD;
-        while !layer_shows(rig, namespace) {
-            Window::roundtrip(rig, &connection, &mut queue, &mut client);
-            assert!(Instant::now() < deadline, "hit the hang guard waiting for the layer to show");
-        }
         Self { connection, queue, client, _surface: surface, layer }
+    }
+
+    fn set_keyboard(&mut self, rig: &mut Rig, mode: zwlr_layer_surface_v1::KeyboardInteractivity) {
+        self.layer.set_keyboard_interactivity(mode);
+        self._surface.commit();
+        self.sync(rig);
     }
 
     fn sync(&mut self, rig: &mut Rig) {
@@ -1023,6 +1365,436 @@ impl KeyboardLayer {
     }
 }
 
+#[test]
+fn an_exclusive_layer_waits_for_its_first_buffer_before_taking_a_key() {
+    isolated("input_handler::touch_input_tests::an_exclusive_layer_waits_for_its_first_buffer_before_taking_a_key", || {
+        let mut rig = Rig::start();
+        let mut editor = Window::framed(&mut rig, 0);
+        let mut layer = KeyboardLayer::before_first_buffer(&mut rig, "deskbar", zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        layer.client.keyboard = Some(layer.client.seat.as_ref().unwrap().get_keyboard(&layer.queue.handle(), ()));
+        layer.queue.flush().unwrap();
+        let deadline = Instant::now() + HANG_GUARD;
+        while !layer_shows(&rig, "deskbar") {
+            rig.step();
+            assert!(Instant::now() < deadline, "waiting for the first layer commit");
+        }
+        let commands = rig.state.commands_live();
+        rig.state.press_physical(&[30]);
+        layer.sync(&mut rig);
+        layer.sync(&mut rig);
+        rig.state.press_physical(&[48]);
+        layer.sync(&mut rig);
+        assert_eq!((editor.take_keys(&mut rig), layer.client.keys, commands), (vec![30, 30], vec![48, 48], true));
+    });
+}
+
+#[test]
+fn a_layer_returns_the_keyboard_to_the_exclusive_layer_under_it() {
+    isolated("input_handler::touch_input_tests::a_layer_returns_the_keyboard_to_the_exclusive_layer_under_it", || {
+        let mut rig = Rig::start();
+        let mut editor = Window::framed(&mut rig, 0);
+        let mut bar = KeyboardLayer::open(&mut rig, "deskbar");
+        bar.sync(&mut rig);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        let owner = keyboard.current_focus();
+        assert!(matches!(owner, Some(crate::focus::KeyboardFocusTarget::LayerSurface(_))));
+        editor.take_enters(&mut rig);
+        let mut top = KeyboardLayer::open(&mut rig, "test-overlay");
+        top.sync(&mut rig);
+        assert_ne!(keyboard.current_focus(), owner);
+        top.set_keyboard(&mut rig, zwlr_layer_surface_v1::KeyboardInteractivity::None);
+        let released = keyboard.current_focus();
+        top.set_keyboard(&mut rig, zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        assert_ne!(keyboard.current_focus(), owner);
+        top.layer.destroy();
+        top._surface.destroy();
+        top.sync(&mut rig);
+        assert_eq!([released, keyboard.current_focus()], [owner.clone(), owner]);
+        assert_eq!(editor.take_enters(&mut rig), 0, "the window behind both layers got the keyboard");
+    });
+}
+
+#[test]
+fn a_menu_returns_to_the_window_if_its_layer_gave_up_the_keyboard() {
+    isolated("input_handler::touch_input_tests::a_menu_returns_to_the_window_if_its_layer_gave_up_the_keyboard", || {
+        use zwlr_layer_surface_v1::KeyboardInteractivity as Keyboard;
+        let mut rig = Rig::start();
+        let _editor = Window::framed(&mut rig, 0);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        for (hide, overlay) in [(false, false), (true, false), (false, true)] {
+            let mut bar = overlay.then(|| KeyboardLayer::open(&mut rig, "deskbar"));
+            if let Some(bar) = bar.as_mut() {
+                bar.sync(&mut rig);
+            }
+            let owner = keyboard.current_focus();
+            assert!(owner.is_some());
+            let mut layer = KeyboardLayer::open(&mut rig, "test-menu");
+            layer.sync(&mut rig);
+            layer.set_keyboard(&mut rig, Keyboard::OnDemand);
+            assert!(matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::LayerSurface(_))));
+            let menu = Menu::new(&layer.client, &layer.queue.handle(), None);
+            layer.layer.get_popup(&menu.popup);
+            menu.grab(&layer.client);
+            layer.sync(&mut rig);
+            layer.sync(&mut rig);
+            assert!(matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::Popup(_))));
+            let (Reply::Windows { windows }, _) = rig.ask(&Request::ListWindows) else { panic!("no window list") };
+            assert!(windows.iter().all(|w| !w.focused), "a layer menu belongs to no listed window");
+            if hide {
+                layer.client.layer_hidden = true;
+                layer._surface.attach(None, 0, 0);
+                layer._surface.commit();
+                layer.sync(&mut rig);
+            } else {
+                layer.set_keyboard(&mut rig, Keyboard::None);
+            }
+            menu.destroy();
+            layer.sync(&mut rig);
+            rig.step();
+            assert_eq!(keyboard.current_focus(), owner, "hide = {hide}, overlay = {overlay}");
+            layer.layer.destroy();
+            layer._surface.destroy();
+            layer.sync(&mut rig);
+        }
+    });
+}
+
+#[test]
+fn rescue_keeps_personal_windows_off_its_workspace_when_activated() {
+    isolated("input_handler::touch_input_tests::rescue_keeps_personal_windows_off_its_workspace_when_activated", || {
+        let mut rig = Rig::start();
+        let mut editor = Window::framed(&mut rig, 0);
+        let window = rig.state.focused_window().unwrap();
+        let id = window.id();
+        rig.request_ok(Request::Rescue { on: true });
+        assert!(rig.state.space.element_location(&window).is_none());
+        editor.take_enters(&mut rig);
+        let (one, _) = rig.ask(&Request::Activate { id });
+        let (all, _) = rig.ask(&Request::ActivateAll { ids: vec![id] });
+        rig.state.restore_visible_tab(&window);
+        assert_eq!(editor.take_enters(&mut rig), 0);
+        assert!(rig.state.space.element_location(&window).is_none());
+        assert!(matches!((one, all), (Reply::Error { .. }, Reply::Error { .. })));
+        rig.request_ok(Request::Rescue { on: false });
+        rig.request_ok(Request::Activate { id });
+        assert_eq!(rig.state.focused_window().map(|w| w.id()), Some(id));
+    });
+}
+
+#[test]
+fn rescue_puts_away_pinned_windows_and_picture_in_picture_then_restores_both() {
+    isolated("input_handler::touch_input_tests::rescue_puts_away_pinned_windows_and_picture_in_picture_then_restores_both", || {
+        let mut rig = Rig::start();
+        let _player = Window::framed(&mut rig, 0);
+        let video = rig.state.focused_window().unwrap();
+        video.meta().pip.set(true);
+        let _editor = Window::framed(&mut rig, 1);
+        let pinned = rig.state.focused_window().unwrap();
+        assert_ne!(video.id(), pinned.id());
+        rig.state.set_all_workspaces(&pinned, true);
+        let visible = |r: &Rig| [&video, &pinned].map(|w| r.state.space.element_location(w).is_some());
+        assert_eq!(visible(&rig), [true, true]);
+        rig.request_ok(Request::Rescue { on: true });
+        let during = visible(&rig);
+        rig.request_ok(Request::Rescue { on: false });
+        assert_eq!((during, visible(&rig), pinned.meta().all_workspaces.get(), video.meta().pip.get()), ([false, false], [true, true], true, true));
+    });
+}
+
+#[test]
+fn switching_workspaces_preserves_an_exclusive_layer_and_its_menu() {
+    isolated("input_handler::touch_input_tests::switching_workspaces_preserves_an_exclusive_layer_and_its_menu", || {
+        let mut rig = Rig::start();
+        let _editor = Window::framed(&mut rig, 0);
+        let mut layer = KeyboardLayer::open(&mut rig, "deskbar");
+        // Send the first buffer drawn for the layer's configure.
+        layer.sync(&mut rig);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        let owner = keyboard.current_focus();
+        assert!(matches!(owner, Some(crate::focus::KeyboardFocusTarget::LayerSurface(_))));
+        rig.request_ok(Request::SwitchWorkspace { index: 1, output: None });
+        assert_eq!(keyboard.current_focus(), owner);
+
+        let menu = Menu::new(&layer.client, &layer.queue.handle(), None);
+        layer.layer.get_popup(&menu.popup);
+        menu.grab(&layer.client);
+        layer.sync(&mut rig);
+        layer.sync(&mut rig);
+        let popup = keyboard.current_focus();
+        assert!(matches!(popup, Some(crate::focus::KeyboardFocusTarget::Popup(_))));
+        rig.request_ok(Request::SwitchWorkspace { index: 0, output: None });
+        assert_eq!(keyboard.current_focus(), popup);
+        menu.destroy();
+        layer.sync(&mut rig);
+        rig.step();
+        assert_eq!(keyboard.current_focus(), owner);
+    });
+}
+
+#[test]
+fn a_covered_layer_waits_for_its_next_frame_until_a_strip_shows() {
+    use smithay::backend::renderer::{Color32F, damage::OutputDamageTracker, pixman::PixmanRenderer};
+    use std::time::Duration;
+
+    isolated("input_handler::touch_input_tests::a_covered_layer_waits_for_its_next_frame_until_a_strip_shows", || {
+        let mut rig = Rig::start();
+        let mut app = Window::on_panel(&mut rig, 0, false);
+        let cover = rig.state.all_windows().pop().unwrap();
+        rig.state.space.relocate_element(&cover, (WIDTH, 0));
+        let qh = app.queue.handle();
+        let surface = app.client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let layer = app.client.layers.as_ref().unwrap().get_layer_surface(&surface, None, zwlr_layer_shell_v1::Layer::Bottom, "clock".into(), &qh, surface.clone());
+        layer.set_size(200, 150);
+        surface.commit();
+        app.sync(&mut rig);
+        let ask = |rig: &mut Rig, app: &mut Window| {
+            surface.frame(&qh, LayerFrame);
+            surface.commit();
+            app.sync(rig);
+        };
+        let output = &rig.panels[0].clone();
+        let start = rig.state.clock.now();
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let mut tracker = OutputDamageTracker::from_output(output);
+        let mut frame = |rig: &mut Rig, ms| {
+            let state = &mut rig.state;
+            state.pre_repaint(output, start + Duration::from_millis(ms));
+            let (elements, _) = crate::render::output_elements(output, &state.space, [], &mut renderer, None, Color32F::BLACK, false);
+            let (_, states) = tracker.damage_output(1, &elements).unwrap();
+            crate::state::update_primary_scanout_output(&state.space, output, &state.dnd_icon, &state.cursor_status, &states);
+            state.post_repaint(output, None, &states);
+        };
+
+        ask(&mut rig, &mut app);
+        frame(&mut rig, 0);
+        frame(&mut rig, 16);
+        app.sync(&mut rig);
+        assert_eq!(app.client.layer_frames, 1);
+        rig.state.space.relocate_element(&cover, (0, 0));
+        frame(&mut rig, 32);
+        ask(&mut rig, &mut app);
+        frame(&mut rig, 2048);
+        app.sync(&mut rig);
+        assert_eq!(app.client.layer_frames, 1, "the hidden clock was asked to draw again");
+
+        // Reveal one column. The callback requested while covered is due
+        // at the next frame, without a new commit from the clock.
+        rig.state.space.relocate_element(&cover, ((WIDTH - 200) / 2 + 1, 0));
+        frame(&mut rig, 2064);
+        frame(&mut rig, 2080);
+        app.sync(&mut rig);
+        assert_eq!(app.client.layer_frames, 2);
+        ask(&mut rig, &mut app);
+        frame(&mut rig, 2096);
+        app.sync(&mut rig);
+        assert_eq!(app.client.layer_frames, 3);
+    });
+}
+
+#[test]
+fn a_window_shrunk_by_the_scale_gets_its_own_frame_back() {
+    isolated("input_handler::touch_input_tests::a_window_shrunk_by_the_scale_gets_its_own_frame_back", || {
+        let mut rig = Rig::start();
+        rig.state.plug_display("DSI-2", false).unwrap();
+        let mut app = Window::on_panel(&mut rig, 0, false);
+        let window = rig.state.all_windows().pop().unwrap();
+        let id = window.id();
+        let place = |x, y, width, height| Request::Place { id, frame: olo_protocol::Frame { x, y, width, height } };
+        let scale = |value| Request::ConfigureOutput { name: "DSI-1".into(), config: olo_protocol::OutputConfig { scale: Some(value), ..Default::default() } };
+        let drawn = |rig: &mut Rig, app: &mut Window| {
+            rig.state.glide_finish(&window);
+            app.follow_sizes(rig);
+            rig.state.space.element_geometry(&window).unwrap()
+        };
+        rig.request_ok(place(76, 62, 540, 384));
+        let own = drawn(&mut rig, &mut app);
+        assert_eq!((own.size.w, own.size.h), (540, 384));
+        rig.request_ok(scale(2.0));
+        assert_eq!(drawn(&mut rig, &mut app), rig.state.space.output_geometry(&rig.panels[0]).unwrap());
+        rig.request_ok(scale(1.0));
+        assert_eq!(drawn(&mut rig, &mut app), own, "the window kept its temporary size");
+
+        // tsession changes the default between steps, clearing any
+        // connector override. Give back as much room as each step allows.
+        for next in [1.5, 2.0, 1.5, 1.0] {
+            let mut settings = rig.state.settings.clone();
+            settings.display.scale = next;
+            for config in settings.display.outputs.values_mut() {
+                config.scale = None;
+            }
+            rig.state.set_settings(settings);
+            let visible = drawn(&mut rig, &mut app);
+            let screen = rig.state.space.output_geometry(&rig.panels[0]).unwrap();
+            assert_eq!(visible, if next == 1.0 { own } else { screen }, "scale {next}");
+        }
+
+        // A second change can reach app_server before the first configure
+        // reaches the client.
+        rig.request_ok(scale(2.0));
+        rig.request_ok(scale(1.0));
+        assert_eq!(drawn(&mut rig, &mut app), own);
+
+        rig.request_ok(scale(2.0));
+        drawn(&mut rig, &mut app);
+        rig.request_ok(place(12, 20, 260, 190));
+        let chosen = drawn(&mut rig, &mut app);
+        rig.request_ok(scale(1.0));
+        assert_eq!(drawn(&mut rig, &mut app), chosen, "Place supersedes the old frame");
+
+        rig.request_ok(place(76, 62, 540, 384));
+        drawn(&mut rig, &mut app);
+        rig.request_ok(scale(2.0));
+        drawn(&mut rig, &mut app);
+        rig.request_ok(Request::RunShortcut { id: "tile-left".into(), window: Some(id), output: None });
+        drawn(&mut rig, &mut app);
+        rig.request_ok(scale(1.0));
+        let tile = drawn(&mut rig, &mut app);
+        let area = rig.state.tile_area(&rig.panels[0]).unwrap();
+        assert_eq!(tile.loc, area.loc);
+        assert_eq!(tile.size.h, area.size.h);
+        assert!(tile.size.w <= area.size.w / 2, "the old frame overrode the tile");
+
+        // A program choosing a smaller content size needs no Place.
+        rig.request_ok(place(76, 62, 540, 384));
+        drawn(&mut rig, &mut app);
+        rig.request_ok(scale(2.0));
+        drawn(&mut rig, &mut app);
+        app.resize(&mut rig, 245, 170);
+        rig.request_ok(scale(1.0));
+        let own = drawn(&mut rig, &mut app);
+        assert_eq!((own.size.w, own.size.h), (245, 170));
+        assert_ne!(app.told(&mut rig).0, Some((540, 384)));
+    });
+}
+
+#[test]
+fn a_window_sent_to_another_display_stays_there_when_the_scale_returns() {
+    isolated("input_handler::touch_input_tests::a_window_sent_to_another_display_stays_there_when_the_scale_returns", || {
+        let mut rig = Rig::start();
+        let mut app = Window::on_panel(&mut rig, 0, false);
+        let window = rig.state.all_windows().pop().unwrap();
+        let id = window.id();
+        let scale = |value| Request::ConfigureOutput { name: "DSI-1".into(), config: olo_protocol::OutputConfig { scale: Some(value), ..Default::default() } };
+        rig.request_ok(Request::Place { id, frame: olo_protocol::Frame { x: 30, y: 30, width: 500, height: 350 } });
+        app.follow_sizes(&mut rig);
+        rig.request_ok(scale(2.0));
+        app.follow_sizes(&mut rig);
+        rig.request_ok(Request::MoveToWorkspace { id, index: 0, output: Some("DSI-2".into()) });
+        app.follow_sizes(&mut rig);
+        let kept = rig.state.space.element_geometry(&window).unwrap();
+        assert!(rig.state.space.output_geometry(&rig.panels[1]).unwrap().contains_rect(kept));
+        rig.request_ok(scale(1.0));
+        app.follow_sizes(&mut rig);
+        assert_eq!(rig.state.window_output(&window).as_ref(), Some(&rig.panels[1]));
+        assert_eq!(rig.state.space.element_geometry(&window).unwrap().size, kept.size);
+    });
+}
+
+#[test]
+fn shrinking_an_enabled_display_keeps_its_neighbour_window_and_pointer_in_reach() {
+    isolated("input_handler::touch_input_tests::shrinking_an_enabled_display_keeps_its_neighbour_window_and_pointer_in_reach", || {
+        let mut rig = Rig::start();
+        let mut app = Window::on_panel(&mut rig, 0, false);
+        app.follow_sizes(&mut rig);
+        let window = rig.state.all_windows().pop().unwrap();
+        let frame = olo_protocol::Frame { x: 520, y: 360, width: 80, height: 70 };
+        rig.request_ok(Request::Place { id: window.id(), frame });
+        app.follow_sizes(&mut rig);
+        let shrink = |name: &str| Request::ConfigureOutput {
+            name: name.into(),
+            config: olo_protocol::OutputConfig { enabled: Some(true), scale: Some(2.0), ..Default::default() },
+        };
+        rig.request_ok(shrink("DSI-2"));
+        rig.state.warp_pointer((570.0, 420.0).into());
+        rig.request_ok(shrink("DSI-1"));
+        app.follow_sizes(&mut rig);
+        let space = &rig.state.space;
+        let first = space.output_geometry(&rig.panels[0]).unwrap();
+        assert_eq!(space.output_geometry(&rig.panels[1]).unwrap().loc.x, first.size.w);
+        assert!(first.contains_rect(space.element_geometry(&window).unwrap()));
+        assert!(first.to_f64().contains(rig.state.pointer.current_location()));
+    });
+}
+
+#[test]
+fn the_locker_gets_the_display_size_after_a_resize_and_after_rescue() {
+    isolated("input_handler::touch_input_tests::the_locker_gets_the_display_size_after_a_resize_and_after_rescue", || {
+        let mut rig = Rig::start();
+        rig.state.backend_data.allow_resolution_change = true;
+        rig.panels[0].add_mode(smithay::output::Mode { size: (512, 320).into(), refresh: 60_000 });
+        let connection = Connection::from_socket(rig.locker()).unwrap();
+        let mut queue = connection.new_event_queue();
+        let qh = queue.handle();
+        let mut client = Client::default();
+        let _registry = connection.display().get_registry(&qh, ());
+        Window::roundtrip(&mut rig, &connection, &mut queue, &mut client);
+        Window::roundtrip(&mut rig, &connection, &mut queue, &mut client);
+        let lock = client.locker.as_ref().unwrap().lock(&qh, ());
+        let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let output = &client.outputs.values().find(|o| o.name == "DSI-1").unwrap().wl;
+        let _role = lock.get_lock_surface(&surface, output, &qh, ());
+        let mut size = |rig: &mut Rig| {
+            Window::roundtrip(rig, &connection, &mut queue, &mut client);
+            client.lock_size.unwrap()
+        };
+        assert_eq!(size(&mut rig), (640, 480));
+        let mode = Some(olo_protocol::Mode { width: 512, height: 320, refresh: 60_000 });
+        rig.request_ok(Request::ConfigureOutput { name: "DSI-1".into(), config: olo_protocol::OutputConfig { enabled: Some(true), mode, scale: Some(1.0), ..Default::default() } });
+        let resized = size(&mut rig);
+        rig.request_ok(Request::Rescue { on: true });
+        assert_eq!(size(&mut rig), (640, 480));
+        rig.request_ok(Request::Rescue { on: false });
+        assert_eq!([resized, size(&mut rig)], [(512, 320); 2]);
+    });
+}
+
+#[test]
+fn leaving_saver_after_a_failed_rescue_restore_keeps_the_live_mode() {
+    use olo_protocol::power_mode::{Mode, Modes, State};
+
+    isolated("input_handler::touch_input_tests::leaving_saver_after_a_failed_rescue_restore_keeps_the_live_mode", || {
+        let mut rig = Rig::start();
+        rig.state.backend_data.allow_resolution_change = true;
+        let panel = &rig.panels[0];
+        let preferred = panel.preferred_mode().unwrap();
+        let fast = smithay::output::Mode { size: (1744, 972).into(), refresh: 120_000 };
+        let capped = smithay::output::Mode { refresh: 60_000, ..fast };
+        panel.add_mode(fast);
+        panel.add_mode(capped);
+        let mode = olo_protocol::Mode { width: 1744, height: 972, refresh: fast.refresh };
+        rig.state.configure_output("DSI-1", olo_protocol::OutputConfig { mode: Some(mode), scale: Some(1.0), ..Default::default() }).unwrap();
+        assert_eq!(panel.current_mode(), Some(fast));
+        let modes = Modes { active: Mode::PowerSaver, available: Mode::ALL.to_vec(), degraded: None, drivers: vec![] };
+        rig.state.apply_power_policy(State { modes: Some(modes), ..Default::default() });
+
+        let connection = Connection::from_socket(rig.locker()).unwrap();
+        let mut queue = connection.new_event_queue();
+        let qh = queue.handle();
+        let mut client = Client::default();
+        let _registry = connection.display().get_registry(&qh, ());
+        Window::roundtrip(&mut rig, &connection, &mut queue, &mut client);
+        Window::roundtrip(&mut rig, &connection, &mut queue, &mut client);
+        let lock = client.locker.as_ref().unwrap().lock(&qh, ());
+        let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let output = &client.outputs.values().find(|o| o.name == "DSI-1").unwrap().wl;
+        let _role = lock.get_lock_surface(&surface, output, &qh, ());
+        let mut layout = |rig: &mut Rig| {
+            Window::roundtrip(rig, &connection, &mut queue, &mut client);
+            let next = rig.state.space.output_geometry(&rig.panels[1]).unwrap().loc;
+            (rig.panels[0].current_mode().unwrap(), (next.x, next.y), client.lock_size.unwrap())
+        };
+        assert_eq!(layout(&mut rig), (capped, (1744, 0), (1744, 972)));
+        rig.state.enter_rescue();
+        let safe = (preferred, (640, 0), (640, 480));
+        assert_eq!(layout(&mut rig), safe);
+        rig.state.backend_data.refused_refresh = Some(fast.refresh);
+        rig.state.leave_rescue();
+        assert_eq!(layout(&mut rig), safe);
+        rig.state.backend_data.refused_refresh = None;
+        rig.state.apply_power_policy(State::default());
+        assert_eq!(layout(&mut rig), safe);
+    });
+}
 // Bind the private lock protocol on a socket pair. Exercise the keyboard
 // before the locker draws its first buffer, then unlock through the protocol.
 pub(super) fn lock_cycle(rig: &mut Rig, start: impl FnOnce(&mut Rig), locked: impl FnOnce(&mut Rig)) {
@@ -1061,6 +1833,253 @@ pub(super) fn lock_cycle_last(rig: &mut Rig, start: impl FnOnce(&mut Rig), locke
     Window::roundtrip(rig, &connection, &mut queue, &mut client);
     assert!(!rig.state.lock.locked());
     assert!(rig.state.overview.is_none() && !rig.state.hints.active(), "an overlay survived unlock");
+}
+
+#[test]
+fn a_layer_that_gave_up_the_keyboard_while_locked_leaves_the_first_key_to_the_app() {
+    isolated("input_handler::touch_input_tests::a_layer_that_gave_up_the_keyboard_while_locked_leaves_the_first_key_to_the_app", || {
+        use zwlr_layer_surface_v1::KeyboardInteractivity as Keyboard;
+        let mut rig = Rig::start();
+        let mut app = Window::framed(&mut rig, 0);
+        let mut bar = KeyboardLayer::open_with_keyboard(&mut rig, "deskbar", Keyboard::None);
+        bar.client.keyboard = Some(bar.client.seat.as_ref().unwrap().get_keyboard(&bar.queue.handle(), ()));
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        let bar_focused = || matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::LayerSurface(_)));
+        for mode in [Keyboard::Exclusive, Keyboard::None, Keyboard::OnDemand] {
+            // The next drag must take the keyboard on its first commit, before Escape.
+            bar.set_keyboard(&mut rig, Keyboard::Exclusive);
+            assert!(bar_focused(), "Deskbar did not get the keyboard at the start of the drag");
+            lock_cycle(
+                &mut rig,
+                |r| r.state.lock_screen(),
+                |r| {
+                    bar.set_keyboard(r, mode);
+                    assert!(matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::Surface(_))));
+                },
+            );
+            let focused = bar_focused();
+            rig.state.press_physical(&[30]);
+            bar.sync(&mut rig);
+            let first = (focused, app.take_keys(&mut rig), std::mem::take(&mut bar.client.keys));
+            if mode == Keyboard::None {
+                assert_eq!(first, (false, vec![30, 30], vec![]), "the app should get both the press and release of A");
+            } else {
+                assert_eq!(first, (true, vec![], vec![30, 30]), "the layer still wants the keyboard in {mode:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn unlock_skips_a_layer_whose_display_left() {
+    isolated("input_handler::touch_input_tests::unlock_skips_a_layer_whose_display_left", || {
+        let mut rig = Rig::start();
+        // Use separate clients so we can tell which one got the key.
+        let mut bar = Window::framed(&mut rig, 1);
+        let id = rig.state.focused_window().unwrap().id();
+        rig.request_ok(Request::Minimize { id });
+        let mut app = Window::framed(&mut rig, 0);
+        let front = rig.state.focused_window().unwrap();
+        let (surface, layer) = bar.open_deskbar(&mut rig, "DSI-2");
+        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        surface.commit();
+        bar.sync(&mut rig);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        assert!(matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::LayerSurface(_))));
+        let gone = rig.panels[1].clone();
+        lock_cycle_last(
+            &mut rig,
+            |r| r.state.lock_screen(),
+            |_| {},
+            |r| {
+                r.state.test_display_gone(&gone);
+                bar.sync(r);
+                // The client heard Closed but hasn't destroyed its layer yet.
+                assert_eq!(bar.client.layer_closes, 1);
+                assert!(!layer_shows(r, "deskbar"));
+            },
+        );
+        let focused = rig.state.has_keyboard(&front);
+        rig.state.press_physical(&[30]);
+        assert_eq!((focused, app.take_keys(&mut rig), bar.take_keys(&mut rig)), (true, vec![30, 30], vec![]));
+    });
+}
+
+#[test]
+fn unlock_skips_windows_that_withdrew_their_buffers() {
+    isolated("input_handler::touch_input_tests::unlock_skips_windows_that_withdrew_their_buffers", || {
+        use zwlr_layer_surface_v1::KeyboardInteractivity as Keyboard;
+        let mut rig = Rig::start();
+        let mut back = Window::framed(&mut rig, 0);
+        let back_id = rig.state.focused_window().unwrap().id();
+        let mut front = Window::framed(&mut rig, 2);
+        let id = rig.state.focused_window().unwrap().id();
+        rig.request_ok(Request::Activate { id });
+        assert_eq!(rig.state.space.elements().next_back().unwrap().id(), id);
+        let mut bar = KeyboardLayer::open_with_keyboard(&mut rig, "deskbar", Keyboard::None);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        let mut results = Vec::new();
+        for last in [false, true] {
+            bar.set_keyboard(&mut rig, Keyboard::Exclusive);
+            assert!(matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::LayerSurface(_))));
+            lock_cycle(
+                &mut rig,
+                |r| r.state.lock_screen(),
+                |r| {
+                    let leaving = if last { &mut back } else { &mut front };
+                    leaving.unmap_for_good(r);
+                    bar.set_keyboard(r, Keyboard::None);
+                },
+            );
+            let focused = rig.state.focused_window().map(|w| w.id());
+            let cleared = keyboard.current_focus().is_none();
+            rig.state.press_physical(&[30]);
+            results.push((focused, cleared, back.take_keys(&mut rig), front.take_keys(&mut rig)));
+        }
+        assert_eq!(results, [(Some(back_id), false, vec![30, 30], vec![]), (None, true, vec![], vec![])]);
+    });
+}
+
+#[test]
+fn unlock_leaves_a_new_exclusive_request_for_the_next_commit() {
+    isolated("input_handler::touch_input_tests::unlock_leaves_a_new_exclusive_request_for_the_next_commit", || {
+        use zwlr_layer_surface_v1::KeyboardInteractivity as Keyboard;
+        let mut rig = Rig::start();
+        let _app = Window::framed(&mut rig, 0);
+        let front = rig.state.focused_window().unwrap();
+        let mut bar = KeyboardLayer::open_with_keyboard(&mut rig, "deskbar", Keyboard::None);
+        let keyboard = rig.state.seat.get_keyboard().unwrap();
+        let bar_focused = || matches!(keyboard.current_focus(), Some(crate::focus::KeyboardFocusTarget::LayerSurface(_)));
+        lock_cycle(&mut rig, |r| r.state.lock_screen(), |r| bar.set_keyboard(r, Keyboard::Exclusive));
+        assert!(rig.state.has_keyboard(&front));
+        bar._surface.commit();
+        bar.sync(&mut rig);
+        assert!(bar_focused(), "the first commit after unlock should take the keyboard before the first key");
+
+        // A layer that got focus back at unlock has no request left to serve.
+        for release in [false, true] {
+            lock_cycle(
+                &mut rig,
+                |r| r.state.lock_screen(),
+                |r| {
+                    if release {
+                        bar.set_keyboard(r, Keyboard::None);
+                    }
+                    bar.set_keyboard(r, Keyboard::Exclusive);
+                },
+            );
+            assert!(bar_focused());
+            rig.state.focus_window(&front);
+            bar._surface.commit();
+            bar.sync(&mut rig);
+            assert!(rig.state.has_keyboard(&front), "an ordinary commit took focus twice");
+            rig.state.press_physical(&[30]);
+            assert!(bar_focused());
+        }
+    });
+}
+
+/// A locker can replace a window as soon as either its lock role or
+/// its wl_surface goes away. Destroying the other half later must leave
+/// the replacement alone.
+#[test]
+fn a_lock_window_can_be_replaced_in_either_destruction_order() {
+    isolated("input_handler::touch_input_tests::a_lock_window_can_be_replaced_in_either_destruction_order", || {
+        let mut rig = Rig::start();
+        let connection = Connection::from_socket(rig.locker()).unwrap();
+        let mut queue = connection.new_event_queue();
+        let qh = queue.handle();
+        let mut client = Client::default();
+        let _registry = connection.display().get_registry(&qh, ());
+        let mut sync = |rig: &mut Rig, client: &mut Client| Window::roundtrip(rig, &connection, &mut queue, client);
+        sync(&mut rig, &mut client);
+        sync(&mut rig, &mut client);
+        let lock = client.locker.as_ref().unwrap().lock(&qh, ());
+        let compositor = client.compositor.clone().unwrap();
+        let output = client.outputs.values().find(|o| o.name == rig.panels[0].name()).unwrap().wl.clone();
+        let cover = || {
+            let surface = compositor.create_surface(&qh, ());
+            let role = lock.get_lock_surface(&surface, &output, &qh, ());
+            (surface, role)
+        };
+        let (first, first_role) = cover();
+        sync(&mut rig, &mut client);
+        assert!(rig.state.lock.surface_for(&rig.panels[0]).is_some());
+        first_role.destroy();
+        sync(&mut rig, &mut client);
+        assert!(rig.state.lock.surface_for(&rig.panels[0]).is_none(), "the destroyed role still takes input");
+        let (second, second_role) = cover();
+        first.destroy();
+        sync(&mut rig, &mut client);
+        assert!(rig.state.lock.surface_for(&rig.panels[0]).is_some());
+        second.destroy();
+        let (third, third_role) = cover();
+        second_role.destroy();
+        sync(&mut rig, &mut client);
+        assert!(rig.state.lock.surface_for(&rig.panels[0]).is_some());
+
+        // Opening the lid republishes the same panel. The old window
+        // can still be closing when the locker covers the new global.
+        let panel = rig.panels[0].name();
+        rig.state.plug_display(&panel, false).unwrap();
+        rig.state.plug_display(&panel, true).unwrap();
+        sync(&mut rig, &mut client);
+        sync(&mut rig, &mut client);
+        let returned = &client.outputs.values().find(|o| o.name == panel).unwrap().wl;
+        assert_ne!(returned, &output);
+        let surface = compositor.create_surface(&qh, ());
+        let _role = lock.get_lock_surface(&surface, returned, &qh, ());
+        third_role.destroy();
+        third.destroy();
+        sync(&mut rig, &mut client);
+        assert!(rig.state.lock.surface_for(&rig.panels[0]).is_some());
+        assert!(rig.state.lock.locked());
+        lock.unlock_and_destroy();
+        sync(&mut rig, &mut client);
+        assert!(!rig.state.lock.locked());
+    });
+}
+
+#[test]
+fn two_bindings_of_one_output_cannot_take_two_live_lock_windows() {
+    use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Error;
+
+    isolated("input_handler::touch_input_tests::two_bindings_of_one_output_cannot_take_two_live_lock_windows", || {
+        let mut rig = Rig::start();
+        let connection = Connection::from_socket(rig.locker()).unwrap();
+        let mut queue = connection.new_event_queue();
+        let qh = queue.handle();
+        let mut client = Client::default();
+        let registry = connection.display().get_registry(&qh, ());
+        Window::roundtrip(&mut rig, &connection, &mut queue, &mut client);
+        let (&global, output) = client.outputs.iter().next().unwrap();
+        let other = registry.bind(global, 4, &qh, global);
+        let lock = client.locker.as_ref().unwrap().lock(&qh, ());
+        for wl in [&output.wl, &other] {
+            let surface = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+            lock.get_lock_surface(&surface, wl, &qh, ());
+        }
+        let before = client.synced;
+        connection.display().sync(&qh, ());
+        queue.flush().unwrap();
+        rig.until("no answer to the second lock request", |_| {
+            if let Some(guard) = queue.prepare_read()
+                && ready(guard.connection_fd().as_raw_fd(), 0)
+                && guard.read().is_err()
+            {
+                return true;
+            }
+            queue.dispatch_pending(&mut client).unwrap();
+            assert_eq!(client.synced, before, "the compositor accepted a second lock window");
+            false
+        });
+        let error = connection.protocol_error().unwrap();
+        assert_eq!(error.object_interface, "ext_session_lock_v1");
+        assert_eq!(error.code, Error::DuplicateOutput as u32);
+        assert!(rig.state.lock.locked(), "disconnecting the locker unlocked the session");
+        rig.until("the disconnected locker still owns a window", |rig| rig.state.lock.surfaces().next().is_none());
+        lock_cycle(&mut rig, |rig| assert!(rig.state.lock.locked()), |rig| assert_eq!(rig.state.lock.surfaces().count(), 1));
+    });
 }
 
 /// Locked, with a lock window on every display, as olo-lock covers them:
@@ -1201,6 +2220,51 @@ fn the_keyboard_follows_the_login_screens_password_box_to_another_display() {
 fn lock_by_shortcut(rig: &mut Rig, key: u32) {
     rig.state.press_physical(&[29, 125, key]);
     assert!(rig.state.lock.locked(), "the overlay took the Lock shortcut");
+}
+
+#[test]
+fn a_shortcut_letter_never_selects_a_keyboard_hint() {
+    isolated("input_handler::touch_input_tests::a_shortcut_letter_never_selects_a_keyboard_hint", || shortcut_over_letters(false));
+}
+
+#[test]
+fn a_shortcut_letter_never_selects_an_overview_window() {
+    isolated("input_handler::touch_input_tests::a_shortcut_letter_never_selects_an_overview_window", || shortcut_over_letters(true));
+}
+
+fn shortcut_over_letters(overview: bool) {
+    let mut rig = Rig::start();
+    let mut amber = Window::framed(&mut rig, 0);
+    let _blue = Window::framed(&mut rig, 1);
+    let front = rig.state.space.elements().find(|w| w.title() == "Amber").unwrap().clone();
+    let other = rig.state.space.elements().find(|w| w.title() == "Blue").unwrap().clone();
+    rig.state.settings.keyboard.hints = true;
+    rig.state.focus_window(&front);
+    const H: u32 = 35;
+    assert!(rig.state.synthetic_input(olo_protocol::SyntheticEvent::Key { key: H, pressed: true }));
+    let letter = if overview {
+        rig.state.open_overview();
+        rig.state.overview_info().windows.into_iter().find(|w| w.id == other.id()).unwrap().letter.unwrap()
+    } else {
+        rig.state.toggle_hints();
+        let deadline = Instant::now() + HANG_GUARD;
+        while rig.state.hints.showing().is_empty() {
+            rig.step();
+            assert!(Instant::now() < deadline, "waiting for the other window's hint");
+        }
+        rig.state.hints.infos().into_iter().find(|h| h.role == "Window" && h.name.as_deref() == Some("Blue")).unwrap().label
+    };
+    assert!(rig.state.synthetic_input(olo_protocol::SyntheticEvent::Key { key: H, pressed: false }));
+    assert_eq!(amber.take_strokes(&mut rig), [(H, true), (H, false)]);
+    let key = olo_protocol::letters::us_key(letter.to_ascii_lowercase().chars().next().unwrap()).unwrap();
+    for chord in [vec![29, 56, 125, key], vec![125, key], vec![56, key], vec![42, key]] {
+        rig.state.press_physical(&chord);
+        assert_eq!(rig.state.focused_window().as_ref(), Some(&front), "the shortcut {chord:?} chose {letter}");
+        assert!(!amber.take_keys(&mut rig).contains(&key), "the shortcut typed into the window");
+    }
+    // Control alone picks a letter and asks to make that window main.
+    rig.state.press_physical(&[29, key]);
+    assert_eq!(rig.state.focused_window(), Some(other));
 }
 
 #[test]
@@ -1367,6 +2431,38 @@ fn a_late_bar_for_a_disconnected_output_closes_and_can_reopen() {
 }
 
 #[test]
+fn clients_see_the_last_point_of_a_scaled_display() {
+    isolated("input_handler::touch_input_tests::clients_see_the_last_point_of_a_scaled_display", || {
+        let mut rig = Rig::start();
+        let panel = rig.attach_sized("DP-1", 1372, 900);
+        let set = |rig: &mut Rig, scale, rotation| {
+            rig.state.configure_output("DP-1", olo_protocol::OutputConfig { scale: Some(scale), rotation: Some(rotation), ..Default::default() }).unwrap();
+        };
+        set(&mut rig, 3., 0);
+        let mut window = Window::framed(&mut rig, 0);
+        let (&global, seen) = window.client.outputs.iter().find(|(_, o)| o.name == "DP-1").unwrap();
+        window.client.xdg_outputs.as_ref().unwrap().get_xdg_output(&seen.wl, &window.queue.handle(), global);
+        let mut sizes = Vec::new();
+        // An initial bind, an exact division, more than half a point
+        // left over, then a single pixel left over after rotation.
+        for (scale, rotation, expected) in [(3., 0, (458, 300)), (2., 0, (686, 450)), (1.5, 0, (915, 600)), (3., 90, (300, 458))] {
+            if !sizes.is_empty() {
+                set(&mut rig, scale, rotation);
+            }
+            window.sync(&mut rig);
+            let bounds = rig.state.space.output_geometry(&panel).unwrap();
+            assert_eq!((bounds.size.w, bounds.size.h), expected);
+            let x = f64::from(bounds.loc.x + bounds.size.w - 1) + 0.1;
+            let y = f64::from(bounds.loc.y + bounds.size.h - 1) + 0.1;
+            rig.request_ok(Request::Synthetic { events: vec![olo_protocol::SyntheticEvent::Move { x, y }] });
+            assert_eq!(rig.ask(&Request::PointerDisplay).0, Reply::Display { name: Some("DP-1".into()) });
+            sizes.push((expected, window.client.outputs[&global].size));
+        }
+        assert!(sizes.iter().all(|(layout, reported)| Some(*layout) == *reported), "layout and xdg-output sizes: {sizes:?}");
+    });
+}
+
+#[test]
 fn clients_learn_where_a_display_moves_to() {
     isolated("input_handler::touch_input_tests::clients_learn_where_a_display_moves_to", || {
         let mut rig = Rig::start();
@@ -1509,6 +2605,92 @@ fn each_panel_owns_its_touch_switch_and_pointer_gesture() {
 }
 
 #[test]
+fn a_disconnected_controller_cancels_only_the_contacts_it_started() {
+    use olo_protocol::{SyntheticEvent as S, TouchPhase as Phase};
+    use wl_pointer::ButtonState::{Pressed, Released};
+    isolated("input_handler::touch_input_tests::a_disconnected_controller_cancels_only_the_contacts_it_started", || {
+        let mut rig = Rig::start();
+        let panel = test_touch_device(1, "right", "DSI-2");
+        rig.add(&panel);
+        let mut left = Window::on_panel(&mut rig, 0, false);
+        let mut right = Window::on_panel(&mut rig, 1, true);
+        let touch = |slot, phase, x| S::Touch { slot, phase, x, y: 240.0, window: None };
+        let start = |rig: &mut Rig, events| {
+            let (owner, _peer) = crate::ipc::Conn::test_pair();
+            assert_eq!(rig.state.handle_ipc(Request::OwnInput, &owner), Some(Reply::Ok));
+            assert_eq!(rig.state.handle_ipc(Request::Synthetic { events }, &owner), Some(Reply::Ok));
+            owner
+        };
+        let drag = start(&mut rig, vec![touch(0, Phase::Down, 300.0), touch(0, Phase::Motion, 340.0)]);
+        assert_eq!(left.take_buttons(&mut rig), [Pressed]);
+        let duplicate = start(&mut rig, vec![touch(0, Phase::Down, 310.0)]);
+        rig.state.ipc_closed(&duplicate);
+        assert!(left.take_buttons(&mut rig).is_empty());
+        rig.state.ipc_closed(&drag);
+        assert_eq!(left.take_buttons(&mut rig), [Released]);
+        assert!(!rig.state.pointer.is_grabbed());
+
+        let native = start(&mut rig, vec![touch(0, Phase::Down, 960.0)]);
+        assert!(matches!(&right.take_touch(&mut rig)[..], [Touch::Down(_)]));
+        let pending = start(&mut rig, vec![touch(1, Phase::Down, 300.0)]);
+        rig.state.ipc_closed(&pending);
+        assert!(left.take_buttons(&mut rig).is_empty());
+        assert!(right.take_touch(&mut rig).is_empty());
+        rig.state.ipc_closed(&native);
+        assert_eq!(right.take_touch(&mut rig), [Touch::Cancel]);
+        assert!(rig.state.synthetic_input(touch(1, Phase::Down, 300.0)));
+        assert!(rig.state.synthetic_input(touch(1, Phase::Up, 300.0)));
+        assert_eq!(left.take_buttons(&mut rig), [Pressed, Released]);
+
+        rig.down(&panel, Some(0), 0.5, 0.5);
+        let [Touch::Down(id)] = right.take_touch(&mut rig)[..] else { panic!("the panel did not receive a native down") };
+        let second = start(&mut rig, vec![touch(0, Phase::Down, 960.0)]);
+        let [Touch::Down(other)] = right.take_touch(&mut rig)[..] else { panic!("no second native contact") };
+        assert_ne!(id, other);
+        rig.state.ipc_closed(&second);
+        assert_eq!(right.take_touch(&mut rig), [Touch::Up(other)]);
+        let pending = start(&mut rig, vec![touch(0, Phase::Down, 300.0)]);
+        rig.state.ipc_closed(&pending);
+        rig.up(&panel, Some(0));
+        assert_eq!(right.take_touch(&mut rig), [Touch::Up(id)]);
+    });
+}
+
+#[test]
+fn a_synthetic_touch_lift_does_not_click_where_a_mouse_moved() {
+    use olo_protocol::{SyntheticEvent as S, TouchPhase as Phase};
+    isolated("input_handler::touch_input_tests::a_synthetic_touch_lift_does_not_click_where_a_mouse_moved", || {
+        let mut rig = Rig::start();
+        let mut window = Window::on_panel(&mut rig, 0, false);
+        let touch = |phase| S::Touch { slot: 0, phase, x: 300.0, y: 240.0, window: None };
+        assert!(rig.state.synthetic_input(touch(Phase::Down)));
+        assert!(rig.state.synthetic_input(S::Move { x: 400.0, y: 240.0 }));
+        assert!(rig.state.synthetic_input(touch(Phase::Up)));
+        assert!(window.take_buttons(&mut rig).is_empty());
+    });
+}
+
+#[test]
+fn a_disconnected_controller_leaves_a_plain_senders_button_held() {
+    use olo_protocol::SyntheticEvent as S;
+    use wl_pointer::ButtonState::{Pressed, Released};
+    isolated("input_handler::touch_input_tests::a_disconnected_controller_leaves_a_plain_senders_button_held", || {
+        let mut rig = Rig::start();
+        let mut window = Window::on_panel(&mut rig, 0, false);
+        let press = |pressed| S::Button { button: BTN_LEFT, pressed };
+        assert!(rig.state.synthetic_input(S::Move { x: 300.0, y: 240.0 }));
+        assert!(rig.state.synthetic_input(press(true)));
+        let (owner, _peer) = crate::ipc::Conn::test_pair();
+        assert_eq!(rig.state.handle_ipc(Request::OwnInput, &owner), Some(Reply::Ok));
+        assert_eq!(rig.state.handle_ipc(Request::Synthetic { events: vec![press(true)] }, &owner), Some(Reply::Ok));
+        rig.state.ipc_closed(&owner);
+        assert_eq!(window.take_buttons(&mut rig), [Pressed]);
+        assert!(rig.state.synthetic_input(press(false)));
+        assert_eq!(window.take_buttons(&mut rig), [Released]);
+    });
+}
+
+#[test]
 fn native_touch_survives_the_other_panels_pointer_and_cancels_after_a_frame() {
     isolated("input_handler::touch_input_tests::native_touch_survives_the_other_panels_pointer_and_cancels_after_a_frame", || {
         let mut rig = Rig::start();
@@ -1569,6 +2751,9 @@ mod lid_tests;
 #[path = "remote_desktop_tests.rs"]
 mod remote_desktop_tests;
 
+#[path = "security_key_tests.rs"]
+mod security_key_tests;
+
 #[path = "roster_tests.rs"]
 mod roster_tests;
 
@@ -1580,6 +2765,91 @@ mod raise_group_tests;
 
 #[path = "icon_tests.rs"]
 mod icon_tests;
+
+#[test]
+fn a_delayed_unmap_keeps_a_newer_request_for_full_screen() {
+    isolated("input_handler::touch_input_tests::a_delayed_unmap_keeps_a_newer_request_for_full_screen", || {
+        use smithay::{
+            reexports::wayland_server::Resource as _,
+            wayland::compositor::{Barrier, CompositorHandler as _, add_blocker},
+        };
+        let mut outcomes = Vec::new();
+        for parked in [false, true] {
+            let mut rig = Rig::start();
+            let mut app = Window::framed(&mut rig, 0);
+            let window = rig.state.space.elements().find(|w| w.app_id() == "olo.test.touch-0").cloned().unwrap();
+            let panel = rig.state.display_of(&window).unwrap();
+            if parked {
+                rig.state.minimize(&window);
+            }
+            app.follow_sizes(&mut rig);
+
+            // The null commit waits behind the previous picture's fence.
+            // The program asks to come back full screen in the meantime.
+            let surface = window.wl_surface().unwrap().into_owned();
+            let fence = Barrier::new(false);
+            add_blocker(&surface, fence.clone());
+            app._surface.commit();
+            app.unmap(&mut rig);
+            app.go_fullscreen(&mut rig);
+            fence.signal();
+            let display = rig.state.display_handle.clone();
+            rig.state.client_compositor_state(&surface.client().unwrap()).blocker_cleared(&mut rig.state, &display);
+            app.sync(&mut rig);
+            app.sync(&mut rig);
+            if parked {
+                rig.state.restore(&window);
+            }
+            let told = app.told(&mut rig).1;
+            // The backend refreshes output membership before it draws.
+            rig.state.space.refresh();
+            assert!(rig.state.space.outputs_for_element(&window).contains(&panel), "the remapped window is absent from its display");
+            let shown = crate::shell::shown_fullscreen(&rig.state.space, &panel).as_ref() == Some(&window);
+
+            // An ordinary unmap still gives the display back.
+            app.unmap(&mut rig);
+            app.sync(&mut rig);
+            rig.state.space.refresh();
+            assert!(rig.state.space.outputs_for_element(&window).contains(&panel), "the window did not return after the ordinary unmap");
+            let cleared = crate::shell::shown_fullscreen(&rig.state.space, &panel).is_none();
+            outcomes.push((told, shown, cleared));
+        }
+        assert_eq!(outcomes, [(true, true, true); 2], "the app and its display should agree before and after an ordinary unmap");
+    });
+}
+
+#[test]
+fn a_client_shadow_keeps_the_surfaces_origin_in_the_window_listing() {
+    isolated("input_handler::touch_input_tests::a_client_shadow_keeps_the_surfaces_origin_in_the_window_listing", || {
+        use wayland_client::protocol::wl_output::Transform;
+        let mut rig = Rig::start();
+        let mut app = Window::open(&mut rig, 0, false, false);
+        let listed = |rig: &mut Rig| {
+            let (Reply::Windows { windows }, _) = rig.ask(&Request::ListWindows) else { panic!("no window list") };
+            let w = windows.iter().find(|w| w.app_id == "olo.test.touch-0").unwrap();
+            (w.content.unwrap(), serde_json::to_value(w).unwrap())
+        };
+        assert!(listed(&mut rig).1.get("surface_frame").is_none());
+        let qh = app.queue.handle();
+        let file = tempfile::tempfile().unwrap();
+        let size = WIDTH * HEIGHT * 4;
+        file.set_len(size as u64).unwrap();
+        let pool = app.client.shm.as_ref().unwrap().create_pool(file.as_fd(), size, &qh, ());
+        // A client-side title bar casts more shadow below the window than above.
+        for (scale, transform, width, height) in [(1, Transform::Normal, WIDTH, HEIGHT), (2, Transform::_90, HEIGHT / 2, WIDTH / 2)] {
+            let buffer = pool.create_buffer(0, WIDTH, HEIGHT, WIDTH * 4, wl_shm::Format::Xrgb8888, &qh, ());
+            app._surface.set_buffer_scale(scale);
+            app._surface.set_buffer_transform(transform);
+            app._surface.attach(Some(&buffer), 0, 0);
+            app._xdg.set_window_geometry(17, 11, width - 34, height - 32);
+            app._surface.commit();
+            app.sync(&mut rig);
+            let (content, reported) = listed(&mut rig);
+            assert_eq!((content.width, content.height), (width - 34, height - 32));
+            assert_eq!(reported["surface_frame"], serde_json::json!({ "x": content.x - 17, "y": content.y - 11, "width": width, "height": height }));
+        }
+    });
+}
 
 /// A framed window that its app takes from the screen (a null buffer)
 /// and shows again keeps its frame.
@@ -1666,6 +2936,96 @@ fn a_window_whose_app_asks_for_a_frame_while_away_comes_back_framed() {
         app.sync(&mut rig);
         assert!(window.has_ssd(), "its app asked for Olo's frame while it was away, and it came back with none");
     });
+}
+
+/// Arrange moves only the windows it names. The third window fills the
+/// same display independently of the pair, even after the margins change.
+#[test]
+fn independent_arrangements_keep_their_shared_edges_when_the_area_shrinks() {
+    use crate::shell::WindowElement;
+    fn open(rig: &mut Rig, reload: bool) -> ([Window; 3], [WindowElement; 3]) {
+        let mut apps = [0, 2, 4].map(|n| if reload { Window::mapped(rig, n, false, false, ClientState::default()).0 } else { Window::on_panel(rig, n, false) });
+        for (app, width) in apps.iter_mut().zip([360, 200, 1]) {
+            app._toplevel.set_min_size(width, 80);
+            app._surface.commit();
+            app.follow_sizes(rig);
+        }
+        let windows = [0, 2, 4].map(|n| rig.state.all_windows().into_iter().find(|w| w.app_id() == format!("olo.test.touch-{n}")).unwrap());
+        (apps, windows)
+    }
+    #[track_caller]
+    fn check(rig: &mut Rig, apps: &mut [Window; 3], windows: &[WindowElement; 3], panel: usize) {
+        for (window, app) in windows.iter().zip(apps) {
+            rig.state.glide_finish(window);
+            app.follow_sizes(rig);
+        }
+        let area = rig.state.tile_area(&rig.panels[panel]).unwrap();
+        let [left, right, whole] = windows.each_ref().map(|w| rig.state.space.element_geometry(w).unwrap());
+        assert_eq!(whole, area);
+        assert_eq!(left.loc, area.loc);
+        assert!(left.size.w >= 360 && right.size.w >= 200);
+        assert_eq!(left.loc.x + left.size.w, right.loc.x, "{left:?} and {right:?}");
+        assert_eq!(right.loc.x + right.size.w, area.loc.x + area.size.w);
+    }
+    crate::test_panels::isolated_with_env(
+        "input_handler::touch_input_tests::independent_arrangements_keep_their_shared_edges_when_the_area_shrinks",
+        &[("WAYLAND_DISPLAY", "wayland-arrange")],
+        || {
+            let mut rig = Rig::start();
+            rig.state.settings.tiling.gap = 0;
+            rig.state.settings.tiling.margin = 0;
+            let (mut apps, windows) = open(&mut rig, false);
+            let place = |i: usize, x, w| olo_protocol::Placement { id: windows[i].id(), x, y: 0.0, w, h: 1.0 };
+            rig.request_ok(Request::Activate { id: windows[0].id() });
+            rig.request_ok(Request::Arrange { windows: vec![place(0, 0.0, 0.5), place(1, 0.5, 0.5)] });
+            rig.request_ok(Request::Arrange { windows: vec![place(2, 0.0, 1.0)] });
+            check(&mut rig, &mut apps, &windows, 0);
+            // A panel reserves room on its first commit, then folds away.
+            use zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
+            let mut panel = KeyboardLayer::uncommitted(&mut rig, "test-panel", KeyboardInteractivity::None);
+            panel.layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left);
+            panel.layer.set_size(40, 0);
+            for width in [40, 0] {
+                panel.layer.set_exclusive_zone(width);
+                panel._surface.commit();
+                panel.sync(&mut rig);
+                panel.sync(&mut rig);
+                assert_eq!(rig.state.tile_area(&rig.panels[0]).unwrap().size.w, WIDTH - width);
+                check(&mut rig, &mut apps, &windows, 0);
+            }
+            panel.layer.destroy();
+            panel._surface.destroy();
+            panel.sync(&mut rig);
+            rig.state.settings.tiling.margin = 20;
+            rig.state.tiling_space_changed();
+            check(&mut rig, &mut apps, &windows, 0);
+
+            // Take the right window out of the pair and put it back with Undo.
+            rig.request_ok(Request::Arrange { windows: vec![place(1, 0.0, 1.0)] });
+            rig.state.glide_finish(&windows[1]);
+            apps[1].follow_sizes(&mut rig);
+            assert_eq!(rig.state.space.element_geometry(&windows[1]), rig.state.tile_area(&rig.panels[0]));
+            rig.state.undo_window_arrangement();
+            check(&mut rig, &mut apps, &windows, 0);
+            // Keep the fixture's 1x panel at 1x on reconnect. At the default
+            // 2x the whole display is narrower than the left window alone.
+            rig.state.settings.display.config_mut(&crate::desktop::display_key(&rig.panels[0]), "DSI-1").scale = Some(1.0);
+            rig.state.plug_display("DSI-1", false).unwrap();
+            check(&mut rig, &mut apps, &windows, 1);
+            rig.state.plug_display("DSI-1", true).unwrap();
+            check(&mut rig, &mut apps, &windows, 0);
+
+            rig.state.save_layout();
+            for app in &mut apps {
+                app.accept_close(&mut rig);
+            }
+            rig.state.layout = crate::layout::load();
+            let (mut apps, windows) = open(&mut rig, true);
+            rig.state.settings.tiling.margin = 24;
+            rig.state.tiling_space_changed();
+            check(&mut rig, &mut apps, &windows, 0);
+        },
+    );
 }
 
 /// A window zoomed along one axis keeps its span as its app destroys

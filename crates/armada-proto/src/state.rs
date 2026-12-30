@@ -26,6 +26,8 @@ pub const FOLDER_TRUST_TOOL: &str = "folder_trust";
 /// permission checks (Claude Code's "Bypass Permissions mode", an agent with Full
 /// Permissions): a person's to answer, in the agent's terminal, never an agent's.
 pub const FULL_PERMISSIONS_DIALOG: &str = "full_permissions_warning";
+/// Claude Code asks a person how to proceed when auto mode cannot check actions.
+pub const CLAUDE_AUTO_CHECK_DIALOG: &str = "claude_auto_check_unavailable";
 /// Codex's screen over a conversation its shared background server still holds ("This
 /// conversation is open in another app … press R to continue here"): a person's to
 /// answer, when the other app has let go. Seen, 0.174.
@@ -357,6 +359,10 @@ pub struct AgentView {
     /// provider's key may be one). None from a daemon from before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_names: Vec<String>,
+    /// Whether this agent's PI_CODING_AGENT_DIR matches the host's Pi folder.
+    /// The daemon compares the paths without sending either one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pi_default_folder: bool,
     /// The tools its harness is denied (`policy.deny_tools`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_tools: Vec<String>,

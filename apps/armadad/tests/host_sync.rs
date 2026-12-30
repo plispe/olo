@@ -23,6 +23,8 @@
 //!    and a helper that ends well is believed only once the screens it left are that release:
 //!    unchanged, without `bin/olo-screen` or without their record, the install has failed.
 
+#[path = "../../../tools/dev/test_isolated.rs"]
+mod isolated;
 #[path = "../src/test_dir.rs"]
 mod test_dir;
 
@@ -268,16 +270,7 @@ impl ScratchHost {
 
     fn activity_items(&self) -> ActivityPage {
         let reply = self
-            .ask(Request::ActivityList {
-                tree_id: "p".into(),
-                kinds: Vec::new(),
-                archived: false,
-                before_seq: None,
-                limit: 50,
-                news_after: None,
-                sort: None,
-                skip: 0,
-            })
+            .ask(Request::ActivityList { tree_id: "p".into(), kinds: Vec::new(), archived: false, before_seq: None, limit: 50, news_after: None, sort: None, skip: 0, counts: false })
             .expect("daemon answers ActivityList");
         assert!(reply.ok, "ActivityList failed: {:?}", reply.error);
         match reply.data {
@@ -610,7 +603,10 @@ fn an_official_daemon_replaces_a_forks_screens_of_its_tag_and_version_and_checks
         let mut updates = 0;
         loop {
             match host.next_push(&mut pushes) {
-                ServerPush::ScreensUpdated(_) => updates += 1,
+                ServerPush::ScreenInventoryUpdated(view) if view.complete => {
+                    assert!(view.revision.is_some(), "case {case}: unnumbered screen refresh");
+                    updates += 1;
+                }
                 ServerPush::ProvidersUpdated(_) if fails.is_none() => break,
                 ServerPush::PresenceUpdated(people) if people.iter().any(|p| p.handle == "kim") => break,
                 _ => {}
@@ -1134,6 +1130,9 @@ fn issue209_host_with_unavailable_inventory() -> ScratchHost {
 #[test]
 fn issue209_failed_handoff_resumes_screen_retries_and_confirmed_update() {
     use olo_armada_proto::HostScreensUpdatePhase;
+    if !isolated::here(issue209_failed_handoff_resumes_screen_retries_and_confirmed_update) {
+        return;
+    }
     let mut host = ScratchHost::new("inventory-handoff");
     issue209_seed_unavailable_inventory(&mut host);
     let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_olo-armadad")).unwrap();
@@ -1160,8 +1159,9 @@ fn issue209_failed_handoff_resumes_screen_retries_and_confirmed_update() {
     let mut pushes = host.subscribe("dana");
     let flag = host.home.join("fail-list");
     std::fs::write(&flag, "").unwrap();
-    let inventory = host.ask(Request::ScreenInventory).unwrap();
-    assert!(matches!(inventory.data, Some(ResponseData::ScreenInventory(inventory)) if !inventory.complete));
+    let Some(ResponseData::ScreenInventory(inventory)) = host.ask(Request::ScreenInventory).unwrap().data else { panic!("expected a screen inventory") };
+    assert!(!inventory.complete);
+    let failed = inventory.revision.expect("the failed listing has a read number");
     let deadline = Instant::now() + Duration::from_secs(4);
     while std::fs::read_to_string(host.home.join("failed-list")).unwrap_or_default().lines().count() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -1176,7 +1176,11 @@ fn issue209_failed_handoff_resumes_screen_retries_and_confirmed_update() {
         match pushes.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                if matches!(serde_json::from_str::<ServerPush>(&line), Ok(ServerPush::ScreensUpdated(rows)) if rows.iter().any(|s| s.screen_id == "qa" && s.running)) {
+                if let ServerPush::ScreenInventoryUpdated(view) = serde_json::from_str(&line).unwrap()
+                    && view.complete
+                    && view.revision.is_some_and(|revision| revision > failed)
+                    && view.screens.iter().any(|s| s.screen_id == "qa" && s.running)
+                {
                     recovered = true;
                     break;
                 }

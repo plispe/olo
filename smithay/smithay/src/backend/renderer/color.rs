@@ -98,7 +98,7 @@ impl ColorSource {
 /// (Olo) A surface's colours: what the client said its buffers hold (an
 /// image description, wp_color_management_v1), drawn converted from it.
 /// Cached state, so it applies with the surface's next commit (a
-/// synchronized subsurface's with its parent's). None: sRGB.
+/// synchronized subsurface's with its parent's). None means sRGB.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SurfaceColor(pub Option<ColorSource>);
 

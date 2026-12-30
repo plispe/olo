@@ -11,7 +11,6 @@ enum Page {
     Fleet,
     Ports,
     Pins,
-    Activity,
     Vault,
     Integrations,
     Providers,
@@ -20,6 +19,12 @@ enum Page {
 const MOVES: [&str; 4] = ["board.decisions", "board.blocked", "board.doing", "board.next"];
 
 impl ArmadaApp {
+    /// In a narrow tile the sidebar can take the whole page. The
+    /// selection is still there when the person returns to the page.
+    pub(super) fn page_actions_covered(&self) -> bool {
+        self.side_pane.alone() && self.side_pane.showing() && matches!(self.action_page(), Page::Bar("Job" | "Screen") | Page::Vault)
+    }
+
     fn sortable_list(&self, cx: &Cx<Self>) -> Option<&ListModel> {
         if self.helm.active || self.is_disconnected() {
             return None;
@@ -57,7 +62,7 @@ impl ArmadaApp {
                 BoardView::Ports => Page::Ports,
             },
             MainTab::Pins => Page::Pins,
-            MainTab::Activity => Page::Activity,
+            MainTab::Activity => Page::Bar("Item"),
             MainTab::Agent if self.shown_file_manager().is_some() => Page::Bar("Files"),
             MainTab::Agent => Page::Bar("Agent"),
             MainTab::Vault => Page::Vault,
@@ -68,6 +73,9 @@ impl ArmadaApp {
     }
 
     pub(super) fn page_actions(&self, view: Menu, cx: &Cx<Self>) -> Menu {
+        if self.page_actions_covered() {
+            return view;
+        }
         let view = view.separator();
         let actions = || Menu::new("Actions").open_with("Actions…", "page.actions");
         let view = match self.action_page() {
@@ -86,15 +94,19 @@ impl ArmadaApp {
             Page::Fleet => view.submenu(actions().submenu(self.fleet_destinations())),
             Page::Ports => view.submenu(self.port_actions(actions())),
             Page::Pins => view.submenu(self.pin_actions(actions(), cx)),
-            Page::Activity => view.submenu(self.activity_actions(actions())),
             Page::Vault => view.submenu(self.vault_actions(actions())),
             Page::Integrations => view.submenu(self.integration_actions(actions())),
             Page::Providers => view.submenu(self.provider_actions(actions())),
         };
+        // (Activity's kinds, as its search's `kind:`.)
+        let view = if self.tab == MainTab::Activity && !self.helm.active { view.submenu(self.activity_show_menu()) } else { view };
         view.item("Sort by Column…", "page.sort").enabled(self.sortable_list(cx).is_some()).item("Review Notice…", "page.notice").enabled(!self.helm.active && self.notice_drawn.get())
     }
 
     pub(super) fn page_command(&mut self, command: &str, cx: &mut Cx<Self>) -> bool {
+        if command != "focus.menu" && self.page_actions_covered() {
+            return false;
+        }
         let page = self.action_page();
         match command {
             "focus.menu" => return menu::focus_menu_bar(cx),
@@ -114,7 +126,20 @@ impl ArmadaApp {
                     self.notice_key.focus(cx);
                 }
             }
-            "fleet.choose" | "vault.share" | "integrations.scope" | "providers.program" | "providers.mode" => return menu::open_submenu(cx, command),
+            "fleet.choose" => return menu::open_submenu(cx, command),
+            "vault.share" | "integrations.scope" | "providers.program" | "providers.mode" => {
+                // A shortcut opens the same menu as a click. Keep View’s
+                // submenu when the field gives way to a table or a narrow
+                // window leaves out the button.
+                let opened = match (page, command) {
+                    (Page::Vault, "vault.share") => self.open_vault_share_menu(cx),
+                    (Page::Integrations, "integrations.scope") => self.integrations.open_scope(cx),
+                    (Page::Providers, "providers.program") => self.pool_pane.program_menu.open(cx),
+                    (Page::Providers, "providers.mode") => self.pool_pane.mode_menu.open(cx),
+                    _ => false,
+                };
+                return opened || menu::open_submenu(cx, command);
+            }
             // Recheck the selection and the host when a menu left open
             // across an update sends its command.
             _ if !self.menus(cx).iter().any(|m| m.find_action(command).is_some_and(|a| a.enabled)) => return false,
@@ -136,6 +161,7 @@ impl ArmadaApp {
                 }
                 Page::Fleet => return self.fleet_command(command, cx),
                 Page::Bar("Job") => return self.job_command(command, cx),
+                Page::Bar("Item") => return self.activity_command(command, cx),
                 Page::Ports => self.message(
                     Msg::Ports(match command {
                         "ports.forward" => ports_view::Action::New,
@@ -147,7 +173,6 @@ impl ArmadaApp {
                     cx,
                 ),
                 Page::Pins => return self.pin_action_command(command, cx),
-                Page::Activity => return self.activity_command(command, cx),
                 Page::Vault => return self.vault_command(command, cx),
                 Page::Integrations => return self.integration_command(command, cx),
                 Page::Providers => return self.provider_command(command, cx),

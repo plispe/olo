@@ -1,9 +1,11 @@
+mod bidi;
 mod font_fallbacks;
 mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
 
+pub use bidi::BidiLayout;
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
@@ -33,6 +35,18 @@ use std::{
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FontId(pub usize);
+
+/// Optional adjustments to a resolved outline. The font's advances
+/// and shaping stay the same. Color glyphs keep their own pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontRaster {
+    /// Keep the original stroke instead of thickening small text.
+    pub no_smoothing: bool,
+    /// Add weight only to a face lighter than semibold.
+    pub synthesize_bold: bool,
+    /// Slant an upright face.
+    pub synthesize_italic: bool,
+}
 
 /// An opaque identifier for a specific font family.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
@@ -119,8 +133,9 @@ impl TextSystem {
     /// Olo: lays out a line of a secret (a password shown on request) as
     /// [`layout_line_now`](Self::layout_line_now) does, with nothing of
     /// its text kept: the caches outlive what showed it. Paint it with
-    /// [`Painter::paint_glyphs`](crate::Painter::paint_glyphs), never as
-    /// a `ShapedLine`, which holds its text.
+    /// [`Painter::paint_glyphs`](crate::Painter::paint_glyphs), or lay it
+    /// out with [`WindowTextSystem::shape_secret_line`] and let go of that
+    /// line, which holds its text, with what showed it.
     pub fn layout_secret_line(&self, text: &str, font_size: Pixels, runs: &[TextRun]) -> LineLayout {
         self.platform_text_system.layout_secret_line(text, font_size, &self.font_runs(runs))
     }
@@ -143,6 +158,14 @@ impl TextSystem {
     /// a face only the system has is there when text first asks for it.
     pub fn preload_system_fonts(&self) {
         self.platform_text_system.preload_system_fonts();
+    }
+
+    /// Look up missing characters together on a worker before laying out
+    /// many short labels. Layout still chooses the faces and shapes the text.
+    pub fn preload_fallbacks(&self, font: &Font, chars: &[char]) {
+        if !chars.is_empty() {
+            self.platform_text_system.preload_fallbacks(self.resolve_font(font), chars);
+        }
     }
 
     /// Get a list of all available font names from the operating system.
@@ -252,6 +275,12 @@ impl TextSystem {
         }
 
         panic!("failed to resolve font '{}' or any of the fallbacks: {}", font.family, self.fallback_font_stack.iter().map(|fallback| &fallback.family).join(", "));
+    }
+
+    /// Resolve a drawing variant after shaping. Use the resulting ID
+    /// when painting each glyph, including those from a fallback face.
+    pub fn raster_face(&self, id: FontId, raster: FontRaster) -> FontId {
+        self.platform_text_system.raster_face(id, raster)
     }
 
     /// Get the bounding box for the given font and font size.
@@ -610,6 +639,25 @@ impl WindowTextSystem {
     pub fn shape_line(&self, text: SharedString, font_size: Pixels, runs: &[TextRun], force_width: Option<Pixels>) -> ShapedLine {
         debug_assert!(text.find('\n').is_none(), "text argument should not contain newlines");
 
+        let layout = self.layout_line_as(&text, font_size, runs, force_width);
+
+        ShapedLine { layout, text, decoration_runs: Self::decorations(runs) }
+    }
+
+    /// Olo: [`shape_line`](Self::shape_line) for a line of a secret (a
+    /// password shown on request): laid out by
+    /// [`TextSystem::layout_secret_line`], so no cache keeps its text. The
+    /// line itself holds it: let go of it with what showed the secret.
+    pub fn shape_secret_line(&self, text: SharedString, font_size: Pixels, runs: &[TextRun]) -> ShapedLine {
+        debug_assert!(text.find('\n').is_none(), "text argument should not contain newlines");
+
+        let layout = Arc::new(self.layout_secret_line(&text, font_size, runs));
+
+        ShapedLine { layout, text, decoration_runs: Self::decorations(runs) }
+    }
+
+    /// What `runs` say of a line besides its glyphs, neighbours alike as one.
+    fn decorations(runs: &[TextRun]) -> line::DecorationRuns {
         // (Room for them all at once: a coloured line's list isn't grown
         // run by run.)
         let mut decoration_runs = line::DecorationRuns::with_capacity(runs.len());
@@ -625,10 +673,7 @@ impl WindowTextSystem {
             }
             decoration_runs.push(DecorationRun { len: run.len as u32, color: run.color, background_color: run.background_color, underline: run.underline, strikethrough: run.strikethrough });
         }
-
-        let layout = self.layout_line_as(&text, font_size, runs, force_width);
-
-        ShapedLine { layout, text, decoration_runs }
+        decoration_runs
     }
 
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
@@ -707,7 +752,11 @@ impl WindowTextSystem {
             }
 
             let next_color = runs.peek().map(|run| run.color);
-            if font_runs.is_empty() && rows_left == Some(1) && following && let Some(run) = runs.peek() {
+            if font_runs.is_empty()
+                && rows_left == Some(1)
+                && following
+                && let Some(run) = runs.peek()
+            {
                 let font_id = self.resolve_font_after(&run.font, &mut last_font);
                 font_runs.push(FontRun { len: 0, font_id, size: run.size });
             }
@@ -716,17 +765,16 @@ impl WindowTextSystem {
             if clipped {
                 let last_visible = layout.runs().iter().rev().flat_map(|run| run.glyphs.iter().rev()).find(|glyph| glyph.index < line_text.len());
                 let at = last_visible.map_or(0, |glyph| glyph.index);
-                let color = decoration_runs.iter().scan(0, |end, run| {
-                    *end += run.len as usize;
-                    Some((*end, run.color))
-                }).find(|(end, _)| at < *end).map(|(_, color)| color).or(next_color);
-                decoration_runs.push(DecorationRun {
-                    len: "…".len() as u32,
-                    color: color.unwrap_or_else(crate::black),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                });
+                let color = decoration_runs
+                    .iter()
+                    .scan(0, |end, run| {
+                        *end += run.len as usize;
+                        Some((*end, run.color))
+                    })
+                    .find(|(end, _)| at < *end)
+                    .map(|(_, color)| color)
+                    .or(next_color);
+                decoration_runs.push(DecorationRun { len: "…".len() as u32, color: color.unwrap_or_else(crate::black), background_color: None, underline: None, strikethrough: None });
             }
             rows += 1 + layout.wrap_boundaries.len();
 
@@ -1144,12 +1192,8 @@ impl FontFamilyStyles {
         // Keep the contrast of Regular (400) and Bold (700). At equal
         // distances choose the heavier weight, then match the other axes.
         let target = normal.weight.0 + 300.0;
-        let bold = self
-            .styles
-            .iter()
-            .filter(|s| s.weight > normal.weight)
-            .min_by_key(|s| ((s.weight.0 - target).abs().to_bits(), s.weight.0 < target, s.other_axes != normal.other_axes))
-            .unwrap_or(normal);
+        let bold =
+            self.styles.iter().filter(|s| s.weight > normal.weight).min_by_key(|s| ((s.weight.0 - target).abs().to_bits(), s.weight.0 < target, s.other_axes != normal.other_axes)).unwrap_or(normal);
         Some(FontStyleSelection { normal, bold, missing: requested.is_none() && (!name.is_empty() || legacy_weight != FontWeight::NORMAL) })
     }
 }
@@ -1274,6 +1318,57 @@ pub(crate) fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'
 mod olo_shaping_speed {
     use super::*;
 
+    #[test]
+    fn bidi_words_cross_font_boundaries_and_carets_follow_the_letters() {
+        let ts = WindowTextSystem::new(TextSystem::standalone());
+        let run = |len, family| TextRun { len, font: crate::font(family), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None };
+        for text in ["אב גד", "اب جد"] {
+            let line = ts.shape_line(text.into(), px(16.0), &[run(4, "Noto Sans"), run(1, "Noto Sans Mono"), run(4, "Noto Sans")], None);
+            let mut glyphs: Vec<_> = line.runs.iter().flat_map(|r| &r.glyphs).collect();
+            glyphs.sort_by(|a, b| a.position.x.0.total_cmp(&b.position.x.0));
+            assert_eq!(glyphs.iter().map(|g| g.index).collect::<Vec<_>>(), [7, 5, 4, 2, 0], "{text}");
+            assert_eq!(line.x_for_index(0), line.width);
+            assert_eq!(line.x_for_index(text.len()), px(0.0));
+            for at in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                assert_eq!(line.closest_index_for_x(line.x_for_index(at)), at, "{text} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn bidi_selection_skips_unselected_digits_and_wraps_in_reading_order() {
+        let ts = WindowTextSystem::new(TextSystem::standalone());
+        let shape = |text: &'static str, width, limit| {
+            let run = TextRun { len: text.len(), font: crate::font("Noto Sans"), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None };
+            ts.shape_text(text.into(), px(16.0), &[run], width, limit).unwrap().remove(0)
+        };
+        let rects = |line: &WrappedLine, bytes| line.range_rects(crate::point(px(0.), px(0.)), px(20.), crate::TextAlign::Left, None, bytes);
+        let line = shape("ab אב 12", None, None);
+        let selected = rects(&line, 1..7);
+        let digits = rects(&line, 8..10);
+        assert_eq!(selected.len(), 2, "{selected:?}");
+        assert!(selected.iter().all(|r| r.size.width > px(0.) && !r.contains(&digits[0].center())));
+        let room = shape("אב גד", None, None).width() + px(0.1);
+        let text = "אב גד הו";
+        let line = shape(text, Some(room), None);
+        let starts: Vec<_> = line.wrap_boundaries().iter().map(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].index).collect();
+        assert_eq!(starts, [10]);
+        for (start, y) in [(0, 0.0), (10, 20.0)] {
+            let first = rects(&line, start..start + 2)[0];
+            let second = rects(&line, start + 2..start + 4)[0];
+            assert!(first.left() > second.left() && first.top() == px(y), "{first:?}, {second:?}");
+            assert!(first.right() <= room, "{first:?} exceeds {room:?}");
+            let at = crate::point(first.right() - px(0.2), first.center().y);
+            assert_eq!(line.closest_index_for_position(at, px(20.0)), Ok(start));
+        }
+        let cut = shape(text, Some(room), Some(1));
+        let first = rects(&cut, 0..2)[0];
+        let hit = |x| cut.index_for_position(crate::point(x, first.center().y), px(20.0));
+        assert_eq!(hit(first.right() - px(0.2)), Ok(0));
+        assert_eq!(hit(px(0.2)), Err(text.len()), "the ellipsis is on the left");
+        assert!(rects(&cut, 10..text.len()).is_empty());
+    }
+
     /// Olo: plain ASCII shaped by words places every glyph where shaping
     /// the line whole does (a non-ASCII letter at the end makes it go
     /// whole), in Noto Sans and Noto Sans Mono.
@@ -1324,15 +1419,9 @@ mod olo_shaping_speed {
     #[test]
     fn locale_figures_keep_their_units_on_the_last_row() {
         let ts = WindowTextSystem::new(TextSystem::standalone());
-        let run = |len| TextRun {
-            len, font: crate::font("Noto Sans"), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None,
-        };
+        let run = |len| TextRun { len, font: crate::font("Noto Sans"), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None };
         let shape = |s: &'static str| ts.shape_line(s.into(), px(12.0), &[run(s.len())], None);
-        for (text, room, expected) in [
-            ("CPU 12 345,6 % busy", "CPU 12 345,6 %", "CPU…"),
-            ("Used 120 MB today", "Used 120 MB", "Used…"),
-            ("1234567890 today", "12345…", "12345…"),
-        ] {
+        for (text, room, expected) in [("CPU 12 345,6 % busy", "CPU 12 345,6 %", "CPU…"), ("Used 120 MB today", "Used 120 MB", "Used…"), ("1234567890 today", "12345…", "12345…")] {
             let cut = ts.shape_text(text.into(), px(12.0), &[run(text.len())], Some(shape(room).width + px(0.1)), Some(1)).unwrap();
             let actual: Vec<_> = cut[0].runs().iter().flat_map(|r| r.glyphs.iter().map(|g| g.id)).collect();
             let drawn: Vec<_> = shape(expected).runs.iter().flat_map(|r| r.glyphs.iter().map(|g| g.id)).collect();
@@ -1343,9 +1432,7 @@ mod olo_shaping_speed {
     #[test]
     fn a_clamped_hard_break_draws_an_ellipsis_without_a_wrap_width() {
         let ts = WindowTextSystem::new(TextSystem::standalone());
-        let run = |len| TextRun {
-            len, font: crate::font("Noto Sans"), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None,
-        };
+        let run = |len| TextRun { len, font: crate::font("Noto Sans"), color: crate::black(), background_color: None, underline: None, strikethrough: None, size: None };
         let font_size = px(12.0);
         let expected = ts.shape_line("Map…".into(), font_size, &[run("Map…".len())], None);
         let full = ts.shape_text("Map".into(), font_size, &[run(3)], None, Some(1)).unwrap();

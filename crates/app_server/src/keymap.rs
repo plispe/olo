@@ -221,7 +221,8 @@ impl From<&olo_protocol::KeyboardSettings> for Options {
     fn from(k: &olo_protocol::KeyboardSettings) -> Self {
         Options {
             command: k.profile.command_key,
-            caps_lock_control: k.profile.caps_lock_control,
+            // (Not while Caps Lock is the Hyper key: `hyper`.)
+            caps_lock_control: k.profile.caps_lock_is_control(),
             frame_tabs: false,
             palette_on_tap: k.profile.palette_on_tap,
             hints: k.hints,
@@ -252,6 +253,19 @@ fn super_key(key: u32) -> bool {
     matches!(key, LEFTMETA | RIGHTMETA)
 }
 
+/// The modifier that programs see for the physical `key`, if it is one and
+/// not the command key. `captured`: to a program that captured the
+/// keyboard, each is itself. (Caps Lock is Control for one too: what the
+/// person made of it, as with Alt and Super that change places.)
+fn modifier(key: u32, opts: Options, captured: bool) -> Option<u32> {
+    match key {
+        CAPSLOCK => opts.caps_lock_control.then_some(LEFTCTRL),
+        LEFTMETA | RIGHTMETA if !captured && opts.command == CommandKey::Alt => Some(LEFTALT),
+        RIGHTCTRL if !captured && opts.command != CommandKey::Control => Some(LEFTCTRL),
+        _ => MODIFIERS.contains(&key).then_some(key),
+    }
+}
+
 /// What a physical key that is down produced, so its release undoes exactly
 /// that, whatever has changed since.
 #[derive(Debug, Default)]
@@ -262,8 +276,9 @@ struct Held {
     cmd: bool,
     /// It is a Super key.
     sup: bool,
-    /// It lifted ⌘'s Ctrl (⌘← is Home, not Ctrl+Home): put it back after.
-    restore_ctrl: bool,
+    /// This key changed Command's modifiers, for example by adding Shift
+    /// for Copy in a terminal or lifting Ctrl for Home.
+    translated: bool,
     /// It pressed another program's grabbed chord: its release goes there.
     grab: Option<Chord>,
 }
@@ -309,6 +324,11 @@ pub struct Keymap {
     grabs: Vec<Chord>,
     /// The next key is a shortcut being recorded.
     recording: bool,
+    /// The window in front has captured the keyboard (`keyboard_capture`):
+    /// it gets each key as it is pressed.
+    captured: bool,
+    /// The chords that release the keyboard then.
+    release: Vec<Chord>,
     /// Control going down and up on its own, for a double press
     /// (keyboard hints).
     ctrl_presses: Option<CtrlPresses>,
@@ -410,7 +430,8 @@ impl Keymap {
         let (letters, layout) = (std::mem::take(&mut self.letters), self.layout);
         let app_chords = std::mem::take(&mut self.app_chords);
         let local_prefixes = std::mem::take(&mut self.local_prefixes);
-        *self = Keymap { bindings, grabs, recording, chrome, letters, layout, app_chords, local_prefixes, ..Keymap::default() };
+        let release = std::mem::take(&mut self.release);
+        *self = Keymap { bindings, grabs, recording, chrome, letters, layout, app_chords, local_prefixes, release, ..Keymap::default() };
         out
     }
 
@@ -548,6 +569,70 @@ impl Keymap {
         self.grabs = grabs;
     }
 
+    /// The chords that release the keyboard from the window that captured
+    /// it.
+    pub fn set_release(&mut self, release: Vec<Chord>) {
+        self.release = release;
+    }
+
+    /// Whether the window in front gets each key as it is pressed.
+    pub fn captured(&self) -> bool {
+        self.captured
+    }
+
+    /// The window in front captures the keyboard, or no longer does. What
+    /// it saw go down comes up, so no key sticks there: the modifiers of
+    /// the shortcut that released the keyboard above all. One still held
+    /// goes down again, as what it is from here on, once a key needs it.
+    pub fn set_captured(&mut self, on: bool, opts: Options) -> Vec<Out> {
+        let mut out = Vec::new();
+        if std::mem::replace(&mut self.captured, on) == on {
+            return out;
+        }
+        if self.switching.take().is_some() {
+            out.push(Out::Action(Action::SwitchDone));
+        }
+        if self.chord_let_go() {
+            out.push(Out::Action(Action::ChordEnded));
+        }
+        let mut down: Vec<u32> = self.down.drain().map(|(k, _)| k).collect();
+        // (A chord's key before its modifiers, as a person lets them go.)
+        down.sort_by_key(|k| (MODIFIERS.contains(k), *k));
+        out.extend(down.into_iter().map(|k| Out::Key(k, false)));
+        (self.cmd_keys, self.cmd_ctrl, self.super_used, self.ctrl_presses) = (0, false, true, None);
+        self.lifted.clear();
+        for (&key, h) in &mut self.held {
+            h.release.clear();
+            (h.cmd, h.translated) = (false, false);
+            if !on && command_key(key, opts) {
+                h.cmd = true;
+                self.cmd_keys += 1;
+            } else if let Some(modifier) = modifier(key, opts, on) {
+                h.release.push(modifier);
+                self.lifted.push(modifier);
+            }
+        }
+        out
+    }
+
+    /// A key goes down while the window in front has captured the
+    /// keyboard.
+    fn press_captured(&mut self, key: u32, opts: Options, out: &mut Vec<Out>) {
+        let mut h = Held { sup: super_key(key), ..Held::default() };
+        // (No tap of Super, nor of Control.)
+        self.super_keys += u32::from(h.sup);
+        (self.super_used, self.ctrl_presses) = (true, None);
+        if self.release.contains(&self.chord(key)) {
+            out.push(Out::Action(Action::Shortcut(Shortcut::ReleaseKeyboardCapture)));
+        } else {
+            self.restore_lifted(out);
+            let to = modifier(key, opts, true).unwrap_or(key);
+            self.emit_press(to, out);
+            h.release.push(to);
+        }
+        self.held.insert(key, h);
+    }
+
     /// Whether `chord` is one of app_server's own shortcuts (or begins
     /// some).
     pub fn is_bound(&self, chord: Chord) -> bool {
@@ -645,10 +730,21 @@ impl Keymap {
 
     fn emit_press(&mut self, key: u32, out: &mut Vec<Out>) {
         let n = self.down.entry(key).or_insert(0);
-        *n += 1;
-        if *n == 1 {
-            out.push(Out::Key(key, true));
+        if *n != 0 {
+            if MODIFIERS.contains(&key) {
+                *n += 1;
+                return;
+            }
+            // Command+Left and Command+Up both send Home. Release the
+            // first Home so the editor sees the second press with Ctrl.
+            // Only the new holder can release it now.
+            for held in self.held.values_mut() {
+                held.release.retain(|&k| k != key);
+            }
+            out.push(Out::Key(key, false));
         }
+        *n = 1;
+        out.push(Out::Key(key, true));
     }
 
     fn emit_release(&mut self, key: u32, out: &mut Vec<Out>) {
@@ -694,8 +790,8 @@ impl Keymap {
     /// down until the physical key comes up.
     fn finish_translation(&mut self, out: &mut Vec<Out>) {
         let mut modifiers = Vec::new();
-        for h in self.held.values_mut().filter(|h| h.restore_ctrl) {
-            h.restore_ctrl = false;
+        for h in self.held.values_mut().filter(|h| h.translated) {
+            h.translated = false;
             if h.release.len() > 1 {
                 modifiers.extend(h.release.drain(1..));
             }
@@ -711,22 +807,23 @@ impl Keymap {
         if self.cmd_keys == 0 {
             return;
         }
+        self.finish_translation(out);
         if self.cmd_ctrl {
             self.cmd_ctrl = false;
             self.emit_release(CMD_CTRL, out);
-        } else {
-            self.finish_translation(out);
         }
-        h.restore_ctrl = true;
+        h.translated = true;
     }
 
     /// Command+Left sends Home, but a following Command+A still
     /// means Select All while Left is held.
     fn restore_command_ctrl(&mut self, out: &mut Vec<Out>) {
-        if self.cmd_keys > 0 && !self.cmd_ctrl {
+        if self.cmd_keys > 0 {
             self.finish_translation(out);
-            self.cmd_ctrl = true;
-            self.emit_press(CMD_CTRL, out);
+            if !self.cmd_ctrl {
+                self.cmd_ctrl = true;
+                self.emit_press(CMD_CTRL, out);
+            }
         }
     }
 
@@ -821,6 +918,9 @@ impl Keymap {
             // A duplicate press (two devices, or a stuck state): ignore.
             return;
         }
+        if self.captured {
+            return self.press_captured(key, opts, out);
+        }
         if opts.hints {
             // Control on its own, nothing else down (⌘, Shift, a letter),
             // starts a double press or is its second.
@@ -842,7 +942,9 @@ impl Keymap {
         let mut h = Held { sup: super_key(key), ..Held::default() };
         if command_key(key, opts) {
             self.cmd_keys += 1;
-            self.restore_command_ctrl(out);
+            if !self.cmd_ctrl {
+                self.restore_command_ctrl(out);
+            }
             h.cmd = true;
             self.held.insert(key, h);
             return;
@@ -1092,10 +1194,13 @@ impl Keymap {
                 LEFT | RIGHT | UP | DOWN | HOME | END | PAGEUP | PAGEDOWN | BACKSPACE | DELETE if !opts.mac() => false,
                 _ if terminal && !shift && !ctrl => {
                     // ⌘C in a terminal is Ctrl+Shift+C (copy), not ^C.
-                    self.restore_command_ctrl(out);
+                    if !self.cmd_ctrl {
+                        self.restore_command_ctrl(out);
+                    }
                     self.emit_press(LEFTSHIFT, out);
                     self.emit_press(key, out);
                     h.release.extend([key, LEFTSHIFT]);
+                    h.translated = true;
                     true
                 }
                 _ => false,
@@ -1137,14 +1242,13 @@ impl Keymap {
         if h.cmd {
             self.cmd_keys = self.cmd_keys.saturating_sub(1);
             if self.cmd_keys == 0 {
+                self.finish_translation(out);
                 if self.cmd_ctrl {
                     self.cmd_ctrl = false;
                     self.emit_release(CMD_CTRL, out);
-                } else {
-                    self.finish_translation(out);
                 }
             }
-        } else if h.restore_ctrl {
+        } else if h.translated && !self.cmd_ctrl {
             self.restore_command_ctrl(out);
         }
         if let Some(sw) = self.switching
@@ -1257,6 +1361,26 @@ mod tests {
     }
 
     #[test]
+    fn a_second_shortcut_can_press_home_or_end_while_the_first_is_held() {
+        for (first, second, target) in [(LEFT, UP, HOME), (RIGHT, DOWN, END), (LEFT, BACKSPACE, HOME)] {
+            let mut r = Rig::new();
+            r.focus = Focus::Other;
+            r.down(LEFTMETA);
+            assert_eq!(r.down(first), [Key(RIGHTCTRL, false), Key(target, true)]);
+            if second == BACKSPACE {
+                // The editor needs Shift+Home before Backspace to delete to the start of the line.
+                assert_eq!(r.down(second), [Key(LEFTSHIFT, true), Key(HOME, false), Key(HOME, true), Key(HOME, false), Key(LEFTSHIFT, false), Key(BACKSPACE, true)]);
+                assert_eq!(r.up(second), [Key(BACKSPACE, false), Key(RIGHTCTRL, true)]);
+            } else {
+                assert_eq!(r.down(second), [Key(RIGHTCTRL, true), Key(target, false), Key(target, true)]);
+                assert_eq!(r.up(second), [Key(target, false)]);
+            }
+            assert!(r.up(first).is_empty());
+            assert_eq!(r.up(LEFTMETA), [Key(RIGHTCTRL, false)]);
+        }
+    }
+
+    #[test]
     fn command_reaches_the_next_key_before_a_translated_key_goes_up() {
         let cases: &[(Focus, &[u32])] = &[
             (Focus::Browser, &[LEFTBRACE]),
@@ -1265,6 +1389,9 @@ mod tests {
             (Focus::Other, &[RIGHT]),
             (Focus::Terminal, &[UP]),
             (Focus::Terminal, &[DOWN]),
+            (Focus::Terminal, &[C]),
+            (Focus::Terminal, &[C, LEFT]),
+            (Focus::Terminal, &[LEFT, C]),
             (Focus::Other, &[BACKSPACE]),
             (Focus::Browser, &[LEFTBRACE, RIGHTBRACE]),
             (Focus::Browser, &[LEFT, LEFTBRACE]),
@@ -1302,7 +1429,11 @@ mod tests {
                         let mods = |keys: Vec<u32>| keys.into_iter().filter(|k| MODIFIERS.contains(k)).collect::<Vec<_>>();
                         send(LEFTMETA, true);
                         for &key in held {
-                            let expected = if matches!(key, LEFTBRACE | RIGHTBRACE) { &[LEFTALT][..] } else { &[] };
+                            let expected = match key {
+                                LEFTBRACE | RIGHTBRACE => &[LEFTALT][..],
+                                C => &[RIGHTCTRL, LEFTSHIFT][..],
+                                _ => &[],
+                            };
                             assert_eq!(mods(send(key, true)), expected, "Command+{key} during {held:?}");
                         }
                         for &key in &release[..a_at] {

@@ -25,7 +25,7 @@
 //! for it coming, and neither does a link named by one: a caller makes
 //! its paths absolute (`std::path::absolute`). Dropping the [`Watch`]
 //! stops it. Tracker keeps its own watcher
-//! (`apps/tracker/src/watch.rs`), which also reads what changed for its
+//! (`crates/folder-view/src/watch.rs`), which also reads what changed for its
 //! windows.
 //!
 //! What a change costs follows the change, not how much is followed (the
@@ -36,6 +36,9 @@
 //! paths touched. A [`Watch`] grows and shrinks by what changed in it
 //! ([`Watch::add`], [`Watch::remove`]); [`Watch::set`] looks only at what
 //! differs from what it followed.
+
+mod saves;
+pub use saves::follow_saves;
 
 use olo_sync::Mutex;
 use std::{
@@ -61,6 +64,10 @@ const ENTRY_CHANGES: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FR
 
 /// Events that say a folder's items (or a file's contents) changed.
 const MASK: u32 = ENTRY_CHANGES | libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR | libc::IN_EXCL_UNLINK;
+
+/// A missing path can appear when a name or permissions change. Writes
+/// to other files in the same folder needn't wake the reader.
+const WAITING: u32 = MASK & !(libc::IN_MODIFY | libc::IN_CLOSE_WRITE);
 
 type Changed = Arc<dyn Fn(&[PathBuf]) + Send + Sync>;
 
@@ -119,6 +126,17 @@ impl Watch {
         st.paths.get(path).is_some_and(|f| f.told.covered)
     }
 
+    /// Those of `paths` with no kernel watch of their own: the kernel refused it (every
+    /// watch in use, a folder that can't be read), or nothing is there. Something new in
+    /// such a folder isn't told, though [`Watch::covers`] counts the watch on the folder
+    /// above, which says when it comes or goes.
+    pub fn unwatched<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+        let mut paths = paths.into_iter();
+        let Some(s) = service() else { return paths.cloned().collect() };
+        let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        paths.by_ref().filter(|p| st.dirs.get(*p).is_none_or(|dir| dir.wd.is_none())).cloned().collect()
+    }
+
     /// Follow `paths` no more.
     pub fn remove(&self, paths: impl IntoIterator<Item = PathBuf>) {
         let paths: Vec<PathBuf> = paths.into_iter().collect();
@@ -164,13 +182,33 @@ impl Drop for Watch {
 /// to the app) with those of `paths` that changed, whenever any do: a
 /// file written, replaced, made or removed, a folder's items coming,
 /// going or changing; for a folder, the items in it that changed come
-/// too (after it), so a caller can pass over what isn't its business.
+/// too (after it), so a caller can pass over what isn't its business. A
+/// folder that comes alone is to be looked at whole: it came, went or was
+/// made again, or the kernel lost count of what changed.
 /// A call on its way as the [`Watch`] is dropped still comes, once, just
 /// after. A `changed` that panics is reported as any panic is, and the
 /// program's other watches are still told. None if the kernel has no
 /// inotify to give.
 pub fn watch(paths: impl IntoIterator<Item = PathBuf>, changed: impl Fn(&[PathBuf]) + Send + Sync + 'static) -> Option<Watch> {
     watch_with(paths, None, Arc::new(changed))
+}
+
+/// Have `read` read `paths` now, before this returns, and those of them that
+/// change whenever they do, as [`watch`] says it. They are watched from
+/// before the first read, so what is written meanwhile isn't missed; and one
+/// read is made at a time, so what `read` passed on last is what it read
+/// last. None if they can't be watched: read once then.
+pub fn follow(paths: impl IntoIterator<Item = PathBuf>, read: impl Fn(&[PathBuf]) + Send + Sync + 'static) -> Option<Watch> {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    let one = Mutex::new(());
+    let read = Arc::new(move |changed: &[PathBuf]| {
+        let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+        read(changed);
+    });
+    let again = read.clone();
+    let watch = watch(paths.iter().cloned(), move |changed| again(changed));
+    read(&paths);
+    watch
 }
 
 /// Follow directories for entries appearing, disappearing or changing names.
@@ -196,12 +234,14 @@ fn watch_with(paths: impl IntoIterator<Item = PathBuf>, entry_files: Option<&'st
     Some(Watch { id })
 }
 
-/// A watcher's paths in the order given (what it's told comes in that
-/// order), and each one's place in it.
+/// Removing a path can move another into its slot. Keep the order
+/// callers gave us separately so removal stays constant time.
 #[derive(Default)]
 struct Places {
     list: Vec<PathBuf>,
-    at: HashMap<PathBuf, usize>,
+    /// Each path's delivery order and current slot in `list`.
+    at: HashMap<PathBuf, (u64, usize)>,
+    next: u64,
 }
 
 impl Places {
@@ -218,17 +258,18 @@ impl Places {
         if self.at.contains_key(p) {
             return false;
         }
-        self.at.insert(p.to_owned(), self.list.len());
+        self.at.insert(p.to_owned(), (self.next, self.list.len()));
+        self.next += 1;
         self.list.push(p.to_owned());
         true
     }
 
     /// False if it wasn't there.
     fn take(&mut self, p: &Path) -> bool {
-        let Some(i) = self.at.remove(p) else { return false };
+        let Some((_, i)) = self.at.remove(p) else { return false };
         self.list.swap_remove(i);
         if let Some(moved) = self.list.get(i) {
-            self.at.insert(moved.clone(), i);
+            self.at.get_mut(moved).unwrap().1 = i;
         }
         true
     }
@@ -274,8 +315,19 @@ struct Told {
     heard_by: [Option<i32>; 2],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test has happen on this thread between the look at a path that isn't there and
+    /// the watch of the folder above it: another program making it just then.
+    static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The nearest folder above `p` that's there.
 fn above(p: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(act) = MEANWHILE.take() {
+        act();
+    }
     let mut up = p.parent();
     while let Some(d) = up {
         if d.is_dir() {
@@ -355,7 +407,7 @@ fn inode(p: &Path) -> (u64, u64) {
 }
 
 /// A file or folder watched: its watch (None while it can't be: gone, or
-/// the kernel refused), the inode it watches, and how many paths want
+/// the kernel refused), which one that watches, and how many paths want
 /// it.
 struct Dir {
     wd: Option<i32>,
@@ -363,6 +415,8 @@ struct Dir {
     /// that isn't known (a watch made by path: [`add_watch`]).
     ino: Option<(u64, u64)>,
     wanted: usize,
+    /// How many of those paths also need writes to the folder's items.
+    writes: usize,
 }
 
 struct State {
@@ -389,6 +443,10 @@ struct State {
     /// the watch thread (a second follower joining): the next burst
     /// tells them.
     to_tell: HashSet<PathBuf>,
+    /// Report these folders without item names until the next delivery.
+    /// A new watch can miss the first files, including when another
+    /// listener installed it before the watch thread read the events.
+    relist: HashSet<PathBuf>,
 }
 
 /// What a burst of events said.
@@ -402,6 +460,14 @@ struct Burst {
     moved: Vec<PathBuf>,
     /// The kernel lost count: everything may have changed.
     overflow: bool,
+}
+
+/// The first path in the range tells us whether a change to this name
+/// can affect anything we follow, even when only a descendant is listed.
+fn at_or_under<'a, T>(paths: &'a BTreeMap<PathBuf, T>, item: &Path) -> Option<&'a Path> {
+    use std::ops::Bound::{Included, Unbounded};
+    let (first, _) = paths.range::<Path, _>((Included(item), Unbounded)).next()?;
+    first.starts_with(item).then_some(first.as_path())
 }
 
 impl State {
@@ -442,11 +508,12 @@ impl State {
     /// is made in it). Its own is left out only where a link names
     /// nothing in its own folder, which hears the file come, and where a
     /// file that can't be watched itself is heard by name from its
-    /// folder.
+    /// folder. The folder misses writes through another hard link.
     fn covered(&self, p: &Path, there: bool, dirs: &[Option<PathBuf>; 2], target: Option<&Path>) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
         let placed = || dirs.iter().flatten();
         let own = || dirs[0].is_some() || !there && target.and_then(above) == dirs[1];
-        let whole = || dirs[0].is_some() || !there || !p.is_dir();
+        let whole = || dirs[0].is_some() || !there || std::fs::metadata(p).is_ok_and(|m| !m.is_dir() && m.nlink() == 1);
         placed().next().is_some() && placed().all(|d| self.dirs.get(d).is_some_and(|dir| dir.wd.is_some())) && if target.is_some() { own() } else { whole() }
     }
 
@@ -468,11 +535,6 @@ impl State {
         }
     }
 
-    /// Whether a followed link names `item` or a path under it.
-    fn names_at_or_under(&self, item: &Path) -> bool {
-        !self.targets.is_empty() && self.targets.range(item.to_owned()..).next().is_some_and(|(t, _)| t.starts_with(item))
-    }
-
     /// What's to be watched for `p`, wanted: itself if it's there (a
     /// link's folder too), the folder above if it isn't (or can't be
     /// watched itself). Looked at again once the watches are made, and
@@ -492,9 +554,7 @@ impl State {
                 break;
             }
             let old = std::mem::replace(&mut placed, self.place_as(p, now));
-            for d in old.1.iter().flatten() {
-                self.unwant(d);
-            }
+            self.unplace(old);
         }
         placed
     }
@@ -506,23 +566,30 @@ impl State {
         // (A link's folder before the link: what it names changed after
         // that is heard there, and its watch made again.)
         for d in dirs.iter().rev().flatten() {
-            self.want(d);
+            self.want(d, there || target.is_some());
             #[cfg(test)]
             step(p, When::Wanted(d.clone()));
         }
         if there && self.dirs.get(p).is_none_or(|d| d.wd.is_none()) {
-            self.unwant(p);
+            self.unwant(p, true);
             // (A link's folder is wanted already.)
+            let exists = p.exists();
             let up = dirs[1].clone().or_else(|| {
                 let up = above(p);
                 if let Some(u) = &up {
-                    self.want(u);
+                    self.want(u, exists || target.is_some());
                 }
                 up
             });
-            return (p.exists(), [None, up], target);
+            return (exists, [None, up], target);
         }
         (there, dirs, target)
+    }
+
+    fn unplace(&mut self, (there, dirs, target): Look) {
+        for d in dirs.iter().flatten() {
+            self.unwant(d, there || target.is_some());
+        }
     }
 
     /// One less does.
@@ -534,10 +601,9 @@ impl State {
         {
             // (A call owed to those it had isn't for one following it next.)
             self.to_tell.remove(p);
+            self.relist.remove(p);
             self.name_target(p, f.target.as_deref(), None);
-            for d in f.dirs.iter().flatten() {
-                self.unwant(d);
-            }
+            self.unplace((f.told.there, f.dirs, f.target));
         }
     }
 
@@ -561,8 +627,11 @@ impl State {
         let named = std::mem::replace(&mut f.target, target.clone());
         let old = std::mem::replace(&mut f.dirs, dirs);
         self.name_target(p, named.as_deref(), target.as_deref());
-        for d in old.iter().flatten() {
-            self.unwant(d);
+        self.unplace((was.there, old, named));
+        // Only the first watch hears the items. A link's containing
+        // folder can change while its target stays the same.
+        if was.heard_by[0] != now.heard_by[0] {
+            self.relist.insert(p.to_owned());
         }
         now != was
     }
@@ -587,21 +656,23 @@ impl State {
     /// file, the same watch, isn't removed. Where others wanted it and
     /// its watch changes (to another, to none, or from none), what rests
     /// on it is looked at again (`to_look`).
-    fn want(&mut self, d: &Path) {
-        let (old, shared) = match self.dirs.get_mut(d) {
+    fn want(&mut self, d: &Path, writes: bool) {
+        let (old, shared, writes) = match self.dirs.get_mut(d) {
             Some(dir) => {
                 dir.wanted += 1;
-                if dir.wd.is_some() && dir.ino == Some(inode(d)) {
+                let broaden = writes && dir.writes == 0;
+                dir.writes += usize::from(writes);
+                if !broaden && dir.wd.is_some() && dir.ino == Some(inode(d)) {
                     return;
                 }
-                (dir.wd, true)
+                (dir.wd, true, dir.writes != 0)
             }
             None => {
-                self.dirs.insert(d.to_owned(), Dir { wd: None, ino: None, wanted: 1 });
-                (None, false)
+                self.dirs.insert(d.to_owned(), Dir { wd: None, ino: None, wanted: 1, writes: usize::from(writes) });
+                (None, false, writes)
             }
         };
-        let made = add_watch(&self.fd, d);
+        let made = add_watch(&self.fd, d, writes);
         let new = made.map(|(wd, _)| wd);
         if new != old {
             if let Some(wd) = old {
@@ -628,14 +699,49 @@ impl State {
                 self.by_wd.remove(&wd);
                 // SAFETY: valid fd; a stale wd just fails.
                 unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+            } else {
+                self.wait_for_names(wd);
             }
         }
     }
 
-    fn unwant(&mut self, d: &Path) {
+    /// The last observer of a folder's contents left. Other names may
+    /// share this watch, so narrow it only on the same, pinned directory
+    /// and only if every remaining listener is waiting for a name.
+    fn wait_for_names(&self, wd: i32) {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let Some(names) = self.by_wd.get(&wd) else { return };
+        if names.iter().any(|name| self.dirs[name].writes != 0) {
+            return;
+        }
+        let Some((path, ino)) = names.iter().find_map(|p| Some((p, self.dirs[p].ino?))) else { return };
+        let Ok(file) = olo_files::file::open_path(path, libc::O_PATH) else { return };
+        if !file.metadata().is_ok_and(|m| (m.dev(), m.ino()) == ino) {
+            return;
+        }
+        let pin = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        // A deleted directory's inode can be reused before we read the
+        // deletion. Verify the watch number without dropping any events.
+        let Ok(current) = set_watch(&self.fd, &pin, WAITING | libc::IN_MASK_ADD) else { return };
+        if current == wd {
+            let _ = set_watch(&self.fd, &pin, WAITING);
+        } else if !self.by_wd.contains_key(&current) {
+            // SAFETY: this new watch has no users.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), current) };
+        }
+    }
+
+    fn unwant(&mut self, d: &Path, writes: bool) {
         let Some(dir) = self.dirs.get_mut(d) else { return };
         dir.wanted -= 1;
+        dir.writes -= usize::from(writes);
         if dir.wanted > 0 {
+            if writes
+                && dir.writes == 0
+                && let Some(wd) = dir.wd
+            {
+                self.wait_for_names(wd);
+            }
             return;
         }
         let wd = dir.wd;
@@ -706,6 +812,7 @@ impl State {
                             burst.listings.insert(n.clone());
                         }
                         burst.touched.insert(n.clone());
+                        self.relist.insert(n.clone());
                         burst.moved.push(n);
                     }
                     continue;
@@ -730,19 +837,19 @@ impl State {
                         if track_entries {
                             burst.listings.insert(dir.clone());
                         }
-                        // (A path followed, by its own name: a link made,
-                        // pointed elsewhere, or a file in its place, whose
-                        // own watch is on what it named before; told to a
-                        // watcher of its folder's items too, which the
-                        // folder now named holds. Or what a link names, or
-                        // a folder on the way to it, come or gone.)
-                        let followed = self.paths.contains_key(&item);
-                        if followed && track_entries {
+                        // A new symlink to a folder lacks IN_ISDIR. It
+                        // can still bring every path under it into view.
+                        let followed = at_or_under(&self.paths, &item);
+                        if track_entries && followed == Some(item.as_path()) {
                             burst.listings.insert(item.clone());
                         }
-                        if ev.mask & libc::IN_ISDIR != 0 || followed || self.names_at_or_under(&item) {
+                        if followed.is_some() || at_or_under(&self.targets, &item).is_some() {
                             burst.moved.push(item.clone());
                         }
+                    } else if ev.mask & libc::IN_ATTRIB != 0 && self.paths.get(&item).is_some_and(|f| f.dirs[0].is_none()) {
+                        // A permission change can let us watch the file
+                        // itself again, including writes via other names.
+                        burst.moved.push(item.clone());
                     }
                     burst.touched.insert(item);
                     burst.touched.insert(dir.clone());
@@ -761,8 +868,12 @@ impl State {
         let mut flipped = std::mem::take(&mut self.to_tell);
         moved.append(&mut self.to_look);
         if overflow {
-            // Too much to say what: everything followed changed, and is
-            // looked at again.
+            // A lost IN_IGNORED can leave us with a watch number the
+            // kernel has retired. Check every watch again even if the
+            // replacement file got the same inode number.
+            for dir in self.dirs.values_mut() {
+                dir.ino = None;
+            }
             let all: Vec<PathBuf> = self.paths.keys().cloned().collect();
             for p in &all {
                 self.again(p);
@@ -791,10 +902,11 @@ impl State {
             self.again(&p);
             flipped.insert(p);
         }
+        let relist = std::mem::take(&mut self.relist);
         let mut out = Vec::new();
         for w in self.watchers.values() {
             let selected = if w.entry_files.is_some() && !overflow { &listings } else { &touched };
-            let mut hit: Vec<usize> = selected.iter().chain(&flipped).filter_map(|p| w.paths.at.get(p).copied()).collect();
+            let mut hit: Vec<_> = selected.iter().chain(&flipped).filter_map(|p| w.paths.at.get(p).copied()).collect();
             if let Some(files) = w.entry_files {
                 for p in &touched {
                     if p.file_name().and_then(OsStr::to_str).is_some_and(|n| files.contains(&n))
@@ -809,15 +921,22 @@ impl State {
             }
             hit.sort_unstable();
             hit.dedup();
-            let mut paths: Vec<PathBuf> = hit.into_iter().map(|i| w.paths.list[i].clone()).collect();
-            // The items that changed in folders followed.
-            if w.entry_files.is_none() {
-                paths.extend(touched.iter().filter(|t| t.parent().is_some_and(|d| w.paths.at.contains_key(d)) && !w.paths.at.contains_key(*t)).cloned());
+            let mut paths: Vec<PathBuf> = hit.into_iter().map(|(_, i)| w.paths.list[i].clone()).collect();
+            // Supply item names only when the folder watch saw the whole burst.
+            if w.entry_files.is_none() && !overflow {
+                paths.extend(touched.iter().filter(|t| t.parent().is_some_and(|d| w.paths.at.contains_key(d) && !relist.contains(d)) && !w.paths.at.contains_key(*t)).cloned());
             }
             out.push((w.changed.clone(), paths));
         }
         out
     }
+}
+
+fn set_watch(fd: &OwnedFd, path: &Path, mask: u32) -> std::io::Result<i32> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: valid fd and NUL-terminated path.
+    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) };
+    if wd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(wd) }
 }
 
 /// Watches the file `d` names now, and says the watch and that file's
@@ -827,31 +946,28 @@ impl State {
 /// (or away and back) left the watch on one file and the inode of
 /// another. With no handle (every descriptor in use), or no /proc,
 /// `d` is watched by path, which needs none, and no inode is said.
-fn add_watch(fd: &OwnedFd, d: &Path) -> Option<(i32, Option<(u64, u64)>)> {
+fn add_watch(fd: &OwnedFd, d: &Path, writes: bool) -> Option<(i32, Option<(u64, u64)>)> {
     use std::os::unix::fs::MetadataExt as _;
-    let watch = |path: &Path, mask: u32| -> std::io::Result<i32> {
-        let c = CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: valid fd and NUL-terminated path.
-        let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) };
-        if wd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(wd) }
-    };
+    // A directory reached by another name can already have a listener
+    // for writes. Never replace its mask with a narrower one here.
+    let directory = if writes { MASK } else { WAITING };
     let by_path = || {
-        let mask = if d.is_dir() { MASK } else { FILE_MASK };
+        let mask = if d.is_dir() { directory } else { FILE_MASK };
         #[cfg(test)]
         step(d, When::Watching);
         // (Added to what a watch of the same file has: `d` named another
         // file just now, perhaps, a folder watched for another path,
         // whose items went unheard once its mask was a file's.)
-        watch(d, mask | libc::IN_MASK_ADD).map(|wd| (wd, None))
+        set_watch(fd, d, mask | libc::IN_MASK_ADD).map(|wd| (wd, None))
     };
     let made = match olo_files::file::open_path(d, libc::O_PATH) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
         Err(_) => by_path(),
         Ok(file) => file.metadata().and_then(|m| {
-            let mask = if m.is_dir() { MASK } else { FILE_MASK };
+            let mask = if m.is_dir() { directory } else { FILE_MASK };
             #[cfg(test)]
             step(d, When::Watching);
-            match watch(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())), mask) {
+            match set_watch(fd, Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())), mask | libc::IN_MASK_ADD) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => by_path(),
                 wd => wd.map(|wd| (wd, Some((m.dev(), m.ino())))),
             }
@@ -878,7 +994,7 @@ impl Service {
 /// started while the account's instances were all in use, the kernel's
 /// 128, never followed a file for the rest of its life, 2026-11-18).
 fn service() -> Option<&'static Service> {
-    static SERVICE: OnceLock<&'static Service> = OnceLock::new();
+    static SERVICE: OnceLock<Arc<Service>> = OnceLock::new();
     static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if let Some(s) = SERVICE.get() {
         return Some(s);
@@ -888,11 +1004,10 @@ fn service() -> Option<&'static Service> {
         return Some(s);
     }
     let s = make_service()?;
-    let _ = SERVICE.set(s);
-    Some(s)
+    Some(SERVICE.get_or_init(|| s).as_ref())
 }
 
-fn make_service() -> Option<&'static Service> {
+fn make_service() -> Option<Arc<Service>> {
     // SAFETY: plain syscalls; the fds are owned from here on.
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -913,7 +1028,7 @@ fn make_service() -> Option<&'static Service> {
     }
     let (woken, wake) = unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
     let ino = fd.as_raw_fd();
-    let s: &'static Service = Box::leak(Box::new(Service {
+    let s = Arc::new(Service {
         state: Mutex::new(State {
             fd,
             next: 0,
@@ -924,14 +1039,17 @@ fn make_service() -> Option<&'static Service> {
             targets: BTreeMap::new(),
             to_look: Vec::new(),
             to_tell: HashSet::new(),
+            relist: HashSet::new(),
         }),
         wake,
-    }));
-    std::thread::Builder::new().name("kit-watch".into()).spawn(move || run(s, ino, woken)).ok()?;
+    });
+    // A refused spawn drops both owners and closes all three descriptors.
+    let worker = s.clone();
+    std::thread::Builder::new().name("kit-watch".into()).spawn(move || run(&worker, ino, woken)).ok()?;
     Some(s)
 }
 
-fn run(s: &'static Service, ino: i32, woken: OwnedFd) {
+fn run(s: &Service, ino: i32, woken: OwnedFd) {
     let mut since: Option<Instant> = None;
     loop {
         // Idle: asleep until the kernel has an event (or a watch is
@@ -984,9 +1102,20 @@ fn run(s: &'static Service, ino: i32, woken: OwnedFd) {
 }
 
 #[cfg(test)]
+#[path = "../../../tools/dev/test_dir.rs"]
+mod test_dir;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    /// What a watch tells, sent to its test: nowhere once the test has ended. (A call under
+    /// way as the watch is dropped comes after it. One that panicked would end the thread
+    /// every other test here is told by.)
+    fn told(tx: mpsc::Sender<Vec<PathBuf>>) -> impl Fn(&[PathBuf]) + Send + Sync + 'static {
+        move |paths| drop(tx.send(paths.to_vec()))
+    }
 
     /// The next call, waited for (or none, after a guard only a hung test
     /// meets: at two seconds, calls that came later than that on a busy
@@ -1004,23 +1133,60 @@ mod tests {
         std::fs::write(&file, "first").unwrap();
         std::fs::write(&rules, "").unwrap();
         let (tx, entries) = mpsc::channel();
-        let _entries = watch_dir_entries([dir.clone()], &[".gitignore"], move |p| tx.send(p.to_vec()).unwrap()).unwrap();
+        let _entries = watch_dir_entries([dir.clone()], &[".gitignore"], told(tx)).unwrap();
         let (tx, files) = mpsc::channel();
-        let _files = watch([file.clone()], move |p| tx.send(p.to_vec()).unwrap()).unwrap();
+        let _files = watch([file.clone()], told(tx)).unwrap();
 
         std::fs::write(&file, "second").unwrap();
-        assert_eq!(next(&files), [file.clone()]);
+        assert_eq!(next(&files), std::slice::from_ref(&file));
         assert!(entries.recv_timeout(Duration::from_millis(150)).is_err());
         std::fs::write(&rules, "ignored").unwrap();
-        assert_eq!(next(&entries), [dir.clone()]);
+        assert_eq!(next(&entries), std::slice::from_ref(&dir));
         std::fs::rename(&file, dir.join("renamed")).unwrap();
-        assert_eq!(next(&entries), [dir.clone()]);
+        assert_eq!(next(&entries), std::slice::from_ref(&dir));
         std::fs::remove_file(dir.join("renamed")).unwrap();
-        assert_eq!(next(&entries), [dir.clone()]);
+        assert_eq!(next(&entries), std::slice::from_ref(&dir));
         std::fs::write(&file, "new").unwrap();
-        assert_eq!(next(&entries), [dir.clone()]);
+        assert_eq!(next(&entries), std::slice::from_ref(&dir));
 
         drop((_files, _entries));
+    }
+
+    /// A file saved again right after the first read of it, or while that
+    /// read takes its time: the new contents are read, and passed on last.
+    #[test]
+    fn a_change_during_the_first_read_is_read_after_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("settings.json");
+        std::fs::write(&file, "before").unwrap();
+        let (tx, passed_on) = mpsc::channel();
+        let first = std::sync::Once::new();
+        let of = file.clone();
+        let _watch = follow([file.clone()], move |_| {
+            let read = std::fs::read_to_string(&of).unwrap();
+            first.call_once(|| std::fs::write(&of, "after").unwrap());
+            tx.send(read).unwrap();
+        });
+        assert_eq!(passed_on.recv().unwrap(), "before");
+        assert_eq!(passed_on.recv_timeout(Duration::from_secs(60)).unwrap(), "after");
+    }
+
+    #[test]
+    fn a_new_directory_symlink_brings_the_file_below_it_into_view() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        let link = root.path().join("current");
+        let file = link.join("app.log");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("app.log"), "first").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let w = watch([file.clone()], told(tx)).unwrap();
+        assert!(w.covers(&file));
+        std::os::unix::fs::symlink(&logs, &link).unwrap();
+        let heard = || caught_up(&w, &rx, root.path()).unwrap().into_iter().flatten().any(|p| p == file);
+        assert!(heard(), "missed the file when its parent appeared");
+        std::fs::write(logs.join("app.log"), "second").unwrap();
+        assert!(heard(), "missed a write through the original path");
     }
 
     #[test]
@@ -1029,7 +1195,7 @@ mod tests {
         let dir = scratch.path().to_path_buf();
         let (file, folder) = (dir.join("state.json"), dir.join("later/sub"));
         let (tx, rx) = mpsc::channel();
-        let w = watch([file.clone(), folder.clone()], move |p| tx.send(p.to_vec()).unwrap()).unwrap();
+        let w = watch([file.clone(), folder.clone()], told(tx)).unwrap();
         // A file written, then replaced by a rename (an editor's save).
         std::fs::write(&file, "1").unwrap();
         assert_eq!(next(&rx), std::slice::from_ref(&file));
@@ -1071,7 +1237,7 @@ mod tests {
         let file = dir.join("state.json");
         std::fs::write(&file, "1").unwrap();
         let (tx, rx) = mpsc::channel();
-        let w = watch([file.clone()], move |p| tx.send(p.to_vec()).unwrap()).unwrap();
+        let w = watch([file.clone()], told(tx)).unwrap();
         let watched = |p: &Path| service().unwrap().state.lock().unwrap().dirs.get(p).is_some_and(|d| d.wd.is_some());
         assert!(watched(&file) && !watched(&dir));
         for i in 0..5 {
@@ -1105,10 +1271,10 @@ mod tests {
         // Gone: watched for from its folder; back, heard, and itself again.
         while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(next(&rx), [file.clone()]);
+        assert_eq!(next(&rx), std::slice::from_ref(&file));
         assert!(watched(&dir) && !watched(&file));
         std::fs::write(&file, "4").unwrap();
-        assert_eq!(next(&rx), [file.clone()]);
+        assert_eq!(next(&rx), std::slice::from_ref(&file));
         assert!(watched(&file) && !watched(&dir));
         drop(w);
     }
@@ -1393,6 +1559,22 @@ mod tests {
         let w = watch([link.clone()], |_| {}).unwrap();
         if w.covers(&link) {
             wrong.push("a link whose file can't be watched: covered".to_owned());
+        }
+        drop(w);
+        // The parent hears chmod on this name, but a write through a
+        // second name in a different folder reaches only the file watch.
+        let alias = spool.join("alias");
+        std::fs::hard_link(&closed, &alias).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let w = watch([closed.clone()], told(tx)).unwrap();
+        let before = w.covers(&closed);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        caught_up(&w, &rx, &dir).unwrap();
+        std::fs::write(&alias, "second").unwrap();
+        let heard = caught_up(&w, &rx, &dir).unwrap();
+        if before || !w.covers(&closed) || !heard.iter().flatten().any(|p| p == &closed) {
+            wrong.push(format!("hard link covered before {before}, after {}, heard {heard:?}", w.covers(&closed)));
         }
         drop(w);
         let (tx, first_rx) = mpsc::channel();
@@ -1943,8 +2125,8 @@ mod tests {
         let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c.txt"));
         let (tx1, rx1) = mpsc::channel();
         let (tx2, rx2) = mpsc::channel();
-        let one = watch([a.clone()], move |p| tx1.send(p.to_vec()).unwrap()).unwrap();
-        let two = watch([a.clone(), c.clone()], move |p| tx2.send(p.to_vec()).unwrap()).unwrap();
+        let one = watch([a.clone()], told(tx1)).unwrap();
+        let two = watch([a.clone(), c.clone()], told(tx2)).unwrap();
         // Both follow a: both hear of an item in it.
         std::fs::write(a.join("x"), "x").unwrap();
         assert_eq!(next(&rx1), [a.clone(), a.join("x")]);
@@ -1959,12 +2141,16 @@ mod tests {
         two.add([b.clone()]);
         std::fs::create_dir(&b).unwrap();
         assert!(next(&rx2).contains(&b));
-        // Shrunk: a's no more, c still is.
+        // Removing a leaves c before b, even when b changes first.
         caught_up(&two, &rx2, &dir).unwrap();
         two.remove([a.clone()]);
-        std::fs::write(a.join("z"), "z").unwrap();
-        std::fs::write(&c, "c").unwrap();
-        assert_eq!(next(&rx2), std::slice::from_ref(&c));
+        {
+            let _held = service().unwrap().state.lock().unwrap();
+            std::fs::write(a.join("z"), "z").unwrap();
+            std::fs::write(b.join("first"), "b").unwrap();
+            std::fs::write(&c, "c").unwrap();
+        }
+        assert_eq!(next(&rx2), [c.clone(), b.clone(), b.join("first")]);
         // Set: b kept as it was, a back.
         caught_up(&two, &rx2, &dir).unwrap();
         two.set([b.clone(), a.clone()]);
@@ -1979,6 +2165,283 @@ mod tests {
         std::fs::write(a.join("v"), "v").unwrap();
         assert_eq!(next(&rx2), [a.clone(), a.join("v")]);
         drop(two);
+    }
+
+    // Run these tests in separate processes so draining the kernel queue
+    // here cannot take events from another test.
+    fn folder_changes(state: &mut State, after_read: impl FnOnce()) -> Vec<PathBuf> {
+        let mut burst = Burst::default();
+        state.read(&mut burst);
+        after_read();
+        let mut calls = state.calls(burst);
+        assert_eq!(calls.len(), 1);
+        calls.pop().unwrap().1
+    }
+
+    #[test]
+    fn a_folder_still_reports_new_files_after_an_overflow_lost_its_watch() {
+        const NAME: &str = "a_folder_still_reports_new_files_after_an_overflow_lost_its_watch";
+        if alone(NAME) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let _watch = watch([dir.clone()], |_| {}).unwrap();
+        let mut state = service().unwrap().state.lock().unwrap();
+        // The directory is deleted and its inode number reused before
+        // the queue drains. Reproduce that kernel state without depending
+        // on the filesystem's choice of inode or the machine's queue size.
+        let wd = state.dirs[&dir].wd.unwrap();
+        // SAFETY: this test owns the watch and holds the queue lock.
+        assert_eq!(unsafe { libc::inotify_rm_watch(state.fd.as_raw_fd(), wd) }, 0);
+        let mut ignored = [0u8; std::mem::size_of::<libc::inotify_event>()];
+        assert_eq!(rustix::io::read(&state.fd, &mut ignored[..]).unwrap(), ignored.len());
+        let _ = state.calls(Burst { overflow: true, ..Burst::default() });
+
+        let new = dir.join("new");
+        std::fs::write(&new, "changed").unwrap();
+        assert_eq!(folder_changes(&mut state, || {}), [dir, new]);
+        println!("{NAME}: ran alone");
+    }
+
+    #[test]
+    fn waiting_for_a_missing_file_sleeps_through_its_neighbors_writes() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::fs;
+
+        const NAME: &str = "waiting_for_a_missing_file_sleeps_through_its_neighbors_writes";
+        if alone(NAME) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("runtime");
+        let alias = root.path().join("other-name");
+        fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let missing = dir.join("backup.json");
+        let neighbor = dir.join("meters.json");
+        fs::write(&neighbor, "1").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _waiting = watch([missing.clone()], told(tx)).unwrap();
+        let quiet = || {
+            // Hold the reader while the kernel queues any events.
+            let state = service().unwrap().state.lock().unwrap();
+            fs::write(&neighbor, "2").unwrap();
+            let mut fds = [PollFd::new(&state.fd, PollFlags::IN)];
+            assert_eq!(poll(&mut fds, Some(&Timespec::default())).unwrap(), 0, "writing meters woke the watcher");
+        };
+        quiet();
+        let folder = watch([dir.clone()], |_| {}).unwrap();
+        // The same directory under another name uses the same kernel
+        // watch. A second missing file must leave the folder's writes on.
+        let _other = watch([alias.join("history.json")], |_| {}).unwrap();
+        {
+            let mut state = service().unwrap().state.lock().unwrap();
+            fs::write(&neighbor, "3").unwrap();
+            assert_eq!(folder_changes(&mut state, || {}), [dir, neighbor.clone()]);
+        }
+        drop(folder);
+        quiet();
+        fs::write(&missing, "ready").unwrap();
+        assert_eq!(next(&rx), [missing]);
+        println!("{NAME}: ran alone");
+    }
+
+    #[test]
+    fn a_folder_created_before_its_first_watch_needs_a_listing() {
+        use std::fs;
+        const NAME: &str = "a_folder_created_before_its_first_watch_needs_a_listing";
+        if alone(NAME) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shown = root.path().join("shown");
+        let missing = shown.join("missing");
+        let _watch = watch([shown.clone()], |_| {}).unwrap();
+        let mut state = service().unwrap().state.lock().unwrap();
+
+        fs::create_dir(&shown).unwrap();
+        fs::write(shown.join("first"), "").unwrap();
+        // A second listener starts watching the folder midway through the writes.
+        state.follow(&missing);
+        fs::write(shown.join("last"), "").unwrap();
+        assert_eq!(folder_changes(&mut state, || {}), std::slice::from_ref(&shown));
+        state.unfollow(&missing);
+
+        let next = shown.join("next");
+        fs::write(&next, "").unwrap();
+        assert_eq!(folder_changes(&mut state, || {}), [shown, next]);
+        println!("{NAME}: ran alone");
+    }
+
+    #[test]
+    fn a_folder_replaced_as_another_listener_joins_needs_a_listing() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        const NAME: &str = "a_folder_replaced_as_another_listener_joins_needs_a_listing";
+        // SAFETY: no arguments.
+        if unsafe { libc::geteuid() } == 0 || alone(NAME) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let files = root.path().join("files");
+        let links = root.path().join("links");
+        let shown = links.join("shown");
+        fs::create_dir(&files).unwrap();
+        fs::create_dir(&links).unwrap();
+        symlink(&files, &shown).unwrap();
+        let _open = Open(vec![links.clone()]);
+        fs::set_permissions(&links, fs::Permissions::from_mode(0o300)).unwrap();
+        let watch = watch([shown.clone()], |_| {}).unwrap();
+        assert!(!watch.covers(&shown) && watch.unwatched([&shown]).is_empty());
+        let mut state = service().unwrap().state.lock().unwrap();
+        for restart in [false, true] {
+            fs::rename(&files, root.path().join(format!("old-{restart}"))).unwrap();
+            fs::create_dir(&files).unwrap();
+            fs::write(files.join("first"), "").unwrap();
+            // A second listener retries the incomplete watch before the burst.
+            state.follow(&shown);
+            state.unfollow(&shown);
+            if restart {
+                // Only the previous listeners missed the first write.
+                state.unfollow(&shown);
+                state.follow(&shown);
+            }
+            fs::write(files.join("last"), "").unwrap();
+            let changed = folder_changes(&mut state, || {});
+            if restart {
+                assert_eq!(changed, [shown.clone(), shown.join("last")]);
+            } else {
+                assert_eq!(changed, std::slice::from_ref(&shown));
+            }
+        }
+        println!("{NAME}: ran alone");
+    }
+
+    #[test]
+    fn a_folder_replaced_after_reading_its_items_needs_a_new_listing() {
+        use std::{fs, os::unix::fs::symlink};
+        const NAME: &str = "a_folder_replaced_after_reading_its_items_needs_a_new_listing";
+        if alone(NAME) {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let files = root.path().join("files");
+        let links = root.path().join("links");
+        let shown = links.join("shown");
+        let link = || {
+            fs::create_dir(&links).unwrap();
+            symlink(&files, &shown).unwrap();
+        };
+        fs::create_dir(&files).unwrap();
+        link();
+        let _watch = watch([shown.clone()], |_| {}).unwrap();
+        let mut state = service().unwrap().state.lock().unwrap();
+
+        // Moving the link's folder preserves the filename from its unchanged target.
+        fs::write(files.join("a"), "").unwrap();
+        fs::rename(&links, root.path().join("old-links")).unwrap();
+        link();
+        assert_eq!(folder_changes(&mut state, || {}), [shown.clone(), shown.join("a")]);
+
+        // Replacing the target schedules another look at the next burst.
+        fs::rename(&files, root.path().join("old")).unwrap();
+        fs::create_dir(&files).unwrap();
+        fs::write(files.join("b"), "").unwrap();
+        assert_eq!(folder_changes(&mut state, || {}), std::slice::from_ref(&shown));
+        fs::remove_file(files.join("b")).unwrap();
+        let changed = folder_changes(&mut state, || {
+            fs::rename(&files, root.path().join("second")).unwrap();
+            fs::create_dir(&files).unwrap();
+            fs::write(files.join("last"), "").unwrap();
+        });
+        // Reporting the old deletion beside the folder would hide "last".
+        assert_eq!(changed, [shown]);
+        println!("{NAME}: ran alone");
+    }
+
+    /// A folder removed and made again at once, with items of the names it had and others:
+    /// one who keeps its listing by what it's told, and lists it whole when told of the
+    /// folder alone, has what is on disk. (Fault: told only of the items seen going from
+    /// the old one, a File Manager showed five of a folder's eight for good.)
+    #[test]
+    fn a_folder_made_again_is_told_of_alone() {
+        const GUARD: Duration = Duration::from_secs(75);
+        let scratch = test_dir::new("olo-watch-again-");
+        let root = scratch.path();
+        let dir = root.join("shown");
+        let names = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<HashSet<_>>();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), "").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _watch = watch([dir.clone()], told(tx)).unwrap();
+        let mut listed = names(&dir);
+        for round in 0..40 {
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            for name in ["a", "b", "c"] {
+                std::fs::write(dir.join(name), "").unwrap();
+            }
+            let last = dir.join(format!("last-{round}"));
+            std::fs::write(&last, "").unwrap();
+            while !listed.contains(&last) {
+                match &rx.recv_timeout(GUARD).expect("the last item was never told of")[..] {
+                    [_] => listed = names(&dir),
+                    [_, items @ ..] => items.iter().for_each(|item| {
+                        if item.exists() {
+                            listed.insert(item.clone())
+                        } else {
+                            listed.remove(item)
+                        };
+                    }),
+                    [] => {}
+                }
+            }
+            assert_eq!(listed, names(&dir), "round {round}");
+        }
+    }
+
+    /// A folder in the place of another is told of, and so is each folder followed under it
+    /// that is another one now. (Fault: only the folder swapped was told of, and the file
+    /// index kept what its folders had held.)
+    #[test]
+    fn folders_under_a_folder_swapped_for_another_are_told_of() {
+        let scratch = test_dir::new("olo-watch-swapped-");
+        let root = scratch.path();
+        let (dir, other) = (root.join("dir"), root.join("other"));
+        for dir in [&dir, &other] {
+            std::fs::create_dir_all(dir.join("same/deep")).unwrap();
+        }
+        let followed = [root.to_owned(), dir.clone(), dir.join("same"), dir.join("same/deep")];
+        let (tx, rx) = mpsc::channel();
+        let _watch = watch_dir_entries(followed.clone(), &[], told(tx)).unwrap();
+        std::fs::rename(&dir, root.join("gone")).unwrap();
+        std::fs::rename(&other, &dir).unwrap();
+        std::fs::write(root.join("last"), "").unwrap();
+        // (Told in one call, or in a few.)
+        let mut seen = HashSet::new();
+        while !followed.iter().all(|dir| seen.contains(dir)) {
+            seen.extend(rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("told only of {seen:?}")));
+        }
+    }
+
+    /// A folder made just as it is asked after, before the folder above it is watched for it,
+    /// is watched as one that was there. (Fault: nothing told of its coming, nor of anything
+    /// in it till it changed again.)
+    #[test]
+    fn a_folder_made_as_its_watch_is_set_up_is_followed() {
+        let scratch = test_dir::new("olo-watch-meanwhile-");
+        let root = scratch.path();
+        let dir = root.join("dir");
+        let made = dir.clone();
+        MEANWHILE.set(Some(Box::new(move || std::fs::create_dir(made).unwrap())));
+        let (tx, rx) = mpsc::channel();
+        let watch = watch([dir.clone()], told(tx)).unwrap();
+        assert!(dir.exists() && watch.unwatched([&dir]).is_empty(), "it has no watch of its own");
+        std::fs::write(dir.join("x"), "").unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(20)).unwrap().contains(&dir.join("x")));
     }
 
     fn cpu_ms() -> f64 {

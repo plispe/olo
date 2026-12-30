@@ -546,7 +546,9 @@ impl<BackendData: Backend> PointerGrab<AnvilState<BackendData>> for PointerMoveS
             data.glide_under(&self.window, new_location.to_i32_round());
         } else {
             data.follower_moved(&self.window, new_location.to_i32_round());
-            data.space.map_element(self.window.clone(), new_location.to_i32_round(), true);
+            // The press already chose the active window. An alert over
+            // the one being moved can still have the keyboard.
+            data.space.map_element(self.window.clone(), new_location.to_i32_round(), false);
         }
         if self.bundle_tab.is_some() {
             return;
@@ -674,7 +676,7 @@ impl<BackendData: Backend> PointerGrab<AnvilState<BackendData>> for PointerMoveS
                 return;
             }
             if let Some(at) = self.back_to {
-                data.space.map_element(self.window.clone(), at, true);
+                data.space.map_element(self.window.clone(), at, false);
             }
             if self.unzoomed {
                 data.zoom_window(&self.window);
@@ -817,7 +819,7 @@ impl<BackendData: Backend> TouchGrab<AnvilState<BackendData>> for TouchMoveSurfa
             data.glide_under(&self.window, new_location.to_i32_round());
         } else {
             data.follower_moved(&self.window, new_location.to_i32_round());
-            data.space.map_element(self.window.clone(), new_location.to_i32_round(), true);
+            data.space.map_element(self.window.clone(), new_location.to_i32_round(), false);
         }
     }
 
@@ -871,7 +873,7 @@ impl<BackendData: Backend> TouchGrab<AnvilState<BackendData>> for TouchMoveSurfa
         // the pointer's move, `PointerMoveSurfaceGrab::unset`).
         if cancelled {
             if let Some(at) = self.back_to {
-                data.space.map_element(self.window.clone(), at, true);
+                data.space.map_element(self.window.clone(), at, false);
             }
             if self.unzoomed {
                 data.zoom_window(&self.window);
@@ -926,6 +928,20 @@ pub(super) fn awaiting_ack(xdg: &smithay::wayland::shell::xdg::ToplevelSurface) 
     with_states(xdg.wl_surface(), |states| states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().is_some_and(|d| !d.lock().unwrap().pending_configures().is_empty()))
 }
 
+#[derive(Default)]
+struct RepeatedPlace(std::cell::Cell<Option<Serial>>);
+
+/// A floating window can change its size after drawing at the size we
+/// asked for. Smithay compares two requests, so an explicit Place at
+/// that size needs another configure if the window no longer fits it.
+pub(crate) fn repeat_place_if_needed(window: &WindowElement) {
+    let WindowSurface::Wayland(t) = window.0.underlying_surface();
+    if t.is_initial_configure_sent() && !awaiting_ack(t) && !settling(t) && super::groups::size_undrawn(window) {
+        let serial = t.send_configure();
+        with_states(t.wl_surface(), |states| states.data_map.get_or_insert(RepeatedPlace::default).0.set(Some(serial)));
+    }
+}
+
 /// The size it was last asked and hasn't drawn yet, if any: one waiting
 /// to go, sent and not answered, or answered and not yet committed
 /// (`Some(None)`: asked to choose its own). Only the size: a configure
@@ -937,7 +953,17 @@ fn undrawn_ask(xdg: &smithay::wayland::shell::xdg::ToplevelSurface) -> Option<Op
         let data = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().unwrap();
         // The size of the configure its last commit drew (none: not yet
         // mapped, nothing on screen to settle).
-        let drawn = states.cached_state.get::<ToplevelCachedState>().current().last_acked.as_ref().map(|c| c.state.size)?;
+        let (drawn, committed) = states.cached_state.get::<ToplevelCachedState>().current().last_acked.as_ref().map(|c| (c.state.size, c.serial))?;
+        // A repeated Place asks for the same size. Only its serial can
+        // tell us when the client has committed its answer.
+        let repeated = states.data_map.get::<RepeatedPlace>().is_some_and(|place| {
+            let Some(serial) = place.0.get() else { return false };
+            if committed.is_no_older_than(&serial) {
+                place.0.set(None);
+                return false;
+            }
+            true
+        });
         let asked = data
             .server_pending
             .as_ref()
@@ -945,7 +971,7 @@ fn undrawn_ask(xdg: &smithay::wayland::shell::xdg::ToplevelSurface) -> Option<Op
             .map(|s| s.size)
             .or_else(|| data.pending_configures().last().map(|c| c.state.size))
             .or_else(|| data.last_acked.as_ref().map(|c| c.state.size))?;
-        (data.initial_configure_sent && asked != drawn).then_some(asked)
+        (data.initial_configure_sent && (asked != drawn || repeated)).then_some(asked)
     })
 }
 
@@ -1017,7 +1043,7 @@ fn end_resize<BackendData: Backend>(
         if edges.intersects(ResizeEdge::TOP) {
             location.y = initial.0.y + (initial.1.h - geometry.size.h);
         }
-        data.space.map_element(window.clone(), *location, true);
+        data.space.map_element(window.clone(), *location, false);
     }
     with_states(&window.wl_surface().unwrap(), |states| {
         let mut data = states.data_map.get::<RefCell<SurfaceData>>().unwrap().borrow_mut();
@@ -1069,6 +1095,8 @@ pub struct PointerResizeSurfaceGrab<BackendData: Backend + 'static> {
     pub start_data: PointerGrabStartData<AnvilState<BackendData>>,
     pub window: WindowElement,
     pub edges: ResizeEdge,
+    /// The drag key and right button took an edge from inside the window.
+    pub inside: bool,
     pub initial_window_location: Point<i32, Logical>,
     pub initial_window_size: Size<i32, Logical>,
     pub last_window_size: Size<i32, Logical>,
@@ -1147,7 +1175,15 @@ impl<BackendData: Backend> PointerGrab<AnvilState<BackendData>> for PointerResiz
 
         if self.edges.intersects(top_bottom) {
             if self.edges.intersects(ResizeEdge::TOP) {
-                dy = -dy;
+                // The pointer can travel farther than the tab. Limit the
+                // requested height so the opposite edge stays anchored.
+                dy = if self.inside {
+                    let start = self.initial_window_location.to_f64();
+                    let moved = start + (event.location - self.start_data.location);
+                    start.y - data.below_display_top(moved, event.location).y
+                } else {
+                    -dy
+                };
             }
 
             new_window_height = (self.initial_window_size.h as f64 + dy) as i32;

@@ -92,6 +92,10 @@ pub(crate) struct Node {
     pub(crate) style: Style,
     pub(crate) layout: LayoutId,
     pub(crate) inter: Option<Box<Interactivity>>,
+    pub(crate) agent_hidden: bool,
+    // A child view can rebuild its body while its parent keeps the
+    // entire view out of the agent tree.
+    pub(crate) view_agent_hidden: bool,
     /// Where it is in the window.
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) content_size: Size<Pixels>,
@@ -121,6 +125,8 @@ pub(crate) struct Node {
     /// Where what it drew is in the window's list of what shows (behind
     /// what it holds, and over it), if it is.
     pub(crate) slots: [u32; 2],
+    /// The list must reach a raised descendant even when this clip is empty.
+    pub(crate) has_raised: bool,
 }
 
 impl Node {
@@ -196,18 +202,28 @@ impl WindowCore {
             // new look may draw nothing, as a row whose background came
             // with the pointer does once the pointer leaves, and its old
             // drawing would stay on screen.)
+            let view = node.view_root;
             if node.paints() || node.behind.is_some() || node.over.is_some() {
                 self.mark_paint(id);
+            }
+            // Reattaching a form already walks its tree. During that
+            // walk, schedule any child whose body was skipped while hidden.
+            if let Some(view) = view
+                && self.views.get(view).is_some_and(|slot| slot.missed)
+            {
+                self.invalidate_view(view);
             }
         }
     }
 
     /// A node for `element`, and nodes for all it holds.
     pub(crate) fn create(&mut self, element: Element, owner: ViewId, parent: Option<NodeId>) -> NodeId {
-        let Element { kind, style: refinement, key, children, inter, rows } = element;
+        let Element { kind, style: refinement, key, children, inter, agent_hidden, rows } = element;
         let kind = self.keyed(kind, owner);
         if let Kind::View(view) = kind {
-            return self.place_view(view, parent);
+            let root = self.place_view(view, parent);
+            self.nodes[root].view_agent_hidden = agent_hidden;
+            return root;
         }
         let kind = match kind {
             Kind::Group | Kind::View(_) => NodeKind::Group,
@@ -237,6 +253,8 @@ impl WindowCore {
             style,
             layout,
             inter,
+            agent_hidden,
+            view_agent_hidden: false,
             bounds: Bounds::default(),
             content_size: Size::default(),
             reach: Bounds::default(),
@@ -252,6 +270,7 @@ impl WindowCore {
             notes: None,
             paint_dirty: false,
             slots: [u32::MAX; 2],
+            has_raised: false,
         });
         if measured {
             self.layout.set_measured(layout, Some(id));
@@ -292,7 +311,6 @@ impl WindowCore {
                 }
                 self.nodes[root].parent = parent;
                 self.mark_subtree(root, true);
-                // (It may have changed while it wasn't shown.)
                 self.invalidate_view(view);
             }
             return root;
@@ -310,6 +328,8 @@ impl WindowCore {
             style,
             layout,
             inter: None,
+            agent_hidden: false,
+            view_agent_hidden: false,
             bounds: Bounds::default(),
             content_size: Size::default(),
             reach: Bounds::default(),
@@ -325,6 +345,7 @@ impl WindowCore {
             notes: None,
             paint_dirty: false,
             slots: [u32::MAX; 2],
+            has_raised: false,
         });
         if let Some(slot) = self.views.get_mut(view) {
             slot.root = Some(root);
@@ -384,12 +405,15 @@ impl WindowCore {
             (true, None, kept) => Some(kept.unwrap_or_default()),
         };
         let asked = node.scroll.as_ref().filter(|h| h.asked()).cloned();
+        let rows_changed = node.scroll.as_ref().is_some_and(|h| h.0.rows_changed.take());
         if node.scroll.as_ref().map(|h| h.id()) != was {
             // (Its view's own, kept while it wasn't shown: the scale may
             // have changed meanwhile.)
             if let Some(handle) = &node.scroll {
                 handle.snap(self.gfx.scale_factor);
             }
+            self.reshaped();
+        } else if rows_changed {
             self.reshaped();
         }
         // (Asked to go somewhere by whoever built it: once it's laid
@@ -429,7 +453,7 @@ impl WindowCore {
 
     /// Brings a node in line with what `body` now says it is.
     pub(crate) fn reconcile(&mut self, id: NodeId, element: Element, owner: ViewId) {
-        let Element { kind, style: refinement, key, children, inter, rows } = element;
+        let Element { kind, style: refinement, key, children, inter, agent_hidden, rows } = element;
         let kind = self.keyed(kind, owner);
         let (rem_size, scale_factor) = (self.gfx.rem_size, self.gfx.scale_factor);
         let mut repaint = false;
@@ -439,6 +463,7 @@ impl WindowCore {
             let node = &mut self.nodes[id];
             node.owner = owner;
             node.key = key;
+            node.agent_hidden = agent_hidden;
             // What it is.
             match (&mut node.kind, kind) {
                 (NodeKind::Group, Kind::Group) => {}
@@ -513,13 +538,25 @@ impl WindowCore {
             if another {
                 node.hovered = false;
             }
+            // A sibling can reuse the list's node while the list
+            // moves elsewhere. Remember the handle across this pass.
+            let handle = |i: &Option<Box<Interactivity>>| i.as_ref().and_then(|i| i.focus_handle);
+            if self.focus == Some(id)
+                && let Some(was) = handle(&node.inter)
+                && handle(&inter) != Some(was)
+                && self.moved_focus.is_none_or(|(at, _)| at != id)
+            {
+                self.moved_focus = Some((id, was));
+            }
+            let raised = |i: &Option<Box<Interactivity>>| i.as_ref().is_some_and(|i| i.raised);
+            let raised_changed = raised(&node.inter) != raised(&inter);
             node.inter = inter;
             if another {
                 self.left_behind.extend(left);
                 self.hovered.retain(|n| *n != id);
                 self.hover_stale = true;
             }
-            if motion_changed || watches_changed {
+            if motion_changed || watches_changed || raised_changed {
                 self.reshaped();
             }
             if heard != hears {
@@ -542,7 +579,11 @@ impl WindowCore {
                     let opacity = style.opacity != node.style.opacity;
                     // (And where the pointer's shape is set: where its
                     // moves matter.)
-                    let clips = style.overflow != node.style.overflow || style.visibility != node.style.visibility || style.mouse_cursor.is_some() != node.style.mouse_cursor.is_some();
+                    let visibility = style.visibility != node.style.visibility;
+                    let clips = style.overflow != node.style.overflow || visibility || style.mouse_cursor.is_some() != node.style.mouse_cursor.is_some();
+                    // Taffy keeps the same geometry when a page is hidden.
+                    // Recalculate how far its visible ancestors can scroll.
+                    self.relayout |= visibility;
                     let look = style.background != node.style.background
                         || style.border_color != node.style.border_color
                         || style.border_widths != node.style.border_widths
@@ -594,14 +635,27 @@ impl WindowCore {
                     && self.nodes[id].children.len() == near.len()
                 {
                     let keys = self.row_keys(&spec, near.clone(), owner);
-                    for (n, row) in near.clone().enumerate() {
-                        if keys[n].is_some() && keys[n] == old_keys[n] {
-                            continue;
+                    let mut changes = near.clone().enumerate().filter(|&(i, _)| keys[i].is_none() || keys[i] != old_keys[i]).peekable();
+                    // A retained view owns its body. Moving it into another
+                    // row can also shorten this list while we walk it. Let
+                    // reconcile_children match those roots across all rows.
+                    let mut rematch = changes.peek().is_some() && self.nodes[id].children.iter().any(|&c| self.nodes[c].view_root.is_some());
+                    if !rematch {
+                        for (n, row) in changes {
+                            if let Some(element) = place_rows(&spec, row..row + 1).pop() {
+                                if matches!(element.kind, Kind::View(_)) {
+                                    rematch = true;
+                                    break;
+                                }
+                                self.reconcile(self.nodes[id].children[n], element, owner);
+                            }
                         }
-                        if let Some(element) = place_rows(&spec, row..row + 1).pop() {
-                            let child = self.nodes[id].children[n];
-                            self.reconcile(child, element, owner);
-                        }
+                    }
+                    if rematch {
+                        let made = place_rows(&spec, near.clone());
+                        self.nodes[id].rows = Some((spec, near, keys));
+                        self.reconcile_children(id, made, owner);
+                        return;
                     }
                     self.nodes[id].rows = Some((spec, near, keys));
                     return;
@@ -675,6 +729,7 @@ impl WindowCore {
             };
             let child = match found {
                 Some(i) if matches!(element.kind, Kind::View(_)) => {
+                    self.nodes[old[i]].view_agent_hidden = element.agent_hidden;
                     used[i] = true;
                     old[i]
                 }
@@ -927,28 +982,43 @@ impl WindowCore {
             path.push(id);
             at = self.nodes.get(id).and_then(|n| n.parent);
         }
+        let band = |from: Pixels, to: Pixels, by: Pixels, scrolls: bool| -> (Pixels, Pixels) {
+            let (from, to) = (from - by, to - by);
+            if !scrolls || !banded {
+                return (from, to);
+            }
+            (px(((from.0 / VISIBLE_BAND).floor() - 1.0) * VISIBLE_BAND), px(((to.0 / VISIBLE_BAND).ceil() + 1.0) * VISIBLE_BAND))
+        };
         let mut visible = Bounds { origin: point(px(0.), px(0.)), size: self.size };
+        // What's raised is cut by the window alone, which is so far off
+        // where it's laid out, by all that scrolls round it.
+        let mut shift = Point::default();
+        let mut scrolls = (false, false);
+        let raised = |id: NodeId| self.nodes[id].inter.as_ref().is_some_and(|i| i.raised);
+        let whole = |shift: Point<Pixels>, scrolls: (bool, bool)| {
+            let (left, right) = band(px(0.), self.size.width, shift.x, scrolls.0);
+            let (top, bottom) = band(px(0.), self.size.height, shift.y, scrolls.1);
+            Bounds::from_corners(point(left, top), point(right, bottom))
+        };
         for id in path.iter().rev() {
             let node = &self.nodes[*id];
+            if raised(*id) {
+                visible = whole(shift, scrolls);
+            }
             if let Some(mask) = node.style.overflow_mask(node.bounds, self.gfx.rem_size, self.gfx.scale_factor) {
                 visible = visible.intersect(&mask.bounds);
             }
             if let Some(handle) = &node.scroll {
                 let offset = handle.offset();
                 let max = handle.max_offset();
-                let band = |from: Pixels, to: Pixels, by: Pixels, scrolls: bool| -> (Pixels, Pixels) {
-                    let (from, to) = (from - by, to - by);
-                    if !scrolls || !banded {
-                        return (from, to);
-                    }
-                    (px(((from.0 / VISIBLE_BAND).floor() - 1.0) * VISIBLE_BAND), px(((to.0 / VISIBLE_BAND).ceil() + 1.0) * VISIBLE_BAND))
-                };
                 let (left, right) = band(visible.left(), visible.right(), offset.x, max.width > px(0.));
                 let (top, bottom) = band(visible.top(), visible.bottom(), offset.y, max.height > px(0.));
                 visible = Bounds::from_corners(point(left, top), point(right, bottom));
+                shift += offset;
+                scrolls = (scrolls.0 || max.width > px(0.), scrolls.1 || max.height > px(0.));
             }
         }
-        visible
+        if raised(id) { whole(shift, scrolls) } else { visible }
     }
 
     /// What draws by what can be seen of it, and can now be seen
@@ -989,14 +1059,9 @@ impl WindowCore {
     pub(crate) fn shift_at(&self, id: NodeId) -> Point<Pixels> {
         let mut shift = Point::default();
         let mut at = self.nodes.get(id).and_then(|n| n.parent);
-        // (By whole device pixels, a scroller at a time, as the stage
-        // moves what it shows: where things are, not a fraction off.)
-        let s = self.gfx.scale_factor;
-        let device = |v: Pixels| Pixels((v.0 * s).round() / s);
         while let Some(node) = at.and_then(|id| self.nodes.get(id)) {
             if let Some(handle) = &node.scroll {
-                let shown = handle.0.shown.get();
-                shift = shift + Point { x: device(shown.x), y: device(shown.y) };
+                shift = shift + handle.drawn_offset(self.gfx.scale_factor);
             }
             at = node.parent;
         }
@@ -1147,7 +1212,16 @@ fn paint_links(text: &TextNode, laid: &TextLaid, bounds: Bounds<Pixels>, p: &mut
             }
             let words = text.text.get(link.range.clone()).unwrap_or("").to_owned();
             // (The link with the keyboard is the focused one to agents too.)
-            p.agent(crate::agent::Node { role: "Link", name: Some(words.into()), value: Some(link.target.clone()), bounds: widest, enabled: true, clickable: true, focused: link.focus.is_some(), ..Default::default() });
+            p.agent(crate::agent::Node {
+                role: "Link",
+                name: Some(words.into()),
+                value: Some(link.target.clone()),
+                bounds: widest,
+                enabled: true,
+                clickable: true,
+                focused: link.focus.is_some(),
+                ..Default::default()
+            });
         }
         top += line.size(laid.line_height).height;
         start = end + 1;

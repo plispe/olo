@@ -25,19 +25,21 @@ use std::time::Duration;
 use olo_armada_proto::activity::{
     ActivityDetail, ActivityItem, ActivityKind, ActivityState, ActivityTarget, DetailAnswer, DetailAnsweredBy, DetailNote, DetailPinPress, DetailTool, DetailUnknownScreen,
 };
-use olo_armada_proto::files::{Delivery, FileAnswer, FileAsk, MAX_FILES_HEADER, hidden, size_said};
+use olo_armada_proto::files::{Delivery, FileAnswer, FileAsk, MAX_FILES_HEADER, hidden};
 use olo_armada_proto::job_log::{JobLogAsk, Stripper};
 use olo_armada_proto::{AgentState, BoardSection, JobRecord, JobStatus, Request, ResponseData};
 use olo_kit::files::Kind as FileKind;
-use olo_kit::widgets::{Button, ScrollView, StringView, TextView, text_view};
+use olo_kit::widgets::{Button, LinkButton, ScrollView, StringView, TextView, text_view};
 use olo_kit::{
     Child, Cx, Element, InteractiveElement as _, IntoElement as _, MouseButton, MouseDownEvent, ParentElement as _, RenderImage, ScrollHandle, SharedString, Styled as _, TextRun, canvas, div,
     metrics as m, px, style, theme,
 };
+use olo_kit_base::files::format_size;
 use olo_theme::ThemeMode;
 use sha2::Digest as _;
 
 use crate::activity_tab::SavedProbe;
+use crate::messages::{Thread, ThreadEvent};
 use crate::pin_pictures::{self, Decoded, Failure, RESIZE_REST};
 use crate::transport::ArmadaConn;
 use crate::{ArmadaApp, Msg, armada_empty_well_for, status_mark_el};
@@ -213,7 +215,7 @@ pub type FetchedPicture = (Arc<Vec<u8>>, (u32, u32));
 type MakePictureTask = ((u32, u32), Arc<Vec<u8>>);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PictureKey {
+pub(crate) struct FilePreviewKey {
     item: String,
     digest: String,
     project: u64,
@@ -239,12 +241,12 @@ fn picture_offline() -> Failure {
 /// Async messages for Activity's preview pane.
 #[derive(Clone)]
 pub enum PreviewMsg {
-    Detail(Weak<ArmadaConn>, String, (u64, u8), Result<Box<ActivityDetail>, String>),
-    TextFile(Option<Weak<ArmadaConn>>, (String, String), Result<TextPreview, String>),
-    PictureFetched(Option<Weak<ArmadaConn>>, PictureKey, u64, Result<PictureLoad, Failure>),
-    PictureRested(PictureKey, (u32, u32)),
-    PictureMade(PictureKey, (u32, u32), Result<Arc<RenderImage>, String>),
-    OpenPicture(PictureKey, Arc<Delivery>),
+    Detail(Weak<ArmadaConn>, String, (u64, u8), u64, Result<Box<ActivityDetail>, String>),
+    TextFile(Option<Weak<ArmadaConn>>, FilePreviewKey, Result<TextPreview, String>),
+    PictureFetched(Option<Weak<ArmadaConn>>, FilePreviewKey, u64, Result<PictureLoad, Failure>),
+    PictureRested(FilePreviewKey, (u32, u32)),
+    PictureMade(FilePreviewKey, (u32, u32), Result<Arc<RenderImage>, String>),
+    OpenPicture(FilePreviewKey, Arc<Delivery>),
     JobFetched(Weak<ArmadaConn>, String, Result<Box<JobRecord>, String>),
     JobLog(Weak<ArmadaConn>, (String, u8, Option<i64>), Result<JobLogTail, String>),
 }
@@ -252,7 +254,7 @@ pub enum PreviewMsg {
 impl std::fmt::Debug for PreviewMsg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Detail(_, tree, key, _) => f.debug_tuple("Detail").field(tree).field(key).finish(),
+            Self::Detail(_, tree, key, ..) => f.debug_tuple("Detail").field(tree).field(key).finish(),
             Self::TextFile(_, key, _) => f.debug_tuple("TextFile").field(key).finish(),
             Self::PictureFetched(_, key, _, _) => f.debug_tuple("PictureFetched").field(key).finish(),
             Self::PictureRested(key, sz) => f.debug_tuple("PictureRested").field(key).field(sz).finish(),
@@ -266,6 +268,8 @@ impl std::fmt::Debug for PreviewMsg {
 
 /// State owned by [`crate::activity_tab::ActivityPane`] for its bottom preview pane.
 pub struct ActivityPreview {
+    /// A message's conversation.
+    thread: Child<Thread>,
     pub reader: Child<TextView>,
     pub mono_reader: Child<TextView>,
     pub scroll: ScrollHandle,
@@ -280,10 +284,13 @@ pub struct ActivityPreview {
     /// Bounded caches cleared on tree/host switch.
     details: HashMap<(u64, u8), Load<ActivityDetail>>,
     detail_order: VecDeque<(u64, u8)>,
-    texts: HashMap<(String, String), Load<TextPreview>>,
-    text_order: VecDeque<(String, String)>,
-    pictures: HashMap<PictureKey, FilePicture>,
-    picture_order: VecDeque<PictureKey>,
+    /// How many times conversations were forgotten ([`Self::forget_threads`]): one asked for
+    /// before the last is as it was then.
+    threads_forgotten: u64,
+    texts: HashMap<FilePreviewKey, Load<TextPreview>>,
+    text_order: VecDeque<FilePreviewKey>,
+    pictures: HashMap<FilePreviewKey, FilePicture>,
+    picture_order: VecDeque<FilePreviewKey>,
     picture_load: u64,
     jobs: HashMap<String, Load<JobRecord>>,
     job_order: VecDeque<String>,
@@ -297,7 +304,13 @@ impl ActivityPreview {
     pub fn new(cx: &mut Cx<ArmadaApp>) -> Self {
         let reader = text_view(cx, |v| v.wrap(true).link_policy(olo_kit::links::Policy::WebOnly));
         let mono_reader = text_view(cx, |v| v.mono(true).size(style::SMALL_SIZE).wrap(true));
+        let thread = cx.new_view(|_| Thread::new());
+        cx.subscribe(&thread, |app: &mut ArmadaApp, event: &ThreadEvent, cx| {
+            let ThreadEvent::Choose(seq) = event;
+            app.activity_choose_message(*seq, cx);
+        });
         ActivityPreview {
+            thread,
             reader,
             mono_reader,
             scroll: ScrollHandle::new(),
@@ -306,6 +319,7 @@ impl ActivityPreview {
             shown_reader: None,
             details: HashMap::new(),
             detail_order: VecDeque::new(),
+            threads_forgotten: 0,
             texts: HashMap::new(),
             text_order: VecDeque::new(),
             pictures: HashMap::new(),
@@ -335,17 +349,32 @@ impl ActivityPreview {
         self.job_log_order.clear();
     }
 
-    /// Retry any link-related failures after reconnecting.
-    pub fn retry_link_failures(&mut self) {
-        self.details.retain(|_, v| !matches!(v, Load::Failed(_)));
+    /// Conversations are read again when they are next shown.
+    pub(crate) fn forget_threads(&mut self) {
+        self.threads_forgotten += 1;
+        self.details.retain(|_, v| !matches!(v, Load::Ready(d) if !d.thread.is_empty()));
         self.detail_order.retain(|k| self.details.contains_key(k));
-        self.texts.retain(|_, v| !matches!(v, Load::Failed(_)));
+    }
+
+    /// Whether agent `handle` of `tree`, one end of message `id` of the conversation shown, has
+    /// been removed.
+    pub(crate) fn is_gone(&self, id: &str, tree: &str, handle: &str, cx: &Cx<ArmadaApp>) -> bool {
+        self.thread.read(cx).message(id).is_some_and(|(m, _)| m.is_gone(tree, handle))
+    }
+
+    /// A reply on the old connection will be discarded. Let the next draw
+    /// ask the new connection for any unfinished preview.
+    pub fn retry_link_failures(&mut self) {
+        self.details.retain(|_, v| matches!(v, Load::Ready(_)));
+        self.detail_order.retain(|k| self.details.contains_key(k));
+        self.texts.retain(|_, v| matches!(v, Load::Ready(_)));
         self.text_order.retain(|k| self.texts.contains_key(k));
-        self.jobs.retain(|_, v| !matches!(v, Load::Failed(_)));
+        self.jobs.retain(|_, v| matches!(v, Load::Ready(_)));
         self.job_order.retain(|k| self.jobs.contains_key(k));
-        self.job_logs.retain(|_, v| !matches!(v, Load::Failed(_)));
+        self.job_logs.retain(|_, v| matches!(v, Load::Ready(_)));
         self.job_log_order.retain(|k| self.job_logs.contains_key(k));
-        self.pictures.retain(|_, p| !p.failed.as_ref().is_some_and(|f| f.link));
+        // Oversized pictures load only from disk, even after reconnecting.
+        self.pictures.retain(|key, pic| (pic.loading.is_none() || key.local_presence.is_some()) && !pic.failed.as_ref().is_some_and(|f| f.link));
         self.picture_order.retain(|k| self.pictures.contains_key(k));
     }
 
@@ -361,7 +390,7 @@ impl ActivityPreview {
         self.details.insert(key, val);
     }
 
-    fn remember_text(&mut self, key: (String, String), val: Load<TextPreview>) {
+    fn remember_text(&mut self, key: FilePreviewKey, val: Load<TextPreview>) {
         if !self.texts.contains_key(&key) {
             self.text_order.push_back(key.clone());
             while self.text_order.len() > TEXT_CACHE_MAX {
@@ -402,7 +431,7 @@ impl ActivityPreview {
         self.job_logs.insert(key, val);
     }
 
-    fn touch_picture(&mut self, key: &PictureKey) {
+    fn touch_picture(&mut self, key: &FilePreviewKey) {
         if !self.pictures.contains_key(key) {
             self.picture_order.push_back(key.clone());
             while self.picture_order.len() > PICTURES_CACHE_MAX {
@@ -413,13 +442,13 @@ impl ActivityPreview {
         }
     }
 
-    fn forget_picture(&mut self, key: &PictureKey) {
+    fn forget_picture(&mut self, key: &FilePreviewKey) {
         self.pictures.remove(key);
         self.picture_order.retain(|entry| entry != key);
     }
 
     #[cfg(test)]
-    pub(crate) fn picture_loading(&self, key: &PictureKey) -> Option<u64> {
+    pub(crate) fn picture_loading(&self, key: &FilePreviewKey) -> Option<u64> {
         self.pictures.get(key)?.loading
     }
 }
@@ -441,13 +470,17 @@ impl Segment {
 }
 
 impl ArmadaApp {
-    pub(crate) fn activity_picture_key(&self, file: &Delivery) -> PictureKey {
-        let (revision, presence) = self.activity_preview_version(&file.item_id);
-        let local_presence = (file.size > FILE_IMAGE_PREVIEW_MAX).then_some(presence);
-        PictureKey { item: file.item_id.clone(), digest: file.sha256.clone(), project: self.project_generation, revision, local_presence }
+    pub(crate) fn activity_picture_key(&self, file: &Delivery) -> FilePreviewKey {
+        self.file_preview_key(file, file.size > FILE_IMAGE_PREVIEW_MAX)
     }
 
-    fn activity_picture_is_current(&self, key: &PictureKey) -> bool {
+    fn file_preview_key(&self, file: &Delivery, tracks_presence: bool) -> FilePreviewKey {
+        let (revision, presence) = self.activity_preview_version(&file.item_id);
+        let local_presence = tracks_presence.then_some(presence);
+        FilePreviewKey { item: file.item_id.clone(), digest: file.sha256.clone(), project: self.project_generation, revision, local_presence }
+    }
+
+    fn file_preview_is_current(&self, key: &FilePreviewKey) -> bool {
         let (revision, presence) = self.activity_preview_version(&key.item);
         key.project == self.project_generation && key.revision == revision && key.local_presence.is_none_or(|stamp| stamp == presence)
     }
@@ -460,8 +493,16 @@ impl ArmadaApp {
             None => self.conn.is_none(),
         };
         match msg {
-            PreviewMsg::Detail(weak, tree, key, got) => {
+            PreviewMsg::Detail(weak, tree, key, forgotten, got) => {
                 if same_conn(&weak) && self.activity.tree_id.as_deref() == Some(tree.as_str()) {
+                    let preview = &mut self.activity.preview;
+                    if forgotten != preview.threads_forgotten && matches!(&got, Ok(d) if !d.thread.is_empty()) {
+                        // (Changed since it was asked for: asked for again as it is drawn.)
+                        preview.details.remove(&key);
+                        preview.detail_order.retain(|k| *k != key);
+                        cx.invalidate();
+                        return;
+                    }
                     let val = match got {
                         Ok(d) => Load::Ready(*d),
                         Err(e) => Load::Failed(e),
@@ -471,7 +512,7 @@ impl ArmadaApp {
                 }
             }
             PreviewMsg::TextFile(weak, key, got) => {
-                if same_source(&weak) {
+                if same_source(&weak) && self.file_preview_is_current(&key) {
                     let val = match got {
                         Ok(t) => Load::Ready(t),
                         Err(e) => Load::Failed(e),
@@ -481,7 +522,7 @@ impl ArmadaApp {
                 }
             }
             PreviewMsg::PictureFetched(weak, key, load, got) => {
-                if !weak.as_ref().is_none_or(same_conn) || !self.activity_picture_is_current(&key) {
+                if !weak.as_ref().is_none_or(same_conn) || !self.file_preview_is_current(&key) {
                     return;
                 }
                 let Some(pic) = self.activity.preview.pictures.get_mut(&key) else { return };
@@ -516,7 +557,7 @@ impl ArmadaApp {
                 cx.invalidate();
             }
             PreviewMsg::PictureRested(key, device) => {
-                if !self.activity_picture_is_current(&key) {
+                if !self.file_preview_is_current(&key) {
                     return;
                 }
                 let to_make = self.activity.preview.pictures.get_mut(&key).and_then(|pic| {
@@ -539,7 +580,7 @@ impl ArmadaApp {
                 }
             }
             PreviewMsg::PictureMade(key, device, res) => {
-                if self.activity_picture_is_current(&key)
+                if self.file_preview_is_current(&key)
                     && let Some(pic) = self.activity.preview.pictures.get_mut(&key)
                 {
                     match res {
@@ -560,10 +601,11 @@ impl ArmadaApp {
                 }
             }
             PreviewMsg::OpenPicture(key, file) => {
-                if !self.activity_picture_is_current(&key) {
+                if !self.file_preview_is_current(&key) {
                     return;
                 }
                 let Some(bytes) = self.activity.preview.pictures.get(&key).and_then(|p| p.bytes.clone()) else { return };
+                self.activity_opened(|i| matches!(&i.target, ActivityTarget::File { item_id } if *item_id == file.item_id), cx);
                 self.open_activity_picture(file, move || decode_picture(&bytes), cx);
             }
             PreviewMsg::JobFetched(weak, id, got) => {
@@ -609,14 +651,34 @@ impl ArmadaApp {
                 self.activity.preview.last_scroll_seq = None;
                 let n = many.len() as u64;
                 let files = many.iter().filter(|i| i.file.is_some()).count() as u64;
-                let base_title = olo_kit::words::count(n, "1 Item Selected", "{n} Items Selected");
-                let title = if pane_h < 200.0 && files > 0 { olo_kit::tr!("{} · {}", base_title, olo_kit::words::count(files, "1 file", "{n} files")) } else { base_title };
-                let detail = if files > 0 {
-                    olo_kit::tr!("Includes {}. Choose one item alone to preview it.", olo_kit::words::count(files, "1 file", "{n} files"))
-                } else {
-                    olo_kit::words::tr("Choose one item alone to preview it.").to_owned()
-                };
-                armada_empty_well_for("notifications", title, detail, pane_h)
+                let new = many.iter().filter(|i| self.activity_drawn_new(i)).count() as u64;
+                let title = olo_kit::words::count(n, "1 Item Selected", "{n} Items Selected");
+                // (A short pane has one line: how many, then how many files and new, each part
+                // whole or left out, from the end, where the line has no room for it.)
+                if pane_h < 200.0 {
+                    let mut parts = vec![title];
+                    if files > 0 {
+                        parts.push(olo_kit::words::count(files, "1 file", "{n} files"));
+                    }
+                    if new > 0 {
+                        parts.push(olo_kit::words::count(new, "1 new", "{n} new"));
+                    }
+                    let room = inner_w - 2.0 * m::SPACING;
+                    let width = |said: &str| f32::from(style::text_width(said.to_owned(), style::PLAIN_SIZE, style::ui_font(olo_kit::FontWeight::NORMAL)));
+                    while parts.len() > 1 && width(&parts.join(" · ")) > room {
+                        parts.pop();
+                    }
+                    return armada_empty_well_for("notifications", parts.join(" · "), "", pane_h);
+                }
+                let mut detail = Vec::new();
+                if files > 0 {
+                    detail.push(olo_kit::words::count(files, "Includes 1 file.", "Includes {n} files."));
+                }
+                if new > 0 {
+                    detail.push(olo_kit::words::count(new, "1 is new.", "{n} are new."));
+                }
+                detail.push(olo_kit::words::tr("Choose one item alone to preview it.").to_owned());
+                armada_empty_well_for("notifications", title, detail.join(" "), pane_h)
             }
         }
     }
@@ -634,7 +696,7 @@ impl ArmadaApp {
                     self.preview_wants_you(cx, item, pane_h)
                 }
             }
-            ActivityKind::People => self.preview_people(cx, item, pane_h),
+            ActivityKind::People | ActivityKind::Message => self.preview_people(cx, item, inner_w, pane_h),
             ActivityKind::Agent | ActivityKind::Unknown => self.preview_agent_event(cx, item, pane_h),
         }
     }
@@ -720,7 +782,7 @@ impl ArmadaApp {
         let (Some(conn), Some(tree)) = (self.conn.clone(), self.activity.tree_id.clone()) else { return None };
         self.activity.preview.remember_detail(key, Load::Loading);
         let weak = Arc::downgrade(&conn);
-        let seq = item.seq;
+        let (seq, forgotten) = (item.seq, self.activity.preview.threads_forgotten);
         let ask_tree = tree.clone();
         cx.work(
             move || match conn.call(Request::ActivityDetail { tree_id: ask_tree, seq }) {
@@ -728,7 +790,7 @@ impl ArmadaApp {
                 Ok(_) => Err(olo_kit::words::tr("The host’s answer wasn’t understood.").to_owned()),
                 Err(e) => Err(olo_kit_base::words::of_said(&e).to_string()),
             },
-            move |res| Msg::Activity(crate::activity_tab::ActivityMsg::Preview(PreviewMsg::Detail(weak, tree, key, res))),
+            move |res| Msg::Activity(crate::activity_tab::ActivityMsg::Preview(PreviewMsg::Detail(weak, tree, key, forgotten, res))),
         );
         Some(Load::Loading)
     }
@@ -768,7 +830,7 @@ impl ArmadaApp {
 
         let kind = olo_kit::files::kind_for_name(&file.name, false, 0);
         let mode = classify_file(&file.name);
-        let mut full_parts = vec![file.name.clone(), size_said(file.size), olo_kit::words::tr(kind.name()).to_owned()];
+        let mut full_parts = vec![file.name.clone(), format_size(file.size), olo_kit::words::tr(kind.name()).to_owned()];
         let mut card_parts = Vec::new();
         if let Some(w) = who {
             full_parts.push(w.clone());
@@ -790,7 +852,7 @@ impl ArmadaApp {
                 self.preview_frame(make_head(full_parts), None, pane_h, body)
             }
             FileMode::Picture => {
-                let extra = Some(olo_kit::tr!("This picture is {} (too large to preview here). Save it to open it.", size_said(file.size)));
+                let extra = Some(olo_kit::tr!("This picture is {} (too large to preview here). Save it to open it.", format_size(file.size)));
                 let body = self.preview_file_card(&file, kind, saved_path.as_deref(), extra);
                 self.preview_frame(make_head(card_parts), None, pane_h, body)
             }
@@ -857,7 +919,7 @@ impl ArmadaApp {
                             (Some(Arc::downgrade(&conn)), got.map(PictureLoad::Ready))
                         }
                         PictureSource::Local(local) => {
-                            let got = read_local_picture(local.path(), &fk.digest).map(|found| match found {
+                            let got = read_local_picture(local.path(), &fk.digest, size).map(|found| match found {
                                 Some(picture) => PictureLoad::Ready(picture),
                                 None => PictureLoad::Missing(local),
                             });
@@ -983,7 +1045,9 @@ impl ArmadaApp {
     /// inside the monospace code reader). Returns `(is_card, element)` so binary/failed fallbacks
     /// use the deduplicated card header.
     fn preview_file_text(&mut self, cx: &mut Cx<Self>, file: &Delivery, kind: FileKind, mono: bool, saved_path: Option<&Path>, (inner_w, body_h): (f32, f32)) -> (bool, Element) {
-        let key = (file.item_id.clone(), file.sha256.clone());
+        // A local edit can differ from the host's bytes even when the delivery
+        // and its digest have not changed. Check the saved copy's revision too.
+        let key = self.file_preview_key(file, true);
         let state = match self.activity.preview.texts.get(&key).cloned() {
             Some(found) => found,
             None => {
@@ -1015,7 +1079,7 @@ impl ArmadaApp {
             Load::Ready(preview) => {
                 let mut segs = Vec::new();
                 if let Some(total) = preview.truncated_from {
-                    segs.push(Segment::label(format!("{}\n\n", olo_kit::tr!("Showing the first {} of {}. Save the file to read the rest.", size_said(FILE_TEXT_PREVIEW_MAX), size_said(total)))));
+                    segs.push(Segment::label(format!("{}\n\n", olo_kit::tr!("Showing the first {} of {}. Save the file to read the rest.", format_size(FILE_TEXT_PREVIEW_MAX), format_size(total)))));
                 }
                 if !preview.text.is_empty() {
                     segs.push(Segment::body(preview.text));
@@ -1057,7 +1121,7 @@ impl ArmadaApp {
         .w(px(32.0))
         .h(px(32.0))
         .flex_shrink_0();
-        let meta = format!("{} · {}", size_said(file.size), olo_kit::words::tr(kind.name()));
+        let meta = format!("{} · {}", format_size(file.size), olo_kit::words::tr(kind.name()));
         let saved = match saved_path {
             Some(path) => olo_kit::tr!("Saved as {}", path.display()),
             None => olo_kit::words::tr("Not saved on this computer").to_owned(),
@@ -1407,7 +1471,7 @@ impl ArmadaApp {
             DetailNote::RunsEvery { secs } => Some(olo_kit::tr!("Runs every {} s", secs)),
             DetailNote::FilesAttached { count } if *count > 0 => Some(olo_kit::words::count(*count, "With 1 file attached", "With {n} files attached")),
             DetailNote::AttachedFiles { files } if !files.is_empty() => {
-                let names: Vec<String> = files.iter().map(|f| format!("{} ({})", f.name, size_said(f.size))).collect();
+                let names: Vec<String> = files.iter().map(|f| format!("{} ({})", f.name, format_size(f.size))).collect();
                 Some(olo_kit::tr!("Attached files: {}", names.join(", ")))
             }
             DetailNote::SentAsCommand => Some(olo_kit::words::tr("Sent as harness command").to_owned()),
@@ -1592,8 +1656,48 @@ impl ArmadaApp {
 
     // ---- People's action preview -------------------------------------------
 
-    fn preview_people(&mut self, cx: &mut Cx<Self>, item: &ActivityItem, pane_h: f32) -> Element {
+    /// A message in its conversation: who wrote it to whom and when, the way to its agent, and
+    /// the whole of it. None till the host has said it, but where the conversation shown has it.
+    fn preview_thread(&mut self, cx: &mut Cx<Self>, item: &ActivityItem, detail: Option<&Load<ActivityDetail>>, inner_w: f32, pane_h: f32) -> Option<Element> {
+        let id = item.message.as_deref()?;
+        let read = match detail {
+            Some(Load::Ready(d)) => d.thread.iter().any(|m| m.id == id).then_some((d.thread.as_slice(), d.thread_of)),
+            _ => None,
+        };
+        let view = &self.activity.preview.thread;
+        if read.is_none() && view.read(cx).message(id).is_none() {
+            return None;
+        }
+        view.update(cx, |v, cx| v.set(read, id, inner_w, cx));
+        let (message, of) = view.read(cx).message(id).map(|(m, of)| (m.clone(), of))?;
+        let tree = self.activity.tree_id.as_deref();
+        let said = |party: &olo_armada_proto::replies::Party| match party {
+            olo_armada_proto::replies::Party::Agent { tree: of, .. } if tree != Some(of.as_str()) => party.said(),
+            _ => party.name().to_owned(),
+        };
+        let route = olo_kit::words::tr_keyed("Message from {} to {}", "{} to {}");
+        let mut parts = vec![olo_kit::words::fill(route, &[&said(&message.from), &said(&message.to)]), self.activity_when(message.at)];
+        if of > 1 {
+            parts.push(olo_kit::words::count(of as u64, "1 message in this thread", "{n} messages in this thread"));
+        }
+        let head = StringView::new(parts.join(" · ")).small(true).dim(true).cut(true).height(m::LABEL_ROW).into_element();
+        let action = match &item.target {
+            // (One removed has no page: an agent of its name now is another.)
+            ActivityTarget::Agent { handle } if !message.is_gone(tree.unwrap_or_default(), handle) && self.agents.iter().any(|a| a.handle == *handle) => {
+                let item = item.clone();
+                Some(LinkButton::new(olo_kit::tr!("Show in {}", handle)).on_click(cx.listener(move |this: &mut Self, _, cx| this.activity_show_item(item.clone(), cx))).into_element())
+            }
+            _ => None,
+        };
+        let body = self.activity.preview.thread.element();
+        Some(self.preview_frame(head, action, pane_h, body))
+    }
+
+    fn preview_people(&mut self, cx: &mut Cx<Self>, item: &ActivityItem, inner_w: f32, pane_h: f32) -> Element {
         let detail = self.ensure_activity_detail(item, cx);
+        if let Some(thread) = self.preview_thread(cx, item, detail.as_ref(), inner_w, pane_h) {
+            return thread;
+        }
         let mut parts = Vec::new();
         if let Some(who) = self.activity_who_label(item) {
             parts.push(who);
@@ -1769,15 +1873,23 @@ fn open_preview_file(path: &Path) -> std::io::Result<Option<(std::fs::File, u64)
     Ok(metadata.is_file().then_some((file, metadata.len())))
 }
 
-fn read_local_picture(path: &Path, sha256: &str) -> Result<Option<FetchedPicture>, Failure> {
+fn read_local_picture(path: &Path, sha256: &str, expected_size: u64) -> Result<Option<FetchedPicture>, Failure> {
     let refused = |why: String| Failure { why, link: false };
-    let Some((mut file, _)) = open_preview_file(path).map_err(|e| refused(e.to_string()))? else { return Ok(None) };
+    let changed = || refused(olo_kit::words::tr("the saved copy changed since it was sent").to_owned());
+    let Some((file, size)) = open_preview_file(path).map_err(|e| refused(e.to_string()))? else { return Ok(None) };
+    if (expected_size > 0 && size != expected_size) || (expected_size == 0 && size > FILE_IMAGE_PREVIEW_MAX) {
+        return Err(changed());
+    }
+    // The opened file can still grow after the metadata check.
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| refused(e.to_string()))?;
+    file.take(size.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| refused(e.to_string()))?;
+    if bytes.len() as u64 != size {
+        return Err(changed());
+    }
     if !sha256.is_empty() {
         let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         if digest != sha256 {
-            return Err(refused(olo_kit::words::tr("the saved copy changed since it was sent").to_owned()));
+            return Err(changed());
         }
     }
     let dims = picture_dimensions(&bytes).map_err(refused)?;
@@ -1786,7 +1898,7 @@ fn read_local_picture(path: &Path, sha256: &str) -> Result<Option<FetchedPicture
 
 fn fetch_picture_bytes(conn: &ArmadaConn, tree_id: &str, item_id: &str, sha256: &str, expected_size: u64, local: Option<&Path>) -> Result<FetchedPicture, Failure> {
     if let Some(path) = local
-        && let Ok(Some(found)) = read_local_picture(path, sha256)
+        && let Ok(Some(found)) = read_local_picture(path, sha256, expected_size)
     {
         return Ok(found);
     }

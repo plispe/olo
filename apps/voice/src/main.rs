@@ -20,7 +20,10 @@ fn main() -> ExitCode {
     olo_crash::install();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<Vec<_>, _>>() else {
+        eprintln!("olo-voice: arguments must be valid UTF-8");
+        return ExitCode::from(2);
+    };
     match args.first().map(String::as_str) {
         Some("--service") => service(),
         Some("--status") => {
@@ -49,6 +52,8 @@ fn main() -> ExitCode {
     }
 }
 
+const NOISE_WARNING: &str = "Noise suppression is unavailable. The microphone still works.";
+
 fn print_status(state: &State, settings: &Settings) {
     let on = |b: bool| if b { "on" } else { "off" };
     println!("voice processing: {}", on(settings.enabled));
@@ -67,11 +72,14 @@ fn print_status(state: &State, settings: &Settings) {
     if let Some(e) = &state.error {
         println!("  error: {e}");
     }
+    if state.noise_unavailable {
+        println!("  warning: {NOISE_WARNING}");
+    }
     if let Some(m) = &state.microphone {
         println!("  listening to: {} ({m})", state.microphone_label.as_deref().unwrap_or(m));
     }
     println!(
-        "  {}; echo cancelling now: {}; adds {} ms; a frame takes {} µs; dropouts: {}",
+        "  {}; echo canceling now: {}; adds {} ms; a frame takes {} µs; dropouts: {}",
         if state.active { "recording" } else { "idle" },
         on(state.echo_cancelling),
         state.latency_ms,
@@ -156,7 +164,62 @@ const QUIT_RETRY: Duration = Duration::from_millis(500);
 const ENDED_AFTER: Duration = Duration::from_millis(2750);
 const _: () = assert!(QUIT_WITHIN.as_millis() < ENDED_AFTER.as_millis() && ENDED_AFTER.as_millis() < 3000);
 
+/// Keep one notice for as long as suppression is unavailable. Neither
+/// the language lookup nor the notification service can delay a mute.
+fn noise_warning() -> mpsc::Sender<()> {
+    use olo_kit_base::{
+        notify::{Note, NoteEvent, Notifier},
+        words,
+    };
+
+    let (showing, closed) = mpsc::channel();
+    if let Err(e) = std::thread::Builder::new().name("voice-warning".into()).spawn(move || {
+        words::start(&olo_kit_base::settings::current().map(|s| s.language).unwrap_or_default());
+        let title = words::tr("Voice Processing");
+        let note = Note::new(title).body(words::tr(NOISE_WARNING)).icon("sound").shows(["sound"]);
+        if closed.try_recv() != Err(mpsc::TryRecvError::Empty) {
+            return;
+        }
+        let notes = Notifier::with_events(title, "olo-preferences", |event| {
+            if let NoteEvent::Action { key, .. } = event
+                && key == "default"
+            {
+                let _ = olo_kit_base::open::spawn(&["olo-preferences".into(), "sound".into()]);
+            }
+        });
+        let id = notes.show(None, note);
+        let _ = closed.recv();
+        notes.close(id);
+    }) {
+        tracing::warn!("voice: couldn't show the noise suppression warning: {e}");
+    }
+    showing
+}
+
+fn follow_microphone(d: &Devices, default_in: Option<&str>, microphone: &mut Option<String>, state: &mut State, stopping: bool) {
+    // A jack can stay listed after the plug is removed. A microphone
+    // with no port or no jack detection is still a candidate.
+    let inputs = || d.inputs.iter().filter(|i| i.name != NODE && !i.input_unavailable);
+    let named = |name: &str| inputs().find(|i| i.name == name);
+    let current = microphone.as_deref().and_then(named);
+    // A running engine that is leaving only needs to settle the mute
+    // of the microphone it already has.
+    let next = if stopping {
+        current
+    } else {
+        let chosen = default_in.and_then(|name| d.inputs.iter().find(|i| i.name != NODE && i.name == name));
+        chosen.or(current).or_else(|| inputs().next())
+    };
+    if microphone.as_deref() != next.map(|i| i.name.as_str()) {
+        *microphone = next.map(|i| i.name.clone());
+    }
+    state.microphone_label = next.map(|i| i.description.clone());
+    state.microphone.clone_from(microphone);
+}
+
 fn service() -> ExitCode {
+    use std::sync::atomic::Ordering::Relaxed;
+
     let (tx, rx) = mpsc::channel();
     // First: every other thread has to inherit what this blocks.
     signals::watch(tx.clone());
@@ -195,6 +258,7 @@ fn service() -> ExitCode {
     let mut next_engine = 0;
     let mut retry_at: Option<Instant> = None;
     let mut state = State { pid: std::process::id(), ..State::default() };
+    let mut warning = None;
     // The default input, as the device list last had it.
     let mut default_in: Option<String>;
     // Asked to start again as the new version, and whether olo-session was
@@ -223,6 +287,7 @@ fn service() -> ExitCode {
             },
             None => Some(rx.recv().unwrap_or(Event::Quit)),
         };
+        let reread = matches!(event, Some(Event::Settings));
         let mut stop = false;
         match event {
             Some(Event::Devices(d)) => {
@@ -266,16 +331,7 @@ fn service() -> ExitCode {
 
         default_in = devices.as_ref().and_then(|d| d.default_device(Kind::Input)).map(|x| x.name.clone());
         if let Some(d) = &devices {
-            let real = |n: &str| n != NODE && d.inputs.iter().any(|i| i.name == n);
-            // The person (or something) chose a microphone: that's the one.
-            if let Some(def) = default_in.as_deref().filter(|n| real(n)) {
-                microphone = Some(def.to_owned());
-            }
-            if !microphone.as_deref().is_some_and(real) {
-                microphone = d.inputs.iter().find(|i| i.name != NODE).map(|i| i.name.clone());
-            }
-            state.microphone_label = microphone.as_ref().and_then(|m| d.inputs.iter().find(|i| &i.name == m)).map(|i| i.description.clone());
-            state.microphone = microphone.clone();
+            follow_microphone(d, default_in.as_deref(), &mut microphone, &mut state, leaving && engine.is_some());
             speakers = d.default_device(Kind::Output).filter(|o| !o.private).map(|o| o.name.clone());
         }
         state.boost_db = state.microphone.as_deref().map_or(0.0, |m| boosts.of(m));
@@ -315,7 +371,9 @@ fn service() -> ExitCode {
                     });
                     engine = Some(RunningEngine { id, engine: started, config: want, last_frames: (0, 0), reset_volume: false, reset_retry: None, default_retry: None });
                 }
-                Some(e) if e.config != want => {
+                // Retry a missing model when settings are applied again
+                // or the next recording starts. No timer while idle.
+                Some(e) if e.config != want || (!leaving && state.noise_unavailable && (reread || (!state.active && e.engine.stats.active.load(Relaxed)))) => {
                     e.engine.reconfigure(want.clone());
                     e.config = want;
                 }
@@ -326,7 +384,6 @@ fn service() -> ExitCode {
             state.error = (!leaving).then(|| "no sound server".into());
         }
 
-        use std::sync::atomic::Ordering::Relaxed;
         let mut read = || audio::devices_raw().map_err(|e| tracing::warn!("voice: can't read the devices' mutes: {e}")).ok();
         let mut write = |name: &str, muted: bool| {
             if muted && name != NODE {
@@ -340,9 +397,11 @@ fn service() -> ExitCode {
             // linked too.)
             state.echo_cancelling = state.running && config.speakers.is_some() && !engine.stats.echo_lost.load(Relaxed);
             state.error = None;
-            let was = state.active;
+            // Take the stop before checking for a new reader. A later
+            // stop wakes us and stays pending until the next pass.
+            let ended = engine.stats.recording_ended.swap(false, std::sync::atomic::Ordering::Acquire);
             state.active = engine.stats.active.load(Relaxed);
-            *reset_pending = !state.active && (was || *reset_pending);
+            *reset_pending = !state.active && (ended || *reset_pending);
             let listed = devices.as_ref().filter(|_| state.running);
             // Ours, once it's there, is where recordings come from. (Not
             // for a service asked to quit, which gives the default back: a
@@ -363,7 +422,7 @@ fn service() -> ExitCode {
                     tracing::warn!("voice: can't make the processed microphone the default: {e}");
                 }
             };
-            take_default(listed.filter(|_| quit_by.is_none()), default_retry, &mut Instant::now, look, write_default);
+            take_default(listed.filter(|_| !leaving), default_retry, &mut Instant::now, look, write_default);
             // (Asked to quit during those calls: the mute is read now.)
             if signals::stop_asked() {
                 quit(&mut quit_by, &mut mutes);
@@ -410,6 +469,7 @@ fn service() -> ExitCode {
         }
 
         if let Some(RunningEngine { engine, last_frames, .. }) = &mut engine {
+            state.noise_unavailable = state.running && settings.enabled && settings.noise != Noise::Off && engine.stats.noise_unavailable.load(Relaxed);
             state.dropouts = engine.stats.dropouts.load(Relaxed);
             state.latency_ms = (engine.stats.latency_samples.load(Relaxed) as u64 * 1000 / 48_000) as u32;
             let now = (engine.stats.frames.load(Relaxed), engine.stats.frame_ns.load(Relaxed));
@@ -424,6 +484,7 @@ fn service() -> ExitCode {
             }
         } else {
             state.running = false;
+            state.noise_unavailable = false;
             state.active = false;
             state.echo_cancelling = false;
             state.latency_ms = 0;
@@ -432,6 +493,11 @@ fn service() -> ExitCode {
         }
         state.speech_db = microphone.as_ref().and_then(|m| heard.get(m)).copied();
         let _ = state.save();
+        if state.noise_unavailable && !leaving {
+            warning.get_or_insert_with(noise_warning);
+        } else {
+            warning = None;
+        }
 
         if let Some(by) = quit_by {
             if !settled && Instant::now() < by {
@@ -463,7 +529,12 @@ fn service() -> ExitCode {
             }
             // (It stays: the read it was to leave by counts no more.)
             mutes.leave(!settings.enabled, Instant::now());
-            retry_at = engine.is_none().then(Instant::now);
+            if let Some(e) = &engine {
+                // Apply a choice deferred while the upgrade waited.
+                let _ = tx.send(Event::Engine(e.id));
+            } else {
+                retry_at = Some(Instant::now());
+            }
         }
     }
 
@@ -670,15 +741,33 @@ impl Names {
         names
     }
 
+    fn read(&self) -> std::io::Result<Option<BTreeSet<String>>> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A pipe must not hold up a mute or the service's shutdown.
+        let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW).open(&self.path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        match serde_json::from_reader(std::io::BufReader::new(file)) {
+            Ok(names) => Ok(Some(names)),
+            Err(e) if e.is_io() => Err(e.into()),
+            Err(e) => {
+                // A damaged list has no names to keep.
+                tracing::warn!("voice: {}: {e}", self.path.display());
+                Ok(None)
+            }
+        }
+    }
+
     /// Those of the last service that are new to this one: the file's, at
     /// the first pass that can read it. Not a microphone decided for by
     /// then: the person has seen how it was and could change it, so what
     /// the file says of it is out of date.
     fn late(&mut self) -> BTreeSet<String> {
         let Some(decided) = &self.unread else { return BTreeSet::new() };
-        self.kept = match std::fs::read(&self.path) {
-            // (Not a list of names: there are none to keep.)
-            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        self.kept = match self.read() {
+            Ok(names) => names,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
             Err(e) => {
                 tracing::warn!("voice: {}: {e}", self.path.display());
@@ -1151,13 +1240,25 @@ enum Reset {
 /// write too, and so can the answer, so the microphone is made the default
 /// where the answer names it already.)
 fn give_back(engine: Option<RunningEngine>, default_in: &Option<String>, microphone: &Option<String>) {
-    if (engine.is_some() || default_in.as_deref() == Some(NODE))
-        && let Some(m) = microphone
-        && audio::devices_raw().is_ok_and(|d| d.default_device(Kind::Input).is_none_or(|i| i.name == NODE || i.name == *m))
-    {
-        let _ = audio::set_default(Kind::Input, m);
-    }
+    restore_default(
+        engine.is_some(),
+        default_in.as_deref(),
+        microphone.as_deref(),
+        || audio::devices_raw().ok(),
+        |m| {
+            let _ = audio::set_default(Kind::Input, m);
+        },
+    );
     drop(engine);
+}
+
+fn restore_default(running: bool, default_in: Option<&str>, microphone: Option<&str>, look: impl FnOnce() -> Option<Devices>, write: impl FnOnce(&str)) {
+    if (running || default_in == Some(NODE))
+        && let Some(m) = microphone
+        && look().is_some_and(|d| d.inputs.iter().any(|i| i.name == m && !i.input_unavailable) && d.default_device(Kind::Input).is_none_or(|i| i.name == NODE || i.name == m))
+    {
+        write(m);
+    }
 }
 
 /// SIGTERM and SIGINT: leave tidily (the microphone given back). SIGURG,
@@ -1294,6 +1395,110 @@ mod signals {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_pipe_cannot_supply_or_hold_up_unsettled_mutes() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("olo-voice-mutes.json");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name is a nul-terminated path in this test's directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut names = Names { path: path.clone(), all: BTreeSet::new(), kept: None, unread: Some(BTreeSet::new()) };
+        let (tx, rx) = mpsc::channel();
+        let read = std::thread::spawn(move || {
+            let late = names.late();
+            tx.send((late, names)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        assert!(path.symlink_metadata().unwrap().file_type().is_fifo());
+        std::fs::remove_file(&path).unwrap();
+        drop(pipe);
+        read.join().unwrap();
+        let (late, mut names) = result.expect("the service waited for the pipe to close");
+        assert!(late.is_empty());
+        names.add("desk");
+        assert!(!path.exists());
+        std::fs::write(&path, br#"["headset"]"#).unwrap();
+        assert_eq!(names.late(), BTreeSet::from(["headset".into()]));
+        assert_eq!(std::fs::read(path).unwrap(), br#"["desk","headset"]"#);
+    }
+
+    #[test]
+    fn microphone_ports_skip_an_empty_jack_without_switching_back_on_replug() {
+        let mut devices = list(false, true);
+        devices.inputs.swap(1, 3);
+        devices.inputs[0].is_default = true;
+        devices.inputs[1].input_unavailable = true;
+        devices.inputs[3].description = "Built-in".into();
+        let mut state = State::default();
+        let mut current = Some("airpods".to_owned());
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("airpods"));
+        devices = without("airpods", devices);
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("mic"));
+        assert_eq!(state.microphone_label.as_deref(), Some("Built-in"));
+        let mut mutes = Mutes::default();
+        let (_, writes) = given(&mut mutes, current.as_deref().unwrap(), Some(&devices), Some(devices.clone()), Instant::now(), true);
+        assert_eq!(writes, wrote("source", true), "the built-in microphone must stay muted");
+
+        devices.inputs[1].input_unavailable = false;
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("mic"));
+        follow_microphone(&devices, Some("headset"), &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("headset"));
+        devices.inputs[1].input_unavailable = true;
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("mic"));
+    }
+
+    #[test]
+    fn microphone_ports_leave_no_capture_when_the_only_jack_is_empty() {
+        let mut devices = without("airpods", without("mic", list(false, true)));
+        devices.inputs[1].input_unavailable = true;
+        let mut current = Some("headset".to_owned());
+        let mut state = State { microphone_label: Some("Headset".into()), ..State::default() };
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, false);
+        assert!(current.is_none() && state.microphone.is_none() && state.microphone_label.is_none());
+        devices.inputs[1].input_unavailable = false;
+        follow_microphone(&devices, None, &mut current, &mut state, false);
+        assert_eq!(state.microphone.as_deref(), Some("headset"));
+    }
+
+    #[test]
+    fn microphone_ports_never_open_another_input_to_stop_the_engine() {
+        let mut devices = list(false, false);
+        let mut current = Some("airpods".to_owned());
+        let mut state = State::default();
+        follow_microphone(&devices, Some("mic"), &mut current, &mut state, true);
+        assert_eq!(state.microphone.as_deref(), Some("airpods"), "settle the recording already in progress");
+        devices.inputs[2].input_unavailable = true;
+        follow_microphone(&devices, Some(NODE), &mut current, &mut state, true);
+        assert!(current.is_none() && state.microphone.is_none(), "an empty jack cannot start a new capture during shutdown");
+    }
+
+    #[test]
+    fn microphone_ports_do_not_hand_back_a_disconnected_input() {
+        let mut devices = list(false, false);
+        devices.inputs[0].is_default = true;
+        let handed_back = |d: &Devices| {
+            let mut selected = None;
+            restore_default(true, Some(NODE), Some("mic"), || Some(d.clone()), |name| selected = Some(name.to_owned()));
+            selected
+        };
+        assert_eq!(handed_back(&devices).as_deref(), Some("mic"));
+        devices.inputs[1].input_unavailable = true;
+        assert_eq!(handed_back(&devices), None);
+        devices.inputs[1].input_unavailable = false;
+        assert_eq!(handed_back(&without("mic", devices.clone())), None);
+        devices.inputs[0].is_default = false;
+        devices.inputs[2].is_default = true;
+        assert_eq!(handed_back(&devices), None, "the new choice must stay");
+        restore_default(false, Some("airpods"), Some("mic"), || panic!("an idle service does not own the default"), |_| panic!("replaced the default"));
+    }
+
     fn list(source: bool, mic: bool) -> Devices {
         let input = |name: &str, muted| audio::Device {
             name: name.into(),
@@ -1301,6 +1506,7 @@ mod tests {
             volume: audio::Volume { level: 1.0, muted },
             channels: 1,
             is_default: false,
+            input_unavailable: false,
             bluetooth: None,
             private: false,
         };

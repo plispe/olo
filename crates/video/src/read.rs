@@ -1,19 +1,21 @@
 //! A video's pictures read in order (an MP4's video track: H.264 by
 //! OpenH264, HEVC and AV1 by `olo_images`), for what's made from a
 //! recording: a GIF (`gif.rs`) and an export with edits (`export.rs`).
-//! Each sample is decoded once, as the file holds them (Olo's recordings
-//! and these encoders' have no reordered frames), across later sample
-//! entries (another encoder's stream, where a recording's failed).
+//! HEVC pictures carry their presentation times through the decoder.
+//! A single sample or the final flush can release several pictures.
 
 use std::{
-    fs::File,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// An MP4's video track (H.264, HEVC or AV1), read sample by sample.
 pub struct Video {
-    path: std::path::PathBuf,
+    reader: Mutex<crate::trim::Reader>,
+    pub(crate) source: (u64, u64),
     track: u32,
     pub width: u32,
     pub height: u32,
@@ -22,86 +24,86 @@ pub struct Video {
     duration: u64,
     /// What its decoder starts from.
     start: Start,
-    /// Later sample entries' parameter sets (another encoder's stream,
-    /// where a recording's failed), each from its first sample.
-    later: Vec<(u32, Vec<u8>)>,
+    /// Each later decoder configuration and its first sample.
+    later: Vec<(u32, Start)>,
 }
 
-/// A later sample entry's parameter sets, as its decoder is given them
-/// before its first sample: H.264's SPS and PPS (Annex B), AV1's
-/// configOBUs. (HEVC's: none; no recording goes on in another's.)
-fn entry_sets(entry: &[u8]) -> Option<Vec<u8>> {
-    let boxes = entry.get(86..)?;
-    match entry.get(4..8)? {
-        b"avc1" | b"avc3" => {
-            let c = crate::trim::find(boxes, b"avcC")?;
-            let mut out = Vec::new();
-            let mut at = 5;
-            for mask in [0x1f, 0xff] {
-                let n = (*c.get(at)? & mask) as usize;
-                at += 1;
-                for _ in 0..n {
-                    let l = u16::from_be_bytes([*c.get(at)?, *c.get(at + 1)?]) as usize;
-                    out.extend_from_slice(&[0, 0, 0, 1]);
-                    out.extend_from_slice(c.get(at + 2..at + 2 + l)?);
-                    at += 2 + l;
-                }
-            }
-            Some(out)
-        }
-        b"av01" => crate::trim::find(boxes, b"av1C").and_then(|c| c.get(4..)).map(<[u8]>::to_vec),
-        _ => None,
-    }
-}
-
-/// A decoder's start: H.264's parameter sets (Annex B, sent before the
-/// first sample), HEVC's `hvcC`, AV1's configOBUs (its sequence header,
-/// sent before the first sample).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Start {
-    H264(Vec<u8>),
+    H264 { sets: Vec<u8>, nal_len: usize },
     Hevc(Vec<u8>),
     Av1(Vec<u8>),
 }
 
+impl Start {
+    fn from_entry(entry: &[u8]) -> Option<Self> {
+        let boxes = entry.get(86..)?;
+        let config = |kind| crate::trim::find(boxes, kind);
+        match entry.get(4..8)? {
+            b"avc1" | b"avc3" => {
+                let c = config(b"avcC")?;
+                let nal_len = usize::from(*c.get(4)? & 3) + 1;
+                let mut sets = Vec::new();
+                crate::trim::avc_sets(c, |set| {
+                    sets.extend_from_slice(&[0, 0, 0, 1]);
+                    sets.extend_from_slice(set);
+                })?;
+                Some(Self::H264 { sets, nal_len })
+            }
+            b"av01" => Some(Self::Av1(config(b"av1C")?.get(4..)?.to_vec())),
+            b"hvc1" | b"hev1" => Some(Self::Hevc(config(b"hvcC")?.to_vec())),
+            _ => None,
+        }
+    }
+}
+
+const RESOLUTION_CHANGE: &str = "the video changes resolution";
+
 impl Video {
     pub fn open(path: &Path) -> Result<Video, String> {
-        let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = f.metadata().map_err(|e| e.to_string())?.len();
-        let reader = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).map_err(|e| format!("not a video Olo can read: {e}"))?;
-        let (&track, t) = reader.tracks().iter().find(|(_, t)| t.track_type().ok() == Some(mp4::TrackType::Video)).ok_or("no video in it")?;
-        let entries = crate::trim::video_entries(path).ok_or("not a video Olo makes GIFs of (H.264, HEVC or AV1)")?;
-        let later = entries.iter().skip(1).filter_map(|(from, e)| Some((*from, entry_sets(e)?))).collect();
-        let entry = entries.into_iter().next().map(|(_, e)| e).ok_or("no video entry")?;
-        // (A visual sample entry: 8 bytes of header and 78 of fields, then
-        // its boxes.)
-        let config = |kind: &[u8; 4]| entry.get(86..).and_then(|b| crate::trim::find(b, kind)).map(<[u8]>::to_vec);
-        let start = match &entry[4..8] {
-            b"hvc1" | b"hev1" => Start::Hevc(config(b"hvcC").ok_or("an HEVC video without its configuration")?),
-            b"av01" => Start::Av1(config(b"av1C").and_then(|c| c.get(4..).map(<[u8]>::to_vec)).ok_or("an AV1 video without its configuration")?),
-            _ => {
-                let mut params = Vec::new();
-                for set in [t.sequence_parameter_set().ok(), t.picture_parameter_set().ok()].into_iter().flatten() {
-                    params.extend_from_slice(&[0, 0, 0, 1]);
-                    params.extend_from_slice(set);
-                }
-                Start::H264(params)
+        let crate::trim::Movie { reader, source, track, entries, .. } = crate::trim::Movie::open(path)?;
+        let t = &reader.tracks()[&track];
+        let mut entries = entries.into_iter();
+        let (_, first) = entries.next().ok_or("no video entry")?;
+        let (width, height) = crate::trim::dimensions(&first);
+        let start = Start::from_entry(&first).ok_or("invalid video sample configuration")?;
+        let mut later = Vec::new();
+        for (from, e) in entries {
+            if crate::trim::dimensions(&e) != (width, height) {
+                return Err(RESOLUTION_CHANGE.into());
             }
-        };
-        let (width, height) = (u32::from(u16::from_be_bytes([entry[32], entry[33]])), u32::from(u16::from_be_bytes([entry[34], entry[35]])));
-        let (timescale, samples, duration) = (t.timescale(), t.sample_count(), t.duration().as_millis() as u64);
-        Ok(Video { path: path.to_path_buf(), track, width, height, timescale, samples, duration, start, later })
+            let next = Start::from_entry(&e).ok_or("invalid video sample configuration")?;
+            // The HEVC decoder keeps its configuration for the entire stream.
+            if std::mem::discriminant(&start) != std::mem::discriminant(&next) || (matches!(start, Start::Hevc(_)) && start != next) {
+                return Err("the video changes codec or HEVC configuration".into());
+            }
+            later.push((from, next));
+        }
+        if t.timescale() == 0 {
+            return Err("a movie or track clock is missing".into());
+        }
+        let (timescale, samples, duration) = (t.timescale(), t.sample_count(), t.duration_ticks());
+        Ok(Video { reader: Mutex::new(reader), source, track, width, height, timescale, samples, duration, start, later })
     }
 
-    /// Whether sample `i` starts a stream (the first, or a later sample
-    /// entry's first, whose sets `dec` is given).
+    /// Inspect the selected video and its companion tracks before encoding.
+    pub(crate) fn with_tracks<T>(&self, f: impl FnOnce(&crate::trim::Reader, &mp4::Mp4Track) -> T) -> T {
+        let reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        f(&reader, &reader.tracks()[&self.track])
+    }
+
+    pub(crate) fn into_reader(self) -> crate::trim::Reader {
+        self.reader.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether sample `i` starts a stream with new parameter sets.
     fn fresh(&self, dec: &mut Decoder, i: u32) -> bool {
-        match self.later.iter().find(|(from, _)| *from == i) {
-            Some((_, sets)) => {
-                dec.restart(sets);
+        match self.later.binary_search_by_key(&i, |&(from, _)| from) {
+            Ok(at) => {
+                dec.restart(&self.later[at].1);
                 true
             }
-            None => i == 1,
+            Err(_) => i == 1,
         }
     }
 
@@ -111,48 +113,119 @@ impl Video {
     }
 
     pub fn seconds(&self) -> f64 {
-        self.duration as f64 / 1000.0
+        self.duration as f64 / f64::from(self.timescale)
     }
 
     /// Each picture in order, full size (RGB), with when it shows from
     /// and till (seconds; the last held to the video's end).
     pub fn each_picture(&self, cancel: &AtomicBool, f: &mut dyn FnMut(f64, f64, &[u8]) -> Result<(), String>) -> Result<(), String> {
-        let mut r = self.reopen()?;
-        let mut dec = Decoder::new(&self.start)?;
+        let mut dec = match &self.start {
+            Start::H264 { sets, nal_len } => Decoder::H264(Box::new(openh264::decoder::Decoder::new().map_err(|e| e.to_string())?), sets.clone(), *nal_len, colour_of(sets)),
+            Start::Hevc(record) => return self.hevc_pictures(record, cancel, f),
+            Start::Av1(obus) => Decoder::Av1(olo_images::av1::Decoder::new(0, 1)?, obus.clone()),
+        };
         let mut rgb = vec![0u8; self.width as usize * self.height as usize * 3];
-        let scale = f64::from(self.timescale.max(1));
-        // A picture waiting for the next to say when it ends (a sample's
-        // own duration ends it otherwise).
-        let mut pending: Option<(f64, f64, Vec<u8>)> = None;
+        let scale = f64::from(self.timescale);
+        // Hold each picture until the next one gives its end time.
+        let mut previous = vec![0u8; rgb.len()];
+        let mut pending: Option<(f64, f64)> = None;
         for i in 1..=self.samples {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            let Some(s) = r.read_sample(self.track, i).map_err(|e| e.to_string())? else { break };
+            let s = self.sample(i)?;
             let fresh = self.fresh(&mut dec, i);
             let (from, to) = (s.start_time as f64 / scale, (s.start_time + u64::from(s.duration)) as f64 / scale);
             if dec.decode(&s.bytes, fresh, (self.width, self.height), &mut rgb)? {
-                if let Some((a, _, p)) = pending.take() {
-                    f(a, from, &p)?;
+                if let Some((a, _)) = pending.replace((from, to)) {
+                    f(a, from, &previous)?;
                 }
-                pending = Some((from, to, rgb.clone()));
+                std::mem::swap(&mut previous, &mut rgb);
             } else if let Some(p) = pending.as_mut() {
                 // (A sample that showed nothing new: the last picture on.)
                 p.1 = to;
             }
         }
         // A picture the decoder still held: on from where the last ends.
-        if dec.finish((self.width, self.height), &mut rgb) {
+        if dec.finish((self.width, self.height), &mut rgb)? {
             let at = pending.as_ref().map_or(0.0, |p| p.1);
-            if let Some((a, b, p)) = pending.take() {
-                f(a, b, &p)?;
+            if let Some((a, b)) = pending.replace((at, self.seconds().max(at))) {
+                f(a, b, &previous)?;
             }
-            pending = Some((at, self.seconds().max(at), rgb.clone()));
+            std::mem::swap(&mut previous, &mut rgb);
         }
-        if let Some((a, b, p)) = pending {
-            f(a, b.max(self.seconds()), &p)?;
+        if let Some((a, b)) = pending {
+            f(a, b.max(self.seconds()), &previous)?;
         }
         Ok(())
+    }
+
+    fn hevc_pictures(&self, record: &[u8], cancel: &AtomicBool, f: &mut dyn FnMut(f64, f64, &[u8]) -> Result<(), String>) -> Result<(), String> {
+        use olo_images::hevc;
+        let config = hevc::config(record).ok_or("an HEVC configuration Olo can't read")?;
+        let mut dec = hevc::Decoder::new(config, hevc::Colour::default(), 1);
+        let scale = f64::from(self.timescale);
+        let mut rgb = vec![0u8; self.width as usize * self.height as usize * 3];
+        let mut pending: Option<(f64, f64)> = None;
+        let mut picture = |timing: Option<(i64, i64)>, frame: hevc::Frame| -> Result<(), String> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            if (frame.width, frame.height) != (self.width, self.height) {
+                return Err(RESOLUTION_CHANGE.into());
+            }
+            let (pts, duration) = timing.ok_or("missing HEVC picture time")?;
+            let from = pts as f64 / scale;
+            let to = (pts as f64 + duration as f64) / scale;
+            if let Some((a, _)) = pending.replace((from, to)) {
+                f(a, from, &rgb)?;
+            }
+            copy_rgb(&frame, &mut rgb);
+            Ok(())
+        };
+        // Both calls can deliver several pictures. Stop on the first
+        // error from the client, even if the decoder has more to give.
+        for i in (1..=self.samples).map(Some).chain([None]) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let mut result = Ok(());
+            let emit = |timing, frame| {
+                if result.is_ok() {
+                    result = picture(timing, frame);
+                }
+            };
+            if let Some(i) = i {
+                let s = self.sample(i)?;
+                let pts = i64::try_from(s.start_time).ok().and_then(|t| t.checked_add(i64::from(s.rendering_offset))).ok_or("HEVC presentation time overflow")?;
+                dec.decode_timed(&s.bytes, Some((pts, i64::from(s.duration))), emit)?;
+            } else {
+                dec.flush_timed(emit);
+            }
+            result?;
+        }
+        if let Some((a, b)) = pending {
+            f(a, b.max(self.seconds()), &rgb)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn playback(&self) -> Result<crate::trim::Playback, String> {
+        self.with_tracks(|reader, track| crate::trim::Playback::for_export(track, reader.timescale())).map_err(str::to_owned)
+    }
+
+    // Decode the pictures before a trim for reference, but never hand
+    // them to the GIF writer or display them on the editor's timeline.
+    fn visible_pictures(&self, play: &crate::trim::Playback, cancel: &AtomicBool, f: &mut dyn FnMut(f64, f64, &[u8]) -> Result<(), String>) -> Result<(), String> {
+        let lead = play.offset as f64 / f64::from(self.timescale);
+        self.each_picture(cancel, &mut |from, to, rgb| {
+            let start = (from - lead).max(0.0);
+            let end = (to - lead).min(play.end);
+            if start < end {
+                f(start, end, rgb)?;
+            }
+            Ok(())
+        })
     }
 
     /// The picture showing at each of `times` (seconds, in order), made
@@ -161,7 +234,7 @@ impl Video {
     pub fn pictures_near(&self, times: &[f64], w: u32, h: u32, cancel: &AtomicBool, f: &mut dyn FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
         let mut small = vec![0u8; w as usize * h as usize * 4];
         let mut k = 0usize;
-        self.each_picture(cancel, &mut |a, b, rgb| {
+        self.visible_pictures(&self.playback()?, cancel, &mut |a, b, rgb| {
             let mut made = false;
             while k < times.len() && times[k] < b {
                 if times[k] + 1e-9 >= a || k == 0 || !made {
@@ -181,110 +254,63 @@ impl Video {
     /// (RGBA), in order: a sample is decoded once and given for every
     /// moment it's on screen.
     pub fn each_shown(&self, fps: u32, ow: u32, oh: u32, cancel: &AtomicBool, f: &mut dyn FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
-        // (A reader of its own: the file read again from the start.)
-        let mut r = self.reopen()?;
-        let mut dec = Decoder::new(&self.start)?;
-        let shown = ((self.seconds() * f64::from(fps)).ceil() as usize).max(1);
-        let mut rgb = vec![0u8; self.width as usize * self.height as usize * 3];
+        let fps = f64::from(fps.max(1));
+        let play = self.playback()?;
+        let shown = ((play.end * fps).ceil() as usize).max(1);
         let mut small = vec![0u8; ow as usize * oh as usize * 4];
-        let mut have = false;
         let mut k = 0usize;
-        for i in 1..=self.samples {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("cancelled".into());
+        self.visible_pictures(&play, cancel, &mut |_, end, rgb| {
+            if k >= shown || k as f64 / fps >= end {
+                return Ok(());
             }
-            let Some(s) = r.read_sample(self.track, i).map_err(|e| e.to_string())? else { break };
-            let fresh = self.fresh(&mut dec, i);
-            if dec.decode(&s.bytes, fresh, (self.width, self.height), &mut rgb)? {
-                shrink(&rgb, self.width as usize, self.height as usize, &mut small, ow as usize, oh as usize);
-                have = true;
-            }
-            // The moments this sample is on screen till the next starts.
-            let end = (s.start_time + u64::from(s.duration)) as f64 / f64::from(self.timescale.max(1));
-            while have && k < shown && (k as f64 / f64::from(fps)) < end {
+            shrink(rgb, self.width as usize, self.height as usize, &mut small, ow as usize, oh as usize);
+            while k < shown && (k as f64 / fps) < end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
                 f(k, &small)?;
                 k += 1;
             }
-        }
-        // (A picture the decoder still held, then the last held to the end.)
-        if dec.finish((self.width, self.height), &mut rgb) {
-            shrink(&rgb, self.width as usize, self.height as usize, &mut small, ow as usize, oh as usize);
-            have = true;
-        }
-        while have && k < shown {
-            f(k, &small)?;
-            k += 1;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// A reader of its own, from the start.
-    fn reopen(&self) -> Result<mp4::Mp4Reader<std::io::BufReader<File>>, String> {
-        let f = File::open(&self.path).map_err(|e| e.to_string())?;
-        let size = f.metadata().map_err(|e| e.to_string())?.len();
-        mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).map_err(|e| e.to_string())
+    // A read seeks to the sample. Release the reader before decoding or calling the client.
+    fn sample(&self, i: u32) -> Result<mp4::Mp4Sample, String> {
+        self.reader.lock().unwrap_or_else(|e| e.into_inner()).read_sample(self.track, i).map_err(|e| e.to_string())?.ok_or_else(|| format!("missing video sample {i}"))
     }
 }
 
 /// A video's decoder, of its codec.
 enum Decoder {
     /// (With its parameter sets, and the colour they say.)
-    H264(Box<openh264::decoder::Decoder>, Vec<u8>, (u8, bool)),
-    Hevc(Box<olo_images::hevc::Decoder>),
+    H264(Box<openh264::decoder::Decoder>, Vec<u8>, usize, (u8, bool)),
     Av1(olo_images::av1::Decoder, Vec<u8>),
 }
 
 impl Decoder {
-    fn new(start: &Start) -> Result<Decoder, String> {
-        Ok(match start {
-            Start::H264(params) => Decoder::H264(Box::new(openh264::decoder::Decoder::new().map_err(|e| e.to_string())?), params.clone(), colour_of(params)),
-            Start::Hevc(record) => {
-                let config = olo_images::hevc::config(record).ok_or("an HEVC configuration Olo can't read")?;
-                // (One thread: each sample's picture out at once, none held.)
-                Decoder::Hevc(Box::new(olo_images::hevc::Decoder::new(config, olo_images::hevc::Colour::default(), 1)))
-            }
-            // (No frames held back: each sample's picture out at once.)
-            Start::Av1(obus) => Decoder::Av1(olo_images::av1::Decoder::new(0, 1)?, obus.clone()),
-        })
-    }
-
-    /// Sample `sample` (as the file holds it; `first`: the stream's
-    /// first) decoded into `rgb` (`size`, RGB) if it gave a picture of
-    /// that size.
+    /// Decode a sample into `rgb`. Supply the parameter sets on the
+    /// first sample of each stream. A decoder can hold a picture for
+    /// later, but every picture it returns must fit the same buffer.
     fn decode(&mut self, sample: &[u8], first: bool, size: (u32, u32), rgb: &mut [u8]) -> Result<bool, String> {
         let pictures = match self {
-            Decoder::H264(dec, params, colour) => {
+            Decoder::H264(dec, params, nal_len, colour) => {
                 let mut annex_b = if first { params.clone() } else { Vec::new() };
-                let mut b = sample;
-                while b.len() >= 4 {
-                    let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                    if b.len() < 4 + n {
-                        break;
-                    }
+                olo_images::visit_nals(sample, *nal_len, |nal| {
                     annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                    annex_b.extend_from_slice(&b[4..4 + n]);
-                    b = &b[4 + n..];
+                    annex_b.extend_from_slice(nal);
+                })?;
+                use openh264::formats::YUVSource as _;
+                let Some(yuv) = dec.decode(&annex_b).map_err(|e| e.to_string())? else { return Ok(false) };
+                if yuv.dimensions() != (size.0 as usize, size.1 as usize) {
+                    return Err(RESOLUTION_CHANGE.into());
                 }
-                return Ok(match dec.decode(&annex_b).map_err(|e| e.to_string())? {
-                    Some(yuv) => {
-                        use openh264::formats::YUVSource as _;
-                        let ok = yuv.dimensions() == (size.0 as usize, size.1 as usize);
-                        if ok {
-                            match *colour {
-                                // (BT.601 in limited range: OpenH264's own, fast.)
-                                (5 | 6, false) => yuv.write_rgb8(rgb),
-                                (matrix, full) => yuv_to_rgb(&yuv, matrix, full, rgb),
-                            }
-                        }
-                        ok
-                    }
-                    None => false,
-                });
-            }
-            Decoder::Hevc(dec) => {
-                let mut out = Vec::new();
-                dec.decode(sample, &mut out)?;
-                out
+                match *colour {
+                    // (BT.601 in limited range: OpenH264's own, fast.)
+                    (5 | 6, false) => yuv.write_rgb8(rgb),
+                    (matrix, full) => yuv_to_rgb(&yuv, matrix, full, rgb),
+                }
+                return Ok(true);
             }
             Decoder::Av1(dec, config) => {
                 let mut out = Vec::new();
@@ -293,27 +319,27 @@ impl Decoder {
                 out
             }
         };
-        Ok(into_rgb(pictures, size, rgb))
+        into_rgb(pictures, size, rgb)
     }
 
     /// Another stream's parameter sets from the next sample (`fresh`).
-    fn restart(&mut self, sets: &[u8]) {
-        match self {
-            Decoder::H264(_, params, colour) => {
-                *params = sets.to_vec();
+    fn restart(&mut self, next: &Start) {
+        match (self, next) {
+            (Decoder::H264(_, params, len, colour), Start::H264 { sets, nal_len }) => {
+                params.clone_from(sets);
+                *len = *nal_len;
                 *colour = colour_of(sets);
             }
-            Decoder::Av1(_, config) => *config = sets.to_vec(),
-            Decoder::Hevc(_) => {}
+            (Decoder::Av1(_, config), Start::Av1(sets)) => config.clone_from(sets),
+            _ => {}
         }
     }
 
     /// At the end: a picture the decoder still held, into `rgb`.
-    fn finish(&mut self, size: (u32, u32), rgb: &mut [u8]) -> bool {
+    fn finish(&mut self, size: (u32, u32), rgb: &mut [u8]) -> Result<bool, String> {
         let mut out = Vec::new();
         match self {
-            Decoder::H264(..) => return false,
-            Decoder::Hevc(dec) => dec.flush(&mut out),
+            Decoder::H264(..) => return Ok(false),
             Decoder::Av1(dec, _) => dec.flush(&mut out),
         }
         into_rgb(out, size, rgb)
@@ -357,13 +383,21 @@ fn yuv_to_rgb(yuv: &impl openh264::formats::YUVSource, matrix: u8, full: bool, r
     }
 }
 
-/// The last of `pictures`, if it's `size`, into `rgb` (RGB).
-fn into_rgb(pictures: Vec<olo_images::av1::Frame>, size: (u32, u32), rgb: &mut [u8]) -> bool {
-    let Some(f) = pictures.into_iter().last().filter(|f| (f.width, f.height) == size) else { return false };
+/// A decode or flush can return several pictures. Check each one
+/// before copying the last into the fixed-size RGB buffer.
+fn into_rgb(pictures: Vec<olo_images::av1::Frame>, size: (u32, u32), rgb: &mut [u8]) -> Result<bool, String> {
+    if pictures.iter().any(|f| (f.width, f.height) != size) {
+        return Err(RESOLUTION_CHANGE.into());
+    }
+    let Some(f) = pictures.last() else { return Ok(false) };
+    copy_rgb(f, rgb);
+    Ok(true)
+}
+
+fn copy_rgb(f: &olo_images::av1::Frame, rgb: &mut [u8]) {
     for (o, i) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(f.to_rgba().as_chunks::<4>().0) {
         o.copy_from_slice(&i[..3]);
     }
-    true
 }
 
 /// `src` (RGB, `sw` × `sh`) into `dst` (RGBA, `dw` × `dh`): each pixel the
@@ -412,17 +446,6 @@ pub(crate) fn tests_open(path: &Path) -> Result<Opened, String> {
 #[cfg(test)]
 impl Opened {
     pub(crate) fn each_decoded(&self, f: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
-        let v = &self.0;
-        let mut r = v.reopen()?;
-        let mut dec = Decoder::new(&v.start)?;
-        let mut rgb = vec![0u8; v.width as usize * v.height as usize * 3];
-        for i in 1..=v.samples {
-            let Some(s) = r.read_sample(v.track, i).map_err(|e| e.to_string())? else { break };
-            let fresh = v.fresh(&mut dec, i);
-            if dec.decode(&s.bytes, fresh, (v.width, v.height), &mut rgb)? {
-                f(&rgb)?;
-            }
-        }
-        Ok(())
+        self.0.each_picture(&AtomicBool::new(false), &mut |_, _, rgb| f(rgb))
     }
 }

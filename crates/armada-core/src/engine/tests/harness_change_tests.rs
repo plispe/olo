@@ -3,6 +3,8 @@ use olo_armada_proto::harness_change::{HandoverChoice, HarnessChoice, HarnessEff
 use olo_armada_proto::{ConversationChange, ConversationUnsure};
 use std::path::Path;
 
+mod run_lifecycle;
+
 const RECORDED: &str = "recorded-conversation";
 const REPORTED: &str = "reported-conversation";
 
@@ -138,15 +140,6 @@ fn pause() -> (Box<dyn FnOnce() + Send>, std::sync::mpsc::Receiver<()>, std::syn
 }
 
 const REACHED_WITHIN: Duration = Duration::from_secs(60);
-
-/// A place in the engine a test holds, let go as this ends.
-struct Release<'a>(&'a deliver::AgentHold);
-
-impl Drop for Release<'_> {
-    fn drop(&mut self) {
-        self.0.let_go();
-    }
-}
 
 /// Every change of b-1's record is refused until [`allow_saves`].
 fn refuse_saves(eng: &ArmadaEngine) {
@@ -595,7 +588,7 @@ fn harness_fix1_failed_wait_save_does_not_hold_a_conversation() {
     let stored = eng.db.get_agent("site", "b-1").unwrap();
     let sql = rusqlite::Connection::open(eng.db.path()).unwrap();
     sql.execute_batch("CREATE TRIGGER fail_wait BEFORE UPDATE ON agents WHEN NEW.handle = 'b-1' BEGIN SELECT RAISE(ABORT, 'failed save'); END;").unwrap();
-    let failed = eng.start_after_shared_server(stored, Duration::from_secs(60), &caller, None, &actor);
+    let failed = eng.start_after_shared_server(stored, Duration::from_secs(60), &caller, None, &actor, None);
     sql.execute_batch("DROP TRIGGER fail_wait").unwrap();
     assert!(failed.is_err());
     let resumed = start(&eng, "fork-one");
@@ -633,6 +626,45 @@ fn harness_fix1_followed_record_does_not_resume_superseded_manifest_after_folder
 }
 
 #[test]
+fn a_personal_claude_record_must_be_a_regular_file_in_its_project() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let work = with_fake_claude(&eng, &dir, NAMED_CLAUDE, Default::default(), vec![]);
+    claude_record(&eng, &work, RECORDED);
+    let path = |id| crate::harness::claude_transcript(&eng.home_dir, &work.to_string_lossy(), id);
+    let parent = path(RECORDED);
+    let project = parent.parent().unwrap();
+    let folder = dir.join("sessions");
+    std::fs::rename(project, &folder).unwrap();
+    std::os::unix::fs::symlink(&folder, project).unwrap();
+    use_recorded(&eng);
+    cleared_unheard(&eng, &work, RECORDED);
+    let child = path(REPORTED);
+    let other = dir.join("another.jsonl");
+    std::fs::rename(&child, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &child).unwrap();
+    let reply = operator(&eng, Request::SessionList { tree_id: "site".into(), handle: "b-1".into() });
+    let Some(ResponseData::Conversations(rows)) = reply.data else { panic!("{reply:?}") };
+    let chosen = choose(&eng, "b-1", Some(REPORTED));
+    std::fs::remove_file(child).unwrap();
+    use_recorded(&eng);
+
+    // The saved conversation is now a link too. A fresh start must
+    // remain available even while the agent has a pending handover.
+    let handover = queue_handover(&eng, "site", "b-1");
+    std::fs::rename(&parent, dir.join("old.jsonl")).unwrap();
+    std::os::unix::fs::symlink(&other, &parent).unwrap();
+    let started = start(&eng, "b-1");
+    let fresh = choose(&eng, "b-1", None);
+    assert_eq!(rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), [RECORDED]);
+    assert_eq!(chosen.error_code.as_deref(), Some("not_its_conversation"));
+    assert_eq!(started.error_code.as_deref(), Some("not_its_conversation"), "{started:?}");
+    assert!(started.error.as_deref().is_some_and(|why| why.contains("Claude")), "{started:?}");
+    assert!(fresh.ok, "{fresh:?}");
+    assert_eq!(waiting_handover(&eng), Some(handover));
+}
+
+#[test]
 fn harness_fix1_clear_before_first_turn_does_not_resume_superseded_manifest() {
     let (eng, dir) = test_engine();
     let _stop = StopFixture(&eng);
@@ -664,6 +696,7 @@ fn harness_fix1_codex_handover_requires_the_exact_record_id() {
     let b = "12345678-0000-7000-8000-000000000002";
     codex_record(&eng, &work, a);
     let expected = codex_record(&eng, &work, b);
+    let native = std::fs::read(&expected).unwrap();
     current(&eng, "12345678");
     let (_, preview) = preview_to_claude(&eng);
     assert_eq!(preview.handover.unwrap().readable_id(HandoverChoice::Recorded), None);
@@ -675,6 +708,13 @@ fn harness_fix1_codex_handover_requires_the_exact_record_id() {
     let new = eng.db.get_agent("site", "b-1").unwrap();
     let left = new.lineage.left.iter().find(|left| left.id == b).unwrap();
     assert_eq!(left.transcript_path.as_deref(), expected.to_str());
+    assert_eq!(std::fs::read(expected).unwrap(), native);
+    // This rollout has only a session header. The file the next agent
+    // receives must say why there is no dialogue to read.
+    let inbox = eng.db.list_inbox("site", "b-1", false).unwrap();
+    let message = &inbox.iter().find(|item| item.kind == InboxKind::HarnessHandover).unwrap().body;
+    let copy = message.lines().find_map(|line| line.strip_prefix("Plain-text copy: ")).unwrap();
+    assert_eq!(std::fs::read_to_string(copy).unwrap().trim(), "Armada found no messages or tool activity to include in this copy.");
 }
 
 #[test]
@@ -819,6 +859,31 @@ fn harness_fix2_session_list_uses_exact_codex_ids() {
 }
 
 #[test]
+fn session_list_does_not_read_another_codex_sessions_words_from_a_historical_path() {
+    let (eng, dir) = test_engine();
+    let (work, sessions) = codex_agent(&eng, &dir);
+    let path = rollout(&sessions, 22, RECORDED, serde_json::json!({"id":RECORDED, "cwd":work}));
+    eng.db
+        .update_agent("site", "b-1", |agent| {
+            agent.lineage.left.push(olo_armada_proto::LeftConversation {
+                id: RECORDED.into(),
+                via: ConversationChange::Other,
+                at_ms: 1,
+                cli: Some(CliKind::Codex),
+                transcript_path: path.to_str().map(str::to_owned),
+                plain_copy: None,
+            });
+        })
+        .unwrap();
+    let previous = || listed(&eng).into_iter().find(|row| row.id == RECORDED).unwrap();
+    assert!(previous().there);
+    let foreign = rollout(&sessions, 22, RECORDED, serde_json::json!({"id":REPORTED, "cwd":work}));
+    tell(&foreign, &[serde_json::json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text","text":"Another project"}]}})]);
+    let row = previous();
+    assert!(!row.there && row.first_words.is_none() && row.transcript_path.is_none(), "{row:?}");
+}
+
+#[test]
 fn harness_fix2_session_list_keeps_foreign_history_separate() {
     let (eng, dir) = test_engine();
     let work = with_fake_claude(&eng, &dir, "exec sleep 3600", Default::default(), vec![]);
@@ -843,6 +908,16 @@ fn harness_fix2_session_list_keeps_foreign_history_separate() {
     assert_eq!(row.cli, Some(CliKind::Codex));
     assert_eq!(row.transcript_path.as_deref(), expected.to_str());
     assert!(rows.iter().any(|row| row.id == REPORTED && row.cli == Some(CliKind::Claude) && !row.reported));
+
+    // A bare ID from oa or an older app cannot identify either row.
+    let bare = choose(&eng, "b-1", Some(REPORTED));
+    assert_eq!(bare.error_code.as_deref(), Some("foreign_conversation"));
+    assert!(listed(&eng).iter().any(|row| row.id == RECORDED && row.current));
+    let picked = operator(&eng, Request::SessionUse { tree_id: "site".into(), handle: "b-1".into(), conversation_id: Some(REPORTED.into()), conversation_cli: row.cli });
+    assert!(picked.ok, "{picked:?}");
+    let now = listed(&eng);
+    assert!(now.iter().any(|row| row.id == REPORTED && row.cli == Some(CliKind::Codex) && row.current));
+    assert!(now.iter().any(|row| row.id == REPORTED && row.cli == Some(CliKind::Claude) && !row.current));
 }
 
 #[test]
@@ -922,6 +997,13 @@ fn harness_fix2_branch_timer_cannot_mark_the_replacement_unsure() {
     assert!(now.lineage.unsure.is_none(), "{:?}", now.lineage.unsure);
 }
 
+fn save_held_resume(eng: &ArmadaEngine, agent: &StoredAgent, held: &[crate::conversations::HeldConversation], run: &follow::ReportRun) -> Option<StoredAgent> {
+    let mut read = LookRead::for_pty(agent, &run.pty_id);
+    let now = eng.held_at_turn_end(agent, held, Some((RECORDED, &mut read)), run);
+    read.resume.as_ref()?;
+    eng.save_look(now.unwrap_or_else(|| agent.clone()), &mut read)
+}
+
 #[test]
 fn harness_fix2_retired_pty_cannot_follow_same_conversation() {
     let (eng, dir) = test_engine();
@@ -937,8 +1019,8 @@ fn harness_fix2_retired_pty_cannot_follow_same_conversation() {
     let active = run_of(&eng).unwrap();
     assert_ne!(retired.pty_id, active.pty_id);
     assert_eq!(now.lineage.conversation_id.as_deref(), Some(RECORDED));
-    assert!(eng.held_at_turn_end(&now, &held_open(&eng, &[RECORDED]), Some(RECORDED), &retired).is_none());
-    assert!(eng.held_at_turn_end(&now, &held_open(&eng, &[RECORDED]), Some(RECORDED), &active).unwrap().lineage.resume_verified);
+    assert!(save_held_resume(&eng, &now, &held_open(&eng, &[RECORDED]), &retired).is_none());
+    assert!(save_held_resume(&eng, &now, &held_open(&eng, &[RECORDED]), &active).unwrap().lineage.resume_verified);
 }
 
 #[test]
@@ -1122,7 +1204,7 @@ fn harness_fix3_retired_look_cannot_consume_a_resumed_replacements_first_turn() 
     eng.stage2_hold.hold(key.clone());
     let held = Release(&eng.stage2_hold);
     show(&work, 1, "\x1b[999;1H> ");
-    assert!(eng.stage2_hold.reached(30), "state {:?}, screen {:?}", eng.db.get_agent("site", "b-1").unwrap().state, eng.ptys.get("site", "b-1").unwrap().active_bottom_text(32));
+    assert!(eng.stage2_hold.reached(30), "state {:?}, screen {:?}", eng.db.get_agent("site", "b-1").unwrap().state, eng.ptys.get("site", "b-1").unwrap().active_screen_text());
     stop(&eng, "b-1");
     assert!(!pending());
     std::fs::remove_file(work.join("show0")).unwrap();
@@ -1843,9 +1925,13 @@ fn probed(answer: &str, script: &str) -> String {
 /// it the one its folder's `hold-too` names, where that is there), and ends once there is an
 /// `end` in its folder.
 fn draws_and_holds() -> String {
+    draws_and_holds_with_probe("exit 2")
+}
+
+fn draws_and_holds_with_probe(answer: &str) -> String {
     let holds = "( while [ ! -f \"$PWD/hold\" ]; do sleep 0.05; done; if [ -f \"$PWD/hold-too\" ]; then exec 4<\"$(cat \"$PWD/hold-too\")\"; fi; exec 3<\"$(cat \"$PWD/hold\")\"; : > \"$PWD/holding\"; exec sleep 3600 ) &";
     let ends = "( while [ ! -f \"$PWD/end\" ]; do sleep 0.05; done; kill 0 ) &";
-    probed("exit 2", &format!("{holds}\n{ends}\n{SHOWS}"))
+    probed(answer, &format!("{holds}\n{ends}\n{SHOWS}"))
 }
 
 /// The stand-in opens `record`, as a harness does the conversation it is in.
@@ -2033,7 +2119,7 @@ fn harness_fix6_a_refused_import_leaves_a_waiting_start() {
     neighbour(&eng, CliKind::Claude, &work);
     assert!(choose(&eng, "fork-one", Some(REPORTED)).ok);
     let caller = CallerContext::operator();
-    let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None));
+    let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None), None);
     assert!(waiting.is_ok(), "{waiting:?}");
     let waits = || {
         let now = eng.db.get_agent("site", "b-1").unwrap();
@@ -2050,14 +2136,13 @@ fn harness_fix6_a_refused_import_leaves_a_waiting_start() {
 
 #[test]
 fn harness_fix6_the_watch_records_a_conversation_no_other_agent_has() {
-    let mut outcomes = Vec::new();
-    // Codex, as its run begins, its conversation chosen for fork-one meanwhile. Antigravity,
-    // at a turn's end past its first moments, while an import for fork-one copies it. And
-    // Antigravity's own, found then, no one else in it.
-    for (cli, taken) in [(CliKind::Codex, true), (CliKind::Antigravity, true), (CliKind::Antigravity, false)] {
+    // Codex discovers the rollout after another agent chooses it or reserves it for import.
+    // Antigravity checks for an import at the end of its turn.
+    for (cli, taken, reserved) in [(CliKind::Codex, true, false), (CliKind::Codex, true, true), (CliKind::Antigravity, true, true), (CliKind::Antigravity, false, false)] {
         let (eng, dir) = test_engine();
         let _stop = StopFixture(&eng);
-        let work = with_fake_claude(&eng, &dir, &draws_and_holds(), Default::default(), vec![]);
+        let script = if cli == CliKind::Codex && reserved { draws_and_holds_with_probe("echo 'codex-cli 0.174.0'; exit 0") } else { draws_and_holds() };
+        let work = with_fake_claude(&eng, &dir, &script, Default::default(), vec![]);
         eng.agy_auth.override_cli(cli, dir.join("fake-claude"));
         eng.db.update_agent("site", "b-1", |agent| agent.manifest.cli = cli).unwrap();
         neighbour(&eng, cli, &work);
@@ -2067,22 +2152,36 @@ fn harness_fix6_the_watch_records_a_conversation_no_other_agent_has() {
         assert!(started.ok, "{started:?}");
         until("its prompt is seen", 30, &|| state_of(&eng) == AgentState::Idle);
         let store = eng.store_of(&eng.db.get_agent("site", "b-1").unwrap().manifest);
-        let mut importing = None;
+        let _importing = reserved.then(|| eng.claim_conversation(&mut eng.lock_conversation_starts(), cli, REPORTED, ("site".into(), "fork-one".into())));
         let record = if cli == CliKind::Codex {
             let path = store.codex_sessions().join(format!("2026/12/23/rollout-2026-12-23T00-00-00-{REPORTED}.jsonl"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, format!("{}\n", serde_json::json!({"type":"session_meta","payload":{"id":REPORTED,"cwd":work}}))).unwrap();
-            let chosen = choose(&eng, "fork-one", Some(REPORTED));
-            assert!(chosen.ok, "{chosen:?}");
+            if reserved {
+                assert!(eng.db.get_agent("site", "b-1").unwrap().lineage.started_with.unwrap().codex_hooks);
+                let report = serde_json::json!({"hook_event_name":"SessionStart","source":"startup","session_id":REPORTED,"transcript_path":path});
+                hooked(&eng, &agent_caller(&eng, "site", "b-1"), cli, report);
+                assert!(eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id.is_none());
+            } else {
+                let chosen = choose(&eng, "fork-one", Some(REPORTED));
+                assert!(chosen.ok, "{chosen:?}");
+            }
             path
         } else {
             // (Past its first moments, when it is looked for at each look.)
             eng.with_run(&("site".to_owned(), "b-1".to_owned()), |marks| marks.since = marks.since.checked_sub(CONVERSATION_LOOKED_FOR_AT_START).unwrap());
             agy_record(&eng, &dir, &work, REPORTED, false);
-            importing = taken.then(|| eng.claim_conversation(&mut eng.lock_conversation_starts(), cli, REPORTED, ("site".into(), "fork-one".into())));
             store.agy().join("presence").join(format!("{REPORTED}.lock"))
         };
-        holds(&work, &record);
+        if cli == CliKind::Codex {
+            // Wait for the watch to discover the open rollout, even if the hook already declined it.
+            eng.found_hold.hold(("site".into(), "b-1".into()));
+            let _held = Release(&eng.found_hold);
+            holds(&work, &record);
+            assert!(eng.found_hold.reached(60));
+        } else {
+            holds(&work, &record);
+        }
         show(&work, 1, working);
         until("its turn is under way", 30, &|| state_of(&eng) == AgentState::Working);
         show(&work, 2, at_rest);
@@ -2090,10 +2189,9 @@ fn harness_fix6_the_watch_records_a_conversation_no_other_agent_has() {
         let recorded = eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id;
         let unrecorded = events_of(&eng, EventKind::DaemonNotice).into_iter().find(|event| event.handle.as_deref() == Some("b-1") && event.payload["conversation_unsure"] == true);
         let whose = unrecorded.is_some_and(|event| event.payload["why"].as_str().unwrap().contains("site/fork-one"));
-        outcomes.push((cli, recorded, whose));
-        drop(importing);
+        assert_eq!(recorded.as_deref(), (!taken).then_some(REPORTED), "{cli:?}, reserved {reserved}");
+        assert_eq!(whose, taken, "{cli:?}, reserved {reserved}");
     }
-    assert_eq!(outcomes, [(CliKind::Codex, None, true), (CliKind::Antigravity, None, true), (CliKind::Antigravity, Some(REPORTED.to_owned()), false)]);
 }
 
 #[test]
@@ -2164,13 +2262,13 @@ fn harness_fix6_an_ended_runs_resume_is_not_called_unproven() {
             let eng = &*eng;
             let look = scope.spawn(move || {
                 crate::engine::follow::BEFORE_UNPROVEN_TOLD.with(|hook| *hook.borrow_mut() = Some(telling));
-                eng.held_at_turn_end(&agent, &[], Some(RECORDED), run.as_ref().unwrap());
+                save_held_resume(eng, &agent, &[], run.as_ref().unwrap())
             });
             arrival.recv_timeout(REACHED_WITHIN).unwrap();
             stop(eng, "b-1");
             assert!(start(eng, "b-1").ok);
             release.send(()).unwrap();
-            look.join().unwrap();
+            assert!(look.join().unwrap().is_none());
         });
         outcomes.push(("replaced as it was told", unproven(&eng)));
     }
@@ -2570,7 +2668,7 @@ fn harness_fix7_an_import_that_fails_leaves_a_waiting_start() {
     claude_record(&eng, &work, RECORDED);
     current(&eng, RECORDED);
     let caller = CallerContext::operator();
-    let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None));
+    let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None), None);
     assert!(waiting.is_ok(), "{waiting:?}");
     let waits = || {
         let now = eng.db.get_agent("site", "b-1").unwrap();
@@ -2646,7 +2744,7 @@ fn harness_fix7_a_run_that_ended_is_not_said_to_hold_nothing() {
         let (agent, run) = (eng.db.get_agent("site", "b-1").unwrap(), run_of(&eng));
         let ending = Arc::clone(&eng);
         crate::engine::follow::BEFORE_UNPROVEN_TOLD.with(|hook| *hook.borrow_mut() = Some(Box::new(move || ends_by_itself(&ending))));
-        eng.held_at_turn_end(&agent, &[], Some(RECORDED), run.as_ref().unwrap());
+        save_held_resume(&eng, &agent, &[], run.as_ref().unwrap());
         outcomes.push(("as it was told", unproven(&eng)));
     }
     assert_eq!(outcomes, [("as what it held was read", 0), ("as it was told", 0)]);
@@ -3063,7 +3161,7 @@ fn harness_fix8_a_first_report_that_could_not_be_taken_is_not_lost() {
 #[test]
 fn harness_fix8_what_is_heard_before_a_start_saves_keeps_its_time_and_order() {
     let mut outcomes = Vec::new();
-    for case in ["a branch's two halves", "its end 3 s after its fork", "a tool's end between them"] {
+    for case in ["a branch's two halves", "its end 3 s after its fork", "a tool's end between them", "fork at the deadline", "fork delayed by load"] {
         let (eng, dir) = test_engine();
         let _stop = StopFixture(&eng);
         with_a_branch(&eng, &dir);
@@ -3077,20 +3175,33 @@ fn harness_fix8_what_is_heard_before_a_start_saves_keeps_its_time_and_order() {
             assert!(eng.start_hold.reached(60));
             let caller = harness_of_run(&eng);
             eng.hold_clock();
-            hooked(&eng, &caller, CliKind::Claude, branch_begins());
+            let end_first = matches!(case, "fork at the deadline" | "fork delayed by load");
+            let (first, second) = if end_first { (branch_leaves(), branch_begins()) } else { (branch_begins(), branch_leaves()) };
+            hooked(&eng, &caller, CliKind::Claude, first);
             match case {
                 "its end 3 s after its fork" => eng.turn_clock(3_000),
                 "a tool's end between them" => hooked(&eng, &caller, CliKind::Claude, tool_ends()),
+                "fork at the deadline" => eng.turn_clock(2_000),
+                "fork delayed by load" => eng.turn_clock(2_530),
                 _ => {}
             }
-            hooked(&eng, &caller, CliKind::Claude, branch_leaves());
+            hooked(&eng, &caller, CliKind::Claude, second);
             drop(held);
             let started = new.join().unwrap();
             assert!(started.ok, "{started:?}");
         });
         outcomes.push((case, started_again(&eng)));
     }
-    assert_eq!(outcomes, [("a branch's two halves", followed()), ("its end 3 s after its fork", asked_about()), ("a tool's end between them", asked_about())]);
+    assert_eq!(
+        outcomes,
+        [
+            ("a branch's two halves", followed()),
+            ("its end 3 s after its fork", asked_about()),
+            ("a tool's end between them", asked_about()),
+            ("fork at the deadline", followed()),
+            ("fork delayed by load", asked_about()),
+        ]
+    );
 }
 
 #[test]
@@ -3209,7 +3320,7 @@ fn harness_fix8_a_waiting_start_ends_in_the_save_that_takes_its_place() {
         claude_record(&eng, &work, REPORTED);
         current(&eng, RECORDED);
         let caller = CallerContext::operator();
-        let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None));
+        let waiting = eng.start_after_shared_server(eng.db.get_agent("site", "b-1").unwrap(), Duration::from_secs(60), &caller, None, &eng.actor_of(&caller, None), None);
         assert!(waiting.is_ok(), "{waiting:?}");
         let ask = || if how == "imported" { import(&eng, "b-1", &work) } else { choose(&eng, "b-1", Some(REPORTED)) };
         refuse_saves(&eng);
@@ -3388,13 +3499,20 @@ fn harness_fix9_a_codex_import_publishes_only_a_record_its_next_start_resumes() 
 fn harness_fix9_an_import_from_another_home_keeps_the_folder_its_agent_works_in() {
     let (eng, dir) = test_engine();
     let _stop = StopFixture(&eng);
-    codex_agent(&eng, &dir);
+    let (_, sessions) = codex_agent(&eng, &dir);
     // (Its folder is in that home.)
     let home = dir.join("another-home");
     let work = home.join("src/site");
     std::fs::create_dir_all(&work).unwrap();
     eng.db.update_agent("site", "b-1", |agent| agent.manifest.cwd = work.to_string_lossy().into_owned()).unwrap();
-    rollout(&home.join(".codex/sessions"), 23, REPORTED, serde_json::json!({"id":REPORTED,"cwd":work}));
+    let source = rollout(&home.join(".codex/sessions"), 23, REPORTED, serde_json::json!({"id":REPORTED,"cwd":work}));
+    let original = std::fs::read(&source).unwrap();
+    refuse_saves(&eng);
+    let failed = import_codex_from(&eng, &home, &work.to_string_lossy());
+    allow_saves(eng.db.path());
+    assert_eq!(failed.error_code.as_deref(), Some("db_error"));
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert!(crate::conversations::codex_rollouts_of(&sessions, REPORTED).unwrap().is_empty(), "the failed import left a copy that blocks the next attempt");
     let imported = import_codex_from(&eng, &home, &work.to_string_lossy());
     assert_eq!((imported.error_code, next_start(&eng)), (None, followed()));
 }
@@ -3601,9 +3719,9 @@ fn harness_fix9_a_runs_end_leaves_a_branchs_other_half_its_turn() {
             })
         };
         probed.recv_timeout(REACHED_WITHIN).unwrap();
-        let ended = eng.ptys.get("site", "b-1").unwrap().pty_id.clone();
+        let ended = eng.ptys.get("site", "b-1").unwrap();
         ends_by_itself(&eng);
-        eng.run_ended("site", "b-1", &ended);
+        eng.run_ended(&ended);
         go_on.send(()).unwrap();
         left.join().unwrap();
     });
@@ -3778,7 +3896,7 @@ fn harness_fix10_an_import_moves_each_path_once_and_no_other() {
     let whole = |path: &str| dir.join(path).to_string_lossy().into_owned();
     let mut outcomes = Vec::new();
     // The agent works in the folder that holds both homes; and in one whose name begins another's.
-    for (from, to) in [("", ""), ("sam/src", "kim/work")] {
+    for (from, to) in [("", ""), ("sam/src", "kim/work"), ("sam/source", r#"kim/weekly "notes"\archive"#)] {
         let (from, to) = if from.is_empty() { (dir.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned()) } else { (whole(from), whole(to)) };
         let source = crate::harness::claude_transcript(&dir.join("sam"), &from, REPORTED);
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -3794,7 +3912,7 @@ fn harness_fix10_an_import_moves_each_path_once_and_no_other() {
         let told = format!("In {to} see {0}/notes, {0}/src-old/notes and {1}.", whole("kim"), whole("samuel/notes"));
         vec![to, whole("kim/notes"), whole("kim/src-old/notes"), whole("samuel/notes"), told]
     };
-    assert_eq!(outcomes, [moved(dir.to_string_lossy().into_owned()), moved(whole("kim/work"))]);
+    assert_eq!(outcomes, [moved(dir.to_string_lossy().into_owned()), moved(whole("kim/work")), moved(whole(r#"kim/weekly "notes"\archive"#))]);
 }
 
 #[test]
@@ -3972,7 +4090,7 @@ fn told_through_a_link(eng: &Arc<ArmadaEngine>, dir: &Path, name: Option<&str>, 
     until("its rollout's turn is seen under way", 30, &|| state_of(eng) == AgentState::Working);
     // (Its screen too: with no rollout to read, the watch goes by that.)
     show(&work, 1, CODEX_WORKING);
-    until("its screen shows it at work", 30, &|| eng.ptys.get("site", "b-1").unwrap().active_bottom_text(24).contains("esc to interrupt"));
+    until("its screen shows it at work", 30, &|| eng.ptys.get("site", "b-1").unwrap().active_screen_text().contains("esc to interrupt"));
     let other = dir.join("other.jsonl");
     std::fs::rename(&record, &other).unwrap();
     std::os::unix::fs::symlink(&other, &record).unwrap();
@@ -4016,6 +4134,10 @@ fn harness_fix10_the_watch_reads_nothing_put_in_a_records_place() {
         let _stop = StopFixture(&eng);
         let (work, mut record) = codex_at_its_prompt(&eng, &dir);
         if case == "in the place of one its /new began" {
+            // Finish the resumed turn before /new. A different ID on
+            // that first turn would correctly stop here at ResumeMismatch.
+            tell(&record, &a_turn("resumed", "Initial answer."));
+            until("the resumed turn ends before /new", 30, &|| words_told(&eng) == ["Initial answer."]);
             record = rollout(&eng.store_of(&eng.db.get_agent("site", "b-1").unwrap().manifest).codex_sessions(), 23, REPORTED, serde_json::json!({"id":REPORTED,"cwd":work}));
         }
         // The same words, and a model its run never named.
@@ -4456,6 +4578,25 @@ fn refuse_to_forget_the_path(eng: &ArmadaEngine) {
 }
 
 #[test]
+fn a_codex_header_changed_in_place_does_not_authorize_later_turns() {
+    use std::os::unix::fs::FileExt as _;
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (work, record) = codex_at_its_prompt(&eng, &dir);
+    let header = serde_json::json!({"description":"x".repeat(2048), "type":"session_meta", "payload":{"id":RECORDED,"cwd":work}}).to_string();
+    std::fs::write(&record, format!("{header}\n")).unwrap();
+    looked_at(&eng);
+    tell(&record, &a_turn("first", "First answer."));
+    until("original conversation answered", 30, &|| words_told(&eng) == ["First answer."]);
+    let file = std::fs::OpenOptions::new().write(true).open(&record).unwrap();
+    file.write_all_at(REPORTED.as_bytes(), header.find(RECORDED).unwrap() as u64).unwrap();
+    looked_at(&eng);
+    tell(&record, &a_turn("second", "Another conversation."));
+    looked_at(&eng);
+    assert_eq!(words_told(&eng), ["First answer."]);
+}
+
+#[test]
 fn harness_fix12_the_watch_reads_no_turn_of_another_conversations_rollout() {
     let mut outcomes = Vec::new();
     for case in ["another conversation's in its place", "another folder's in its place", "another conversation's written over it", "a copy of its own", "its own, put back"] {
@@ -4554,7 +4695,7 @@ fn harness_fix12_a_turn_whose_rollout_is_not_there_ends_by_its_screen() {
         tell(&record, &a_turn("its-own", "")[..1]);
         until("its rollout's turn is seen under way", 30, &|| state_of(&eng) == AgentState::Working);
         show(&work, 1, CODEX_WORKING);
-        until("its screen shows it at work", 30, &|| eng.ptys.get("site", "b-1").unwrap().active_bottom_text(24).contains("esc to interrupt"));
+        until("its screen shows it at work", 30, &|| eng.ptys.get("site", "b-1").unwrap().active_screen_text().contains("esc to interrupt"));
         if case == "removed" {
             std::fs::remove_file(&record).unwrap();
         } else {
@@ -4583,7 +4724,9 @@ fn harness_fix12_a_turn_is_read_on_once_its_rollout_can_be_looked_at_again() {
     readable(record.parent().unwrap(), true);
     let meanwhile = state_of(&eng);
     tell(&record, &turn[1..]);
-    until("its turn's end is told", 30, &|| state_of(&eng) == AgentState::Idle);
+    // The watch saves Idle before it appends the event with the final words.
+    until("its turn's end is told", 30, &|| !words_told(&eng).is_empty());
+    assert_eq!(state_of(&eng), AgentState::Idle);
     assert_eq!((meanwhile, words_told(&eng)), (AgentState::Working, vec!["Its own words.".to_owned()]));
 }
 
@@ -4841,6 +4984,31 @@ fn harness_fix12_choosing_the_conversation_recorded_names_its_rollout_as_it_is_n
 }
 
 #[test]
+fn a_handover_reports_the_model_from_the_transcript_it_copied() {
+    use std::io::Write;
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (work, sessions) = codex_agent(&eng, &dir);
+    let record = rollout(&sessions, 22, RECORDED, serde_json::json!({"id":RECORDED,"cwd":work}));
+    let model = |id| serde_json::json!({"type":"turn_context", "payload":{"model":id}});
+    writeln!(std::fs::OpenOptions::new().append(true).open(&record).unwrap(), "{}", model("kept-model")).unwrap();
+    current(&eng, RECORDED);
+    crate::engine::change_harness::AFTER_HANDOVER_COPY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let other = record.with_extension("other");
+            std::fs::write(&other, format!("{}\n", model("foreign-model"))).unwrap();
+            std::fs::rename(other, record).unwrap();
+        }));
+    });
+    let changed = change_to_claude(&eng);
+    assert!(changed.ok, "{changed:?}");
+    let items = eng.db.list_inbox("site", "b-1", false).unwrap();
+    let words = &items.iter().find(|item| item.kind == InboxKind::HarnessHandover).unwrap().body;
+    assert!(words.contains("kept-model") && !words.contains("foreign-model"), "{words}");
+    assert!(!words.contains("Read the transcript in full"), "{words}");
+}
+
+#[test]
 fn harness_fix12_a_handover_names_no_path_that_text_cannot_say() {
     use std::os::unix::ffi::OsStringExt;
     let mut outcomes = Vec::new();
@@ -4861,4 +5029,412 @@ fn harness_fix12_a_handover_names_no_path_that_text_cannot_say() {
         outcomes.push((case, words.contains(&*record.to_string_lossy()), words.contains("Read the transcript in full"), words.contains("Read the plain-text copy in full")));
     }
     assert_eq!(outcomes, [("one that text can say", true, true, false), ("one that it can't", false, false, true)]);
+}
+
+/// b-1, a stopped Pi agent changed to Claude Code, started, and stopped again before its
+/// handover was given: its folder, its conversation, and the handover's id.
+fn changed_with_its_handover_waiting(eng: &Arc<ArmadaEngine>, dir: &Path) -> (PathBuf, String, String) {
+    let work = with_fake_claude(eng, dir, "exec sleep 3600", Default::default(), vec![]);
+    eng.agy_auth.override_cli(CliKind::Pi, dir.join("fake-claude"));
+    eng.db.update_agent("site", "b-1", |agent| agent.manifest.cli = CliKind::Pi).unwrap();
+    current(eng, RECORDED);
+    let changed = change_to_claude(eng);
+    assert!(changed.ok, "{changed:?}");
+    if eng.ptys.get("site", "b-1").is_none() {
+        let started = start(eng, "b-1");
+        assert!(started.ok, "{started:?}");
+    }
+    let first = eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id.unwrap();
+    claude_record(eng, &work, &first);
+    stop(eng, "b-1");
+    let handover = waiting_handover(eng).expect("its handover was given already");
+    (work, first, handover)
+}
+
+/// The id of the handover queued for b-1.
+fn waiting_handover(eng: &ArmadaEngine) -> Option<String> {
+    let waits = eng.db.handover_pending("site", "b-1").unwrap();
+    let queued = eng.db.list_undelivered_inbox("site", "b-1").unwrap().into_iter().find(|item| item.kind == InboxKind::HarnessHandover).map(|item| item.id);
+    assert_eq!(waits, queued.is_some());
+    queued
+}
+
+/// REPORTED, begun from conversation `from` by a `/clear` the daemon didn't hear.
+fn cleared_unheard(eng: &ArmadaEngine, work: &Path, from: &str) {
+    let path = crate::harness::claude_transcript(&eng.home_dir, &work.to_string_lossy(), REPORTED);
+    let begun = serde_json::json!({"type":"derived-from","sessions":[{"id":from,"via":"clear"}]});
+    let turn = serde_json::json!({"type":"user","sessionId":REPORTED,"message":{"role":"user","content":"Sort the pears"}});
+    std::fs::write(path, format!("{begun}\n{turn}\n")).unwrap();
+}
+
+/// A handover queued for `handle` of `tree`, as a harness change queues one: its id.
+fn queue_handover(eng: &ArmadaEngine, tree: &str, handle: &str) -> String {
+    let agent = eng.db.get_agent(tree, handle).unwrap();
+    let from = MessageEnvelope::Human { user: UserIdentity { handle: "dana".into(), display_name: "Dana".into(), email: String::new(), auth_level: AuthLevel::LocalPeer { uid: 1000 } }, place: None };
+    eng.db.commit_handover(&agent, &from, |_| format!("You are taking over as {handle}."), |_| {}).unwrap().1.id
+}
+
+#[test]
+fn handover_unsure_a_choice_frees_the_agent_and_its_handover_is_given_at_the_next_start() {
+    for choice in [HandoverChoice::Reported, HandoverChoice::Fresh, HandoverChoice::Recorded] {
+        let (eng, dir) = test_engine();
+        let _stop = StopFixture(&eng);
+        let (work, first, handover) = changed_with_its_handover_waiting(&eng, &dir);
+        cleared_unheard(&eng, &work, &first);
+
+        assert_eq!(start(&eng, "b-1").error_code.as_deref(), Some("conversation_to_choose"));
+        let chosen = match choice {
+            HandoverChoice::Reported => Some(REPORTED),
+            HandoverChoice::Fresh => None,
+            HandoverChoice::Recorded => Some(first.as_str()),
+        };
+        let used = choose(&eng, "b-1", chosen);
+        assert!(used.ok, "{chosen:?}: {used:?}");
+        let lineage = eng.db.get_agent("site", "b-1").unwrap().lineage;
+        assert_eq!((lineage.unsure, lineage.conversation_id.as_deref()), (None, chosen));
+        assert_eq!(waiting_handover(&eng).as_deref(), Some(&*handover), "the choice touched its handover");
+
+        // Its next run stands at a prompt, and takes the handover as its first message.
+        std::fs::write(dir.join("fake-claude"), format!("#!/bin/sh\n{ROADS_FAKE}\n")).unwrap();
+        let started = start(&eng, "b-1");
+        assert!(started.ok, "{chosen:?}: {started:?}");
+        let typed = || std::fs::read_to_string(work.join("b-1.log")).unwrap_or_default();
+        until("the line its handover comes with was typed", 75, &|| typed().contains(deliver::FIXED_LINE));
+        let argv = std::fs::read_to_string(work.join("b-1.argv")).unwrap();
+        let resumed = argv.lines().skip_while(|arg| *arg != "--resume").nth(1);
+        assert_eq!(resumed, chosen, "{argv}");
+        let given = hook(&eng, serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":deliver::FIXED_LINE})).unwrap_or_default();
+        eng.request_answered(true);
+        assert!(given.contains(&format!("id {handover}]")) && given.contains("You are taking over as b-1"), "{given}");
+        assert_eq!(waiting_handover(&eng), None);
+    }
+}
+
+#[test]
+fn a_person_can_go_back_to_the_parent_immediately_after_a_reported_clear() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let work = with_fake_claude(&eng, &dir, NAMED_CLAUDE, Default::default(), vec![]);
+    claude_record(&eng, &work, RECORDED);
+    use_recorded(&eng);
+    assert!(start(&eng, "b-1").ok);
+    hooked(&eng, &harness_caller(&eng), CliKind::Claude, serde_json::json!({"hook_event_name":"SessionStart","source":"clear","session_id":REPORTED}));
+    assert_eq!(eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id.as_deref(), Some(REPORTED));
+    stop(&eng, "b-1");
+    cleared_unheard(&eng, &work, RECORDED);
+    use_recorded(&eng);
+    let resumed = start(&eng, "b-1");
+    assert!(resumed.ok, "{resumed:?}");
+}
+
+#[test]
+fn a_parent_choice_survives_a_failed_save_but_never_hides_a_later_clear() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let work = with_fake_claude(&eng, &dir, "exec sleep 3600", Default::default(), vec![]);
+    current(&eng, RECORDED);
+    claude_record(&eng, &work, RECORDED);
+    cleared_unheard(&eng, &work, RECORDED);
+    let ask = |id: &str| {
+        assert_eq!(start(&eng, "b-1").error_code.as_deref(), Some("conversation_to_choose"));
+        let unsure = eng.db.get_agent("site", "b-1").unwrap().lineage.unsure.unwrap();
+        assert_eq!(unsure.reported.as_deref(), Some(id));
+    };
+    ask(REPORTED);
+    assert!(choose(&eng, "b-1", Some(RECORDED)).ok);
+    refuse_saves(&eng);
+    let refused = choose(&eng, "b-1", None);
+    allow_saves(eng.db.path());
+    assert!(!refused.ok, "{refused:?}");
+    let resumed = start(&eng, "b-1");
+    assert!(resumed.ok, "{resumed:?}");
+    stop(&eng, "b-1");
+
+    // A new file under the old ID, then a child with a new ID.
+    let path = crate::harness::claude_transcript(&eng.home_dir, &work.to_string_lossy(), REPORTED);
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    cleared_unheard(&eng, &work, RECORDED);
+    ask(REPORTED);
+    assert!(choose(&eng, "b-1", Some(RECORDED)).ok);
+    let row = serde_json::json!({"type":"derived-from","sessions":[{"id":RECORDED,"via":"clear"}]});
+    std::fs::write(
+        path.with_file_name("second-clear.jsonl"),
+        format!(
+            "{row}
+"
+        ),
+    )
+    .unwrap();
+    ask("second-clear");
+    assert!(choose(&eng, "b-1", Some(RECORDED)).ok);
+    let resumed = start(&eng, "b-1");
+    assert!(resumed.ok, "{resumed:?}");
+}
+
+#[test]
+fn handover_unsure_a_choice_waits_for_the_handover_unless_a_start_would_ask() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (work, first, handover) = changed_with_its_handover_waiting(&eng, &dir);
+    let before = eng.db.get_agent("site", "b-1").unwrap().lineage;
+    for chosen in [Some(&*first), None] {
+        assert_eq!(choose(&eng, "b-1", chosen).error_code.as_deref(), Some("handover_waiting"));
+    }
+    claude_record(&eng, &work, REPORTED);
+    assert_eq!(import(&eng, "b-1", &work).error_code.as_deref(), Some("handover_waiting"));
+    assert_eq!(eng.db.get_agent("site", "b-1").unwrap().lineage, before);
+
+    // A start goes afresh, asking nothing, where the conversation it named never began.
+    cleared_unheard(&eng, &work, &first);
+    let transcript = crate::harness::claude_transcript(&eng.home_dir, &work.to_string_lossy(), &first);
+    std::fs::remove_file(transcript).unwrap();
+    assert!(before.fresh_unconfirmed);
+    assert_eq!(choose(&eng, "b-1", Some(REPORTED)).error_code.as_deref(), Some("handover_waiting"));
+
+    // Nobody has pressed Start, so its record isn't marked. A start would ask all the same.
+    claude_record(&eng, &work, &first);
+    let used = choose(&eng, "b-1", Some(REPORTED));
+    assert!(used.ok, "{used:?}");
+    assert_eq!(eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id.as_deref(), Some(REPORTED));
+    assert_eq!(waiting_handover(&eng), Some(handover));
+}
+
+#[test]
+fn handover_unsure_a_choice_is_refused_once_a_late_report_settles_the_conversation() {
+    for marked in [true, false] {
+        let (eng, dir) = test_engine();
+        let _stop = StopFixture(&eng);
+        let (work, first, handover) = changed_with_its_handover_waiting(&eng, &dir);
+        cleared_unheard(&eng, &work, &first);
+        if marked {
+            assert_eq!(start(&eng, "b-1").error_code.as_deref(), Some("conversation_to_choose"));
+        }
+        let (contended, waiting) = std::sync::mpsc::channel();
+        let settling = eng.lock_conversation_starts();
+        let (settled, used) = std::thread::scope(|scope| {
+            let (eng, first) = (&*eng, &*first);
+            let choosing = scope.spawn(move || {
+                crate::engine::follow::STARTS_CONTENDED.with(|hook| *hook.borrow_mut() = Some(Box::new(move || contended.send(()).unwrap())));
+                choose(eng, "b-1", Some(first))
+            });
+            waiting.recv_timeout(REACHED_WITHIN).unwrap();
+            // What a `/clear` followed late saves, with the same lock held.
+            let settled = eng
+                .db
+                .update_agent("site", "b-1", |agent| {
+                    let at = now_ms().max(agent.lineage.conversation_since_ms.unwrap_or_default() + 1);
+                    agent.lineage.moved_to(REPORTED, None, ConversationChange::Clear, at, CliKind::Claude);
+                    agent.lineage.conversation_since_ms = Some(at);
+                    agent.lineage.unsure = None;
+                })
+                .unwrap();
+            drop(settling);
+            (settled.lineage, choosing.join().unwrap())
+        });
+        assert_eq!(used.error_code.as_deref(), Some("handover_waiting"), "marked {marked}: {used:?}");
+        assert_eq!(eng.db.get_agent("site", "b-1").unwrap().lineage, settled);
+        assert_eq!(waiting_handover(&eng), Some(handover));
+    }
+}
+
+#[test]
+fn a_handover_waiting_on_a_refused_codex_record_can_start_afresh() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (work, sessions) = codex_agent(&eng, &dir);
+    current(&eng, RECORDED);
+    rollout(&sessions, 22, RECORDED, serde_json::json!({"id":RECORDED,"cwd":work}));
+    let handover = queue_handover(&eng, "site", "b-1");
+    assert_eq!(choose(&eng, "b-1", None).error_code.as_deref(), Some("handover_waiting"));
+    rollout(&sessions, 22, RECORDED, serde_json::json!({"id":REPORTED,"cwd":work}));
+    assert_eq!(start(&eng, "b-1").error_code.as_deref(), Some("not_its_conversation"));
+    let fresh = choose(&eng, "b-1", None);
+    assert!(fresh.ok, "{fresh:?}");
+    assert_eq!(waiting_handover(&eng), Some(handover));
+    assert!(eng.db.get_agent("site", "b-1").unwrap().lineage.conversation_id.is_none());
+}
+
+#[test]
+fn handover_unsure_a_choice_passes_over_a_report_that_cannot_be_checked() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (work, sessions) = codex_agent(&eng, &dir);
+    let record = rollout(&sessions, 23, REPORTED, serde_json::json!({"id":REPORTED,"cwd":work}));
+    let day_before = sessions.join("2026/12/22");
+    assert!(start(&eng, "b-1").ok);
+    let handover = queue_handover(&eng, "site", "b-1");
+    readable(&day_before, false);
+    hooked(&eng, &agent_caller(&eng, "site", "b-1"), CliKind::Codex, serde_json::json!({"hook_event_name":"SessionStart","session_id":REPORTED,"transcript_path":record}));
+    let unread = started_again(&eng).0;
+    let used = choose(&eng, "b-1", None);
+    let kept = waiting_handover(&eng);
+    let next = next_start(&eng);
+    readable(&day_before, true);
+    assert_eq!(unread.as_deref(), Some("conversation_unread"));
+    assert!(used.ok, "{used:?}");
+    assert_eq!(kept, Some(handover));
+    assert_eq!(next, (None, None, None));
+}
+
+/// b-1, a Codex agent just started, a handover queued for it: a folder of its rollouts beside
+/// the one of REPORTED, its hook's report that it is in REPORTED, and the handover's id.
+fn codex_with_a_handover(eng: &Arc<ArmadaEngine>, dir: &Path) -> (PathBuf, serde_json::Value, String) {
+    let (work, sessions) = codex_agent(eng, dir);
+    let record = rollout(&sessions, 23, REPORTED, serde_json::json!({"id":REPORTED,"cwd":work}));
+    assert!(start(eng, "b-1").ok);
+    let report = serde_json::json!({"hook_event_name":"SessionStart","session_id":REPORTED,"transcript_path":record});
+    (sessions.join("2026/12/22"), report, queue_handover(eng, "site", "b-1"))
+}
+
+#[test]
+fn handover_unsure_a_choice_is_refused_once_its_unread_report_is_dealt_with() {
+    for anothers in [false, true] {
+        let (eng, dir) = test_engine();
+        let _stop = StopFixture(&eng);
+        let (day_before, report, handover) = codex_with_a_handover(&eng, &dir);
+        neighbour(&eng, CliKind::Codex, &dir.join("work"));
+        let caller = agent_caller(&eng, "site", "b-1");
+        let untold = eng.hold_end_tells();
+        let ((checking, checked, save), (choosing, unread, go_on)) = (pause(), pause());
+        let used = std::thread::scope(|scope| {
+            let eng = &*eng;
+            // The hook's own thread has checked the report, and is about to save REPORTED.
+            let hook = scope.spawn(move || {
+                crate::engine::hooks::AFTER_CODEX_ROLLOUT_LOOKUP.with(|hook| *hook.borrow_mut() = Some(checking));
+                hooked(eng, &caller, CliKind::Codex, report);
+            });
+            checked.recv_timeout(REACHED_WITHIN).unwrap();
+            if anothers {
+                assert!(choose(eng, "fork-one", Some(REPORTED)).ok);
+            }
+            readable(&day_before, false);
+            ends_by_itself(eng);
+            let choice = scope.spawn(move || {
+                crate::engine::follow::AFTER_LAST_RUN_HEARD.with(|hook| *hook.borrow_mut() = Some(choosing));
+                choose(eng, "b-1", None)
+            });
+            unread.recv_timeout(REACHED_WITHIN).unwrap();
+            save.send(()).unwrap();
+            hook.join().unwrap();
+            go_on.send(()).unwrap();
+            choice.join().unwrap()
+        });
+        readable(&day_before, true);
+        drop(untold);
+        assert_eq!(used.error_code.as_deref(), Some("handover_waiting"), "another's {anothers}: {used:?}");
+        assert_eq!(waiting_handover(&eng), Some(handover));
+        // A start resumes REPORTED, or begins afresh where that is another agent's now.
+        assert_eq!(next_start(&eng), if anothers { (None, None, None) } else { followed() });
+    }
+}
+
+#[test]
+fn handover_unsure_a_refused_choice_drops_no_report_whose_sender_is_looked_for() {
+    let (eng, dir) = test_engine();
+    let _stop = StopFixture(&eng);
+    let (_, report, handover) = codex_with_a_handover(&eng, &dir);
+    let caller = agent_caller(&eng, "site", "b-1");
+    let (looking, looked, go_on) = pause();
+    let used = std::thread::scope(|scope| {
+        let eng = &*eng;
+        let hook = scope.spawn(move || {
+            crate::engine::follow::AFTER_REPORT_PROBE.with(|hook| *hook.borrow_mut() = Some(looking));
+            hooked(eng, &caller, CliKind::Codex, report);
+        });
+        looked.recv_timeout(REACHED_WITHIN).unwrap();
+        stop(eng, "b-1");
+        let used = choose(eng, "b-1", None);
+        go_on.send(()).unwrap();
+        hook.join().unwrap();
+        used
+    });
+    assert_eq!(used.error_code.as_deref(), Some("handover_waiting"), "{used:?}");
+    assert_eq!(waiting_handover(&eng), Some(handover));
+    assert_eq!(next_start(&eng), followed());
+}
+
+#[test]
+#[ignore = "live: private account host and a stand-in Claude terminal"]
+fn handover_unsure_a_managed_choice_its_start_would_refuse_changes_nothing() {
+    let Some(root) = isolated_pool("harness_change_tests::handover_unsure_a_managed_choice_its_start_would_refuse_changes_nothing", &["private", "offline", "held"]) else { return };
+    let (eng, managed, _saved) = managed_engine(&root, CliKind::Claude);
+    eng.agy_auth.override_cli(CliKind::Claude, write_fake_script(&root, "claude", "#!/bin/sh\nexec cat\n"));
+    let work = root.join("work").to_string_lossy().into_owned();
+    std::fs::create_dir(&work).unwrap();
+    let ask_of = |request| ask(&eng, &CallerContext::operator(), request);
+    assert!(ask_of(Request::AgentUpsert { manifest: AgentManifest::minimal("t", "kim", CliKind::Claude, &work), start_now: false }).ok);
+    let start = || ask_of(Request::AgentStart { tree_id: "t".into(), handle: "kim".into() });
+    let choose = |id: Option<&str>| ask_of(Request::SessionUse { tree_id: "t".into(), handle: "kim".into(), conversation_id: id.map(str::to_owned), conversation_cli: None });
+    let saved = || {
+        let agent = eng.db.get_agent("t", "kim").unwrap();
+        (agent.lineage, agent.manifest.conversation_id)
+    };
+    eng.db
+        .update_agent("t", "kim", |agent| {
+            agent.lineage.conversation_id = Some(RECORDED.into());
+            agent.lineage.conversation_cli = Some(CliKind::Claude);
+            agent.lineage.conversation_since_ms = Some(0);
+        })
+        .unwrap();
+    queue_handover(&eng, "t", "kim");
+    let records = managed.join("projects").join(crate::harness::claude_project_key(&work));
+    std::fs::create_dir_all(&records).unwrap();
+    let turn = |id: &str| format!("{}\n", serde_json::json!({"type":"user","sessionId":id,"message":{"role":"user","content":"Sort the pears"}}));
+    std::fs::write(records.join(format!("{RECORDED}.jsonl")), turn(RECORDED)).unwrap();
+    // Cut off before its first turn: Claude Code wrote only what it was begun from.
+    let (cleared, begun) = (records.join(format!("{REPORTED}.jsonl")), format!("{}\n", serde_json::json!({"type":"derived-from","sessions":[{"id":RECORDED,"via":"clear"}]})));
+    std::fs::write(&cleared, &begun).unwrap();
+    let personal = eng.home_dir.join(".claude/projects").join(crate::harness::claude_project_key(&work));
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(personal.join("personal.jsonl"), &begun).unwrap();
+    let listed = || {
+        let reply = ask_of(Request::SessionList { tree_id: "t".into(), handle: "kim".into() });
+        let Some(ResponseData::Conversations(rows)) = reply.data else { panic!("{reply:?}") };
+        rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+    };
+    // Until the account worker verifies its generation, no folder
+    // can supply additional sessions.
+    assert_eq!(listed(), [RECORDED]);
+    let before = saved();
+    let deferred = choose(Some(REPORTED));
+    assert_eq!((deferred.error_code.as_deref(), deferred.error.as_deref()), (Some("not_its_conversation"), Some(crate::conversations::MANAGED_UNVERIFIED)));
+    assert_eq!(saved(), before);
+    let asked = start();
+    assert_eq!(asked.error_code.as_deref(), Some("conversation_to_choose"), "{asked:?}");
+    let sibling = records.join("another-managed.jsonl");
+    std::fs::write(&sibling, &begun).unwrap();
+    assert_eq!(listed(), [RECORDED, REPORTED, "another-managed"]);
+    std::fs::remove_file(sibling).unwrap();
+
+    // The verified folder still belongs to Account Pool when a start is on hold.
+    let host = std::env::var("OLO_TEST_POOL_HOST").unwrap();
+    match host.as_str() {
+        "offline" => {
+            std::fs::remove_file(root.join("pool.sock")).unwrap();
+            eng.account_holds();
+        }
+        "held" => eng.status_settings_changed(CliKind::Claude, true),
+        _ => {}
+    }
+    let before = saved();
+    let refused = choose(Some(REPORTED));
+    assert_eq!((refused.error_code.as_deref(), refused.error.as_deref()), (Some("not_its_conversation"), Some(crate::conversations::MANAGED_UNVERIFIED)));
+    assert_eq!(saved(), before);
+    // With its first turn written it can be chosen.
+    std::fs::write(&cleared, begun + &turn(REPORTED)).unwrap();
+    let taken = choose(Some(REPORTED));
+    assert!(taken.ok, "{taken:?}");
+    assert_eq!(saved().1.as_deref(), Some(REPORTED));
+    // So can beginning afresh, from where the refusal left it, and the agent starts.
+    eng.db.update_agent("t", "kim", |agent| (agent.lineage, agent.manifest.conversation_id) = before).unwrap();
+    let afresh = choose(None);
+    assert!(afresh.ok, "{afresh:?}");
+    assert_eq!(saved().1, None);
+    if host != "private" {
+        return;
+    }
+    let started = start();
+    assert!(started.ok, "{started:?}");
+    assert!(eng.db.handover_pending("t", "kim").unwrap());
+    assert!(ask_of(Request::AgentStop { tree_id: "t".into(), handle: "kim".into(), tree_subtree: false }).ok);
 }

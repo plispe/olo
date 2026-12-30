@@ -3,6 +3,7 @@
 //! changes on disk, with the selection kept by item through it all.
 
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,33 +13,69 @@ use olo_kit_base::list::{ListState, matching_rows};
 
 use crate::{
     ViewMode,
-    folder::{FolderMsg, FolderWin},
+    folder::{EntryIdentity, FolderMsg, FolderWin, SavedIdentity},
     fs,
     fs::Entry,
     watch,
 };
 
+/// Back and Forward can open only folders. A requested selection can
+/// include files, even a file with the name of a former folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingSelection {
+    History(PathBuf),
+    Folder(PathBuf),
+    Items(Vec<PathBuf>),
+    /// Only the response to this guarded listing may select these files.
+    Revealed(u64, Vec<PathBuf>),
+    Restored(Vec<PathBuf>, Vec<Option<SavedIdentity>>),
+}
+
+impl PendingSelection {
+    fn as_slice(&self) -> &[PathBuf] {
+        match self {
+            Self::History(path) | Self::Folder(path) => std::slice::from_ref(path),
+            Self::Items(paths) | Self::Revealed(_, paths) | Self::Restored(paths, _) => paths,
+        }
+    }
+}
+
 /// A column to the right of the root in column view.
 pub struct Pane {
     pub path: PathBuf,
+    identity: Option<EntryIdentity>,
     pub entries: Vec<Entry>,
     pub list: ListState,
     /// Changed on disk while being listed: list again when it lands.
     pub dirty: bool,
-    /// The listing request whose result we are waiting for (see `Loader`).
+    /// The listing request we are waiting for. Zero means a remote
+    /// column is waiting for its parent's listing before it can start.
     pub generation: u64,
     pub loading: bool,
     /// Select the first item once listed (→ came in before the listing).
     pub first: bool,
     /// Free bytes reported by this pane's last listing worker (local or remote).
     pub free_bytes: Option<u64>,
+    pub omitted_names: u64,
     /// Disk change occurred in this pane while inactive; refresh free space once active.
     pub free_dirty: bool,
 }
 
 impl Pane {
-    fn new(path: PathBuf) -> Self {
-        Pane { path, entries: Vec::new(), list: ListState { multiple: true, ..Default::default() }, dirty: false, generation: 0, loading: true, first: false, free_bytes: None, free_dirty: false }
+    fn new(path: PathBuf, identity: Option<EntryIdentity>) -> Self {
+        Pane {
+            path,
+            identity,
+            entries: Vec::new(),
+            list: ListState { multiple: true, ..Default::default() },
+            dirty: false,
+            generation: 0,
+            loading: true,
+            first: false,
+            free_bytes: None,
+            omitted_names: 0,
+            free_dirty: false,
+        }
     }
 }
 
@@ -50,24 +87,27 @@ pub struct Loader {
     pub to: Messenger<FolderMsg>,
 }
 
-/// Put `v` in place of `entries`, keeping the selection (by path) and
-/// selecting `extra` too.
-pub fn replace_entries(entries: &mut Vec<Entry>, list: &mut ListState, v: Vec<Entry>, sort: Order, extra: &mut Vec<PathBuf>) {
+/// Keep selected items through a refresh. Only an explicit request
+/// in `extra` can select a replacement at the same path.
+pub fn replace_entries(entries: &mut Vec<Entry>, list: &mut ListState, mut v: Vec<Entry>, sort: Order, extra: &mut Vec<PathBuf>) {
+    fs::refresh_launchers(&mut v);
     reorder(entries, list, Some(v), sort, extra);
 }
 
 fn reorder(entries: &mut Vec<Entry>, list: &mut ListState, replacement: Option<Vec<Entry>>, sort: Order, extra: &mut Vec<PathBuf>) {
-    let mut keep: Vec<PathBuf> = list.selected.iter().filter_map(|&i| entries.get(i)).map(|e| e.path.clone()).collect();
-    keep.append(extra);
-    // Where a ⇧ range starts and the keyboard is, by item too.
-    let path = |row: Option<usize>| row.and_then(|i| entries.get(i)).map(|e| e.path.clone());
-    let (anchor, cursor) = (path(list.anchor), path(list.cursor));
+    let mut keep = HashMap::with_capacity(list.selected.len() + extra.len());
+    for entry in list.selected.iter().filter_map(|&i| entries.get(i)) {
+        keep.insert(entry.path.clone(), Some(EntryIdentity::from(entry)));
+    }
+    keep.extend(extra.drain(..).map(|path| (path, None)));
+    let item = |row: Option<usize>| row.and_then(|i| entries.get(i)).map(|e| (e.path.clone(), EntryIdentity::from(e)));
+    let (anchor, cursor) = (item(list.anchor), item(list.cursor));
     if let Some(v) = replacement {
         *entries = v;
     }
     sort_entries(entries, sort);
-    list.selected = matching_rows(keep.iter().map(PathBuf::as_path), entries.iter().map(|e| e.path.as_path())).collect();
-    let row = |p: Option<PathBuf>| p.and_then(|p| entries.iter().position(|e| e.path == p));
+    list.selected = entries.iter().enumerate().filter_map(|(i, e)| keep.get(&e.path)?.is_none_or(|id| id == EntryIdentity::from(e)).then_some(i)).collect();
+    let row = |item: Option<(PathBuf, EntryIdentity)>| item.and_then(|(p, id)| entries.iter().position(|e| e.path == p && EntryIdentity::from(e) == id));
     list.anchor = row(anchor);
     list.cursor = row(cursor);
 }
@@ -89,16 +129,32 @@ pub type Order = Option<(SortKey, bool)>;
 /// A download stays with its destination kind as its percentage changes.
 /// Links and launchers sort by the description in the Kind column.
 fn shown_kind<'a>(e: &'a Entry, name: &mut impl FnMut(fs::Kind) -> &'static str) -> &'a str {
-    if e.broken || e.launcher.is_some() || e.leads_out.is_some() { e.shown().kind.as_str() } else { name(e.kind) }
+    if e.broken || e.launcher.is_some() || e.leads_out.is_some() { e.shown().kind.as_str() } else { e.file_kind(name) }
 }
 
 pub fn sort_entries(entries: &mut [Entry], order: Order) {
+    use olo_kit_base::files::natural_cmp;
+
+    // Compare the stem first so Untitled.md precedes Untitled 2.md.
+    // A leading dot alone belongs to the name.
+    fn stem(entry: &Entry) -> &str {
+        let name = entry.label();
+        if !entry.is_dir
+            && let Some((base, _)) = name.rsplit_once('.')
+            && !base.is_empty()
+        {
+            base
+        } else {
+            name
+        }
+    }
+
     let mut kind_name = olo_kit_base::files::kind_names();
     entries.sort_by(|a, b| {
         // Folders first, then the chosen key; names break ties, compared
         // as shown (a launcher by its application's name).
         let folders = b.is_dir.cmp(&a.is_dir);
-        let name = || olo_kit_base::files::natural_cmp(a.label(), b.label());
+        let name = || natural_cmp(stem(a), stem(b)).then_with(|| natural_cmp(a.label(), b.label()));
         let Some((key, asc)) = order else {
             let newest = || b.modified.cmp(&a.modified).then_with(name);
             return folders.then_with(|| if a.is_dir { name() } else { newest() });
@@ -125,6 +181,21 @@ impl FolderWin {
 
     /// List the root (`None`) or column `k` on a worker thread.
     pub fn request(&mut self, pane: Option<usize>) {
+        self.request_from(pane, None)
+    }
+
+    pub(crate) fn request_from(&mut self, pane: Option<usize>, source: Option<(String, Vec<PathBuf>)>) {
+        // Keep the restored location and selection available immediately.
+        // A deep path must not occupy a Rex connection for every ancestor.
+        if let Some(k) = pane
+            && fs::is_remote(&self.panes[k].path)
+            && if k == 0 { self.loading } else { self.panes[k - 1].loading }
+        {
+            let child = &mut self.panes[k];
+            child.generation = 0;
+            child.loading = true;
+            return;
+        }
         self.generation += 1;
         let generation = self.generation;
         let path = match pane {
@@ -143,15 +214,29 @@ impl FolderWin {
                 p.path.clone()
             }
         };
+        let source = source.map(|(host, files)| {
+            self.pending_select.retain(|(dir, _)| dir != &path);
+            if !files.is_empty() {
+                self.pending_select.push((path.clone(), PendingSelection::Revealed(generation, files)));
+            }
+            host
+        });
         let (hidden, counter, Loader { to }) = (self.hidden, self.listed.clone(), self.loader.clone());
         let counter = if pane.is_none() { counter } else { Arc::default() };
         std::thread::spawn(move || {
-            let (result, free_bytes, host_state, resolved, fetch_local_space) = if let Some(rex) = fs::rex_path(&path) {
-                match crate::remote::list(&rex, hidden) {
+            let (result, free_bytes, host_state, resolved, fetch_local_space) = if let Some(mut rex) = fs::rex_path(&path) {
+                let stable = source.map(|source| std::mem::replace(&mut rex.host, source));
+                let listing = crate::remote::list(&rex, hidden).and_then(|res| {
+                    if stable.as_ref().is_some_and(|expected| expected != &res.host) {
+                        return Err(olo_kit::words::tr("The host or its connection changed. Choose the host again.").to_owned());
+                    }
+                    Ok(res)
+                });
+                match listing {
                     Ok(res) => {
                         counter.fetch_add(res.entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         let canonical = fs::RexPath::new(&res.host, &res.resolved).with_scheme(rex.scheme).to_path_buf();
-                        (Ok(res.entries), res.free_bytes, Some(crate::remote::HostState::Connected), Some(canonical), false)
+                        (Ok(res.entries), res.free_bytes, Some(crate::remote::HostState::Connected), Some((canonical, res.omitted_names)), false)
                     }
                     Err(e) => {
                         let st = crate::remote::host_state(&rex);
@@ -161,7 +246,7 @@ impl FolderWin {
             } else {
                 let r = fs::list_counting(&path, hidden, &counter).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => olo_kit::words::tr("This folder was moved or deleted.").to_owned(),
-                    std::io::ErrorKind::PermissionDenied => olo_kit::words::tr("You don't have permission to see inside this folder.").to_owned(),
+                    std::io::ErrorKind::PermissionDenied => olo_kit::words::tr("You don’t have permission to see inside this folder.").to_owned(),
                     _ => e.to_string(),
                 });
                 let ok = r.is_ok();
@@ -182,11 +267,22 @@ impl FolderWin {
     }
 
     /// A listing came back; ignore it if a newer one was asked for since.
-    pub fn listed(&mut self, path: &Path, generation: u64, result: Result<Vec<Entry>, String>, free_bytes: Option<u64>, host_state: Option<crate::remote::HostState>, resolved: Option<PathBuf>) {
+    pub fn listed(
+        &mut self,
+        path: &Path,
+        generation: u64,
+        result: Result<Vec<Entry>, String>,
+        free_bytes: Option<u64>,
+        host_state: Option<crate::remote::HostState>,
+        resolved: Option<(PathBuf, u64)>,
+    ) {
         self.stamp += 1;
+        let editing = self.rename_target();
         let sort = self.sort;
         let mut first = None;
+        let omitted_names = resolved.as_ref().map_or(0, |(_, n)| *n);
         if path == self.path && generation == self.root_generation {
+            self.omitted_names = omitted_names;
             self.loading = false;
             if let Some(st) = host_state {
                 self.remote_state = Some(st);
@@ -194,7 +290,7 @@ impl FolderWin {
             if free_bytes.is_some() || result.is_err() || fs::is_remote(path) {
                 self.free_bytes = free_bytes;
             }
-            if let Some(canon) = resolved
+            if let Some((canon, _)) = resolved
                 && canon != self.path
             {
                 if self.history.get(self.at) == Some(&self.path) {
@@ -228,6 +324,7 @@ impl FolderWin {
                 Ok(v) => {
                     let p = &mut self.panes[k];
                     p.loading = false;
+                    p.omitted_names = omitted_names;
                     if free_bytes.is_some() || fs::is_remote(path) {
                         p.free_bytes = free_bytes;
                     }
@@ -240,22 +337,37 @@ impl FolderWin {
                     }
                 }
                 // The folder is gone: so are it and the columns after it.
-                Err(_) => {
-                    self.panes.truncate(k);
-                    self.active = self.active.min(self.panes.len());
-                }
+                Err(_) => self.close_branch(k),
             }
         } else {
             return;
         }
-        // What waits for a folder no longer shown won't be.
-        let shown: Vec<bool> = self.pending_select.iter().map(|(d, _)| self.column_of(d).is_some()).collect();
-        let mut shown = shown.into_iter();
-        self.pending_select.retain(|_| shown.next().unwrap_or(false));
         let listed_dir = if path == self.path || (generation == self.root_generation) { self.path.as_path() } else { path };
         if let Some(k) = self.column_of(listed_dir) {
+            self.check_child(k);
             self.select_pending(k, true);
+            if self.panes.get(k).is_some_and(|child| child.loading && child.generation == 0) {
+                self.request(Some(k));
+            }
         }
+        // Back and Forward queue one child per folder, in order. Keep
+        // unopened descendants while the preceding request can still
+        // open their parent.
+        let mut next = None;
+        let reachable: Vec<bool> = self
+            .pending_select
+            .iter()
+            .map(|(dir, paths)| {
+                let keep = next == Some(dir) || self.column_of(dir).is_some();
+                next = match paths.as_slice() {
+                    [child] if keep && self.view == ViewMode::Columns => Some(child),
+                    _ => None,
+                };
+                keep
+            })
+            .collect();
+        let mut reachable = reachable.into_iter();
+        self.pending_select.retain(|_| reachable.next().unwrap_or(false));
         // → went into this column before it was listed: in now, as it
         // would have then.
         if let Some(k) = first
@@ -266,6 +378,7 @@ impl FolderWin {
         {
             self.choose(k, 0);
         }
+        self.check_rename(editing);
     }
 
     /// Re-sort what is shown (no relisting needed).
@@ -281,12 +394,9 @@ impl FolderWin {
     /// Move the selection by `d` items (Quick Look's arrow keys); the
     /// newly selected item.
     pub fn step_selection(&mut self, d: isize) -> Option<Entry> {
-        let (entries, list) = self.current_mut();
-        let n = entries.len();
-        if n == 0 {
-            return None;
-        }
-        let k = list.step(d, n)?;
+        let (entries, list) = self.current();
+        let k = list.step(d, entries.len())?;
+        let (entries, list) = self.begin_active_selection();
         list.select(k);
         entries.get(k).cloned()
     }
@@ -300,6 +410,7 @@ impl FolderWin {
     /// appeared, changed or went away, keeping the selection and sort.
     pub fn apply(&mut self, changes: &[watch::Change], cx: &mut Cx<Self>) {
         self.stamp += 1;
+        let editing = self.rename_target();
         let (sort, hidden) = (self.sort, self.hidden);
         let mut rescan = Vec::new();
         let mut touched_panes = Vec::new();
@@ -358,12 +469,12 @@ impl FolderWin {
             match pane {
                 // (Only for a Rescan: a folder newly watched is there, and its
                 // disk isn't asked on this thread.)
-                Some(k) if may_be_gone && !self.panes[k].path.is_dir() => {
-                    self.panes.truncate(k);
-                    self.active = self.active.min(self.panes.len());
-                }
+                Some(k) if may_be_gone && !self.panes[k].path.is_dir() => self.close_branch(k),
                 _ => self.request(pane),
             }
+        }
+        for pane in touched_panes {
+            self.check_child(pane.map_or(0, |i| i + 1));
         }
         let waiting: Vec<PathBuf> = self.pending_select.iter().map(|(d, _)| d.clone()).collect();
         for dir in waiting {
@@ -374,6 +485,7 @@ impl FolderWin {
         if active_touched && !active_rescanned {
             self.refresh_free_space_async(cx);
         }
+        self.check_rename(editing);
     }
 
     /// Show a new item right away (before the next listing lands), so it
@@ -439,8 +551,46 @@ impl FolderWin {
     pub fn open_column(&mut self, k: usize, dir: PathBuf, hidden: bool) {
         self.hidden = hidden;
         self.panes.truncate(k);
-        self.panes.push(Pane::new(dir));
+        let entries = self.panes.last().map_or(&self.entries, |p| &p.entries);
+        let identity = entries.iter().find(|e| e.path == dir).map(EntryIdentity::from);
+        self.panes.push(Pane::new(dir, identity));
         self.request(Some(k));
+    }
+
+    // A column can open from a cached listing. If a new listing shows
+    // another item in its place, discard the column and its pending replies.
+    fn check_child(&mut self, k: usize) {
+        let Some(child) = self.panes.get(k) else { return };
+        let (entries, loading) = if k == 0 { (&self.entries, self.loading) } else { (&self.panes[k - 1].entries, self.panes[k - 1].loading) };
+        match entries.iter().find(|e| e.path == child.path) {
+            Some(e) if e.is_dir && child.identity.is_none_or(|id| id == EntryIdentity::from(e)) => {
+                self.panes[k].identity = Some(EntryIdentity::from(e));
+                return;
+            }
+            None if loading || child.identity.is_none() => return,
+            _ => {}
+        }
+        self.close_branch(k);
+    }
+
+    fn close_branch(&mut self, k: usize) {
+        let child = std::mem::take(&mut self.panes[k].path);
+        self.forget_hosted_branch(k, &child);
+        Self::forget_route(&mut self.pending_select, &child);
+        self.panes.truncate(k);
+        self.active = self.active.min(k);
+        self.show.retain(|&(column, _)| column <= k);
+    }
+
+    fn forget_route(pending: &mut Vec<(PathBuf, PendingSelection)>, child: &Path) {
+        pending.retain(|(dir, request)| !fs::starts_with_dir(dir, child) && !matches!(request, PendingSelection::History(path) | PendingSelection::Folder(path) if path == child));
+    }
+
+    // A parent can still be waiting for a listing. Only a known file
+    // rules out a directory at this stage.
+    fn known_file(&self, k: usize, path: &Path) -> bool {
+        let entries = if k == 0 { &self.entries } else { &self.panes[k - 1].entries };
+        entries.iter().any(|entry| entry.path == path && !entry.is_dir)
     }
 
     /// Start editing the name of `p` in place.
@@ -451,9 +601,7 @@ impl FolderWin {
             return;
         }
         let e = self.current().0.iter().find(|e| e.path == p);
-        let link = e.is_some_and(|e| e.is_link);
-        let shown = e.and_then(|e| e.launcher.as_ref()).and_then(|l| l.application_name());
-        let rename = crate::items::Rename::new(p.to_owned(), link, shown, cx);
+        let rename = crate::items::Rename::new(p.to_owned(), e, cx);
         // Return takes the name; typing grows the field.
         cx.subscribe(&rename.field, |f: &mut FolderWin, e: &TextFieldEvent, cx| {
             if matches!(e, TextFieldEvent::Entered) {
@@ -471,9 +619,8 @@ impl FolderWin {
     }
 
     fn select_path(&mut self, p: &Path) {
-        let (entries, list) = self.current_mut();
-        if let Some(i) = entries.iter().position(|e| e.path == p) {
-            list.select(i);
+        if let Some(i) = self.current().0.iter().position(|e| e.path == p) {
+            self.begin_active_selection().1.select(i);
         }
     }
 
@@ -491,7 +638,10 @@ impl FolderWin {
             self.pending_select.clear();
             for (k, name) in steps.into_iter().enumerate() {
                 let next = fs::join_os(&at, &name);
-                self.pending_select.push((at.clone(), vec![next.clone()]));
+                if self.known_file(k, &next) {
+                    break;
+                }
+                self.pending_select.push((at.clone(), PendingSelection::Folder(next.clone())));
                 let hidden = self.hidden;
                 self.open_column(k, next.clone(), hidden);
                 at = next;
@@ -516,7 +666,10 @@ impl FolderWin {
     /// selected when that folder's listing brings them in.
     pub fn select_paths(&mut self, paths: &[PathBuf]) {
         let Some(dir) = paths.first().and_then(|p| fs::parent_of(p)) else { return };
-        let paths: Vec<PathBuf> = paths.iter().filter(|p| fs::parent_of(p).as_deref() == Some(dir.as_path())).cloned().collect();
+        // A row can satisfy only one pending selection. Counting a
+        // duplicate would reselect it after the person chose another.
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = paths.iter().filter(|p| fs::parent_of(p).as_deref() == Some(dir.as_path()) && seen.insert(*p)).cloned().collect();
         let k = match self.column_of(&dir) {
             Some(k) => k,
             None if self.view == ViewMode::Columns && fs::starts_with_dir(&dir, &self.path) => {
@@ -527,7 +680,10 @@ impl FolderWin {
                 let steps = fs::relative_components(&dir, &at).unwrap_or_default();
                 for name in steps {
                     let next = fs::join_os(&at, &name);
-                    self.select_paths(std::slice::from_ref(&next));
+                    if self.known_file(k, &next) {
+                        return;
+                    }
+                    self.request_selection(k, at, PendingSelection::Folder(next.clone()));
                     if self.column_of(&next).is_none() {
                         let hidden = self.hidden;
                         self.open_column(k, next.clone(), hidden);
@@ -541,9 +697,29 @@ impl FolderWin {
         if self.view == ViewMode::Columns {
             self.active = k;
         }
+        self.request_selection(k, dir, PendingSelection::Items(paths));
+    }
+
+    // A watch event can show a row before the listing arrives. A new
+    // choice there supersedes the selection saved with the old window.
+    pub(super) fn cancel_restored_selection(&mut self) {
+        self.pending_select.retain(|(_, request)| !matches!(request, PendingSelection::Restored(..)));
+    }
+
+    pub(super) fn restore_selection(&mut self, paths: Vec<PathBuf>, identities: Vec<Option<SavedIdentity>>) {
+        let Some(dir) = paths.first().and_then(|p| fs::parent_of(p)) else { return };
+        if identities.len() != paths.len() {
+            return;
+        }
+        let Some(k) = self.column_of(&dir) else { return };
+        self.active = k;
+        self.request_selection(k, dir, PendingSelection::Restored(paths, identities));
+    }
+
+    fn request_selection(&mut self, k: usize, dir: PathBuf, selection: PendingSelection) {
         self.pending_select.retain(|(d, _)| *d != dir);
-        if !self.select_in(k, &paths) {
-            self.pending_select.push((dir, paths));
+        if !self.select_in(k, &selection) {
+            self.pending_select.push((dir, selection));
         }
     }
 
@@ -551,19 +727,67 @@ impl FolderWin {
     /// once `landed` (its listing is in), what still isn't there won't be.
     pub(crate) fn select_pending(&mut self, k: usize, landed: bool) {
         let dir = self.column_at(k).0.to_owned();
-        let Some((_, paths)) = self.pending_select.iter().find(|(d, _)| *d == dir).cloned() else { return };
-        let all = self.select_in(k, &paths);
+        let Some((_, selection)) = self.pending_select.iter().find(|(d, _)| *d == dir).cloned() else { return };
+        if let PendingSelection::Revealed(generation, _) = &selection {
+            if k != 0 || *generation != self.root_generation {
+                self.pending_select.retain(|(d, _)| *d != dir);
+                return;
+            }
+            if !landed {
+                return;
+            }
+            self.active = 0;
+        }
+        // Apply the saved selection once, on the complete listing. A
+        // partial selection could grow while a double click is held.
+        if !landed && matches!(selection, PendingSelection::Restored(..)) {
+            return;
+        }
+        if let PendingSelection::History(path) | PendingSelection::Folder(path) = &selection
+            && self.known_file(k, path)
+        {
+            if matches!(selection, PendingSelection::History(_)) {
+                self.forget_hosted_branch(k, path);
+            }
+            Self::forget_route(&mut self.pending_select, path);
+            return;
+        }
+        let open = self.panes.len();
+        let all = self.select_in(k, &selection);
+        // Back and Forward put the keyboard in the destination folder.
+        // Follow each new column as its parent finishes loading.
+        if self.panes.len() > open && matches!(selection, PendingSelection::History(_)) {
+            self.active = self.panes.len();
+        }
         let loading = if k == 0 { self.loading } else { self.panes[k - 1].loading };
-        if all || (landed && !loading) {
+        // An already open column can be absent from a filtered listing.
+        if !all
+            && landed
+            && !loading
+            && self.panes.len() == k
+            && let PendingSelection::History(path) = &selection
+        {
+            self.forget_hosted_branch(k, path);
+        }
+        // After the first complete listing, a refresh reconciles the
+        // current selection with the new entries by identity.
+        if all || (landed && (!loading || matches!(selection, PendingSelection::Restored(..)))) {
             self.pending_select.retain(|(d, _)| *d != dir);
         }
     }
 
-    /// Select exactly those of `paths` that column `k` lists (if it lists
-    /// any), the columns after it following; whether it lists them all.
-    fn select_in(&mut self, k: usize, paths: &[PathBuf]) -> bool {
+    /// Select the requested items already listed in column `k`. Return
+    /// true if the column lists them all.
+    fn select_in(&mut self, k: usize, selection: &PendingSelection) -> bool {
+        let paths = selection.as_slice();
         let (_, entries, list) = self.column_at(k);
-        let rows: Vec<usize> = matching_rows(paths.iter().map(PathBuf::as_path), entries.iter().map(|e| e.path.as_path())).collect();
+        let rows: Vec<usize> = if let PendingSelection::Restored(_, identities) = selection {
+            let expected: HashMap<_, _> = paths.iter().zip(identities).collect();
+            entries.iter().enumerate().filter_map(|(i, e)| expected.get(&e.path)?.as_ref()?.matches(e).then_some(i)).collect()
+        } else {
+            let folders_only = !matches!(selection, PendingSelection::Items(_) | PendingSelection::Revealed(..));
+            matching_rows(paths.iter().map(PathBuf::as_path), entries.iter().map(|e| e.path.as_path())).filter(|&i| !folders_only || entries[i].is_dir).collect()
+        };
         let Some(&first) = rows.first() else { return paths.is_empty() };
         list.select(first);
         list.selected.extend(rows.iter().copied());
@@ -657,6 +881,7 @@ mod tests {
             app_icon: None,
             downloading: None,
             leads_out: None,
+            ident: None,
             launcher: None,
             shown: Default::default(),
         }
@@ -676,6 +901,17 @@ mod tests {
         assert_eq!(names(&v), ["a2", "A10", "b", "mid.txt", "new.txt", "old.txt"]);
         sort_entries(&mut v, Some((SortKey::Modified, false)));
         assert_eq!(names(&v), ["b", "a2", "A10", "new.txt", "mid.txt", "old.txt"]);
+    }
+
+    #[test]
+    fn sorting_by_name_puts_the_original_before_its_numbered_copies() {
+        let mut files = ["Untitled 10.md", ".env 2", "Untitled 2.md", ".env", "Untitled.md", "Untitled", ".env 10", "Untitled.csv"].map(|name| item(name, false, 1));
+        let mut order = [".env", ".env 2", ".env 10", "Untitled", "Untitled.csv", "Untitled.md", "Untitled 2.md", "Untitled 10.md"];
+        sort_entries(&mut files, Some((SortKey::Name, true)));
+        assert_eq!(names(&files), order);
+        order.reverse();
+        sort_entries(&mut files, Some((SortKey::Name, false)));
+        assert_eq!(names(&files), order);
     }
 
     /// By Kind, an item sorts by the kind its column shows: a broken
@@ -705,6 +941,7 @@ mod tests {
             let name = document.file_name().unwrap().to_string_lossy();
             assert_eq!(name, text.file_name().unwrap().to_string_lossy());
             let image = path.join("b.png");
+            let remote = |name: &str| Entry { path: PathBuf::from(format!("armada://box/~/Downloads/{name}")), kind: olo_kit_base::files::kind_for_name(name, false, 0o644), ..item(name, false, 1) };
             let entries = vec![
                 Entry { kind: fs::Kind::Document, path: document.clone(), ..item(&name, false, 1) },
                 Entry { is_link: true, broken: true, leads_out: Some("/etc".into()), ..item("outside", false, 0) },
@@ -712,6 +949,8 @@ mod tests {
                 Entry { kind: fs::Kind::Archive, ..item("c.zip", false, 1) },
                 Entry { kind: fs::Kind::Pdf, downloading: Some(Some(100)), ..item("d.pdf.part", false, 5) },
                 Entry { path: text.clone(), ..item(&name, false, 1) },
+                remote("Reader.desktop"),
+                remote("Z.zip.crdownload"),
             ];
             let (restored, selection) = mpsc::channel();
             let (image_row, text_row) = (image.clone(), text.clone());
@@ -740,14 +979,16 @@ mod tests {
                 },
             );
             let rows = nodes.iter().filter(|node| node.role == "Row").collect::<Vec<_>>();
-            let expected = ["Archiv", "Bild", "Dokument", "Link zu /etc", "Wird heruntergeladen, 5\u{a0}%", "Text"];
+            let expected = ["Archiv", "Bild", "Dokument", "Link zu /etc", "Wird heruntergeladen, 5\u{a0}%", "Starter", "Text", "Wird heruntergeladen"];
             assert_eq!(rows.len(), expected.len());
             for (row, kind) in rows.iter().zip(expected) {
                 assert!(row.name.as_deref().unwrap().ends_with(kind), "expected {kind} in {:?}", row.name);
             }
             assert_eq!(rows[1].selected, Some(true));
             assert_eq!(rows[2].selected, Some(true));
-            assert_ne!(rows[5].selected, Some(true));
+            assert!(rows[5].name.as_deref().unwrap().contains("Reader.desktop"));
+            assert_ne!(rows[6].selected, Some(true));
+            assert!(rows[7].name.as_deref().unwrap().contains("Z.zip.crdownload"));
             assert_eq!(selection.try_recv().unwrap(), (vec![image, document.clone()], Some(document), Some(text)));
         });
     }
@@ -761,6 +1002,7 @@ mod tests {
             for view in [ViewMode::List, ViewMode::Icons, ViewMode::MiniIcons, ViewMode::Columns] {
                 let path = dir.path().to_owned();
                 let entries = vec![Entry { path: path.join("First\nSecond"), ..item("First\nSecond", false, 1) }];
+                let (send, edited) = mpsc::channel();
                 let nodes = lint.tree_after(
                     &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
                     move |cx| FolderWin::new(1, path.clone(), view, false, cx),
@@ -768,11 +1010,23 @@ mod tests {
                         v.root_generation += 1;
                         v.loading = false;
                         v.entries = entries;
+                        if view == ViewMode::List {
+                            let path = v.entries[0].path.clone();
+                            v.edit_name(&path, cx);
+                            let rename = v.editing.as_ref().unwrap();
+                            send.send((rename.field.read(cx).text().to_owned(), rename.text(cx))).unwrap();
+                            v.end_rename(false, cx);
+                        }
                         cx.invalidate();
                     },
                 );
                 let names: Vec<_> = nodes.iter().filter_map(|n| n.name.clone()).filter(|n| n.contains("First")).collect();
                 assert!(!names.is_empty() && names.iter().all(|n| !n.contains('\n')), "{view:?}: {names:?}");
+                if view == ViewMode::List {
+                    let (shown, accepted) = edited.try_recv().unwrap();
+                    assert_eq!(shown, "First Second");
+                    assert_eq!(accepted, "First\nSecond");
+                }
             }
         });
     }
@@ -809,6 +1063,32 @@ mod tests {
             assert_eq!(paths, [path.join("first"), path.join("middle")]);
             assert!(restored);
             assert_eq!((anchor, cursor), (Some(path.join("first")), Some(path.join("first"))));
+        });
+    }
+
+    #[test]
+    fn duplicate_selection_requests_do_not_override_a_later_choice_on_refresh() {
+        crate::test_language::in_language("en", || {
+            let mut lint = olo_kit::lint::Lint::new();
+            let dir = crate::test_dir::new("selection-twice-");
+            let (built, drive) = (dir.path().to_owned(), dir.path().to_owned());
+            let (send, selected) = mpsc::channel();
+            lint.tree_after(
+                &olo_kit::WindowOptions::new("Files", 560.0, 380.0),
+                move |cx| FolderWin::new(1, built.clone(), ViewMode::List, false, cx),
+                move |view, cx| {
+                    let entry = |name: &str| Entry { path: drive.join(name), ..item(name, false, 1) };
+                    view.root_generation += 1;
+                    view.loading = false;
+                    view.entries = vec![entry("one"), entry("two")];
+                    view.select_paths(&[drive.join("one"), drive.join("one")]);
+                    assert_eq!(view.selected_paths(), [drive.join("one")]);
+                    view.list.select(1);
+                    view.apply(&[watch::Change::Item { dir: drive.clone(), path: drive.join("three"), entry: Some(entry("three")) }], cx);
+                    send.send(view.selected_paths()).unwrap();
+                },
+            );
+            assert_eq!(selected.try_recv().unwrap(), [dir.path().join("two")]);
         });
     }
 
@@ -851,5 +1131,244 @@ mod tests {
         }
         let active: usize = 2;
         assert_eq!((ViewMode::Columns == ViewMode::Columns && active > 0).then(|| active - 1), Some(1));
+    }
+
+    #[test]
+    fn selected_items_do_not_pass_their_selection_to_replacements() {
+        let scratch = crate::test_dir::new("tracker-replacement-");
+        let dir = scratch.path();
+        let archive = dir.join("Archive");
+        let notes = dir.join("Notes");
+        std::fs::create_dir(&archive).unwrap();
+        std::fs::write(&notes, "Draft").unwrap();
+        let read = || vec![fs::entry(&archive).unwrap(), fs::entry(&notes).unwrap()];
+        let mut entries = read();
+        let mut list = ListState { multiple: true, ..Default::default() };
+        list.select(0);
+        list.selected.insert(1);
+        std::fs::rename(&archive, dir.join("Backup")).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+        replace_entries(&mut entries, &mut list, read(), None, &mut Vec::new());
+        assert_eq!(list.selected.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!((list.anchor, list.cursor), (None, None));
+        replace_entries(&mut entries, &mut list, read(), None, &mut vec![archive]);
+        assert_eq!(list.selected.iter().copied().collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn a_refreshed_parent_closes_a_replaced_child_and_ignores_its_late_reply() {
+        crate::test_language::in_language("en", || {
+            for folder in [false, true] {
+                let scratch = crate::test_dir::new("tracker-late-");
+                let root = scratch.path().to_owned();
+                let child = root.join("Reports");
+                let cached = Entry { path: child.clone(), ident: Some((1, 2)), ..item("Reports", true, 1) };
+                let new = Entry { path: child.clone(), ident: Some((1, 3)), ..item("Reports", folder, 1) };
+                let built = root.clone();
+                let (send, receive) = mpsc::channel();
+                let mut lint = olo_kit::lint::Lint::new();
+                lint.tree_after(
+                    &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                    move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                    move |view, cx| {
+                        view.history.push(child.clone());
+                        view.listed(&root, view.root_generation, Ok(vec![cached]), None, None, None);
+                        view.request(None);
+                        view.go(1, cx);
+                        let generation = view.panes[0].generation;
+                        view.listed(&root, view.root_generation, Ok(vec![new]), None, None, None);
+                        view.listed(&child, generation, Ok(vec![item("Old", false, 1)]), None, None, None);
+                        send.send((view.panes.len(), view.active, view.list.selected.is_empty())).unwrap();
+                    },
+                );
+                assert_eq!(receive.try_recv().unwrap(), (0, 0, true));
+            }
+        });
+    }
+
+    #[test]
+    fn a_path_through_a_known_file_never_opens_or_waits_for_a_folder() {
+        crate::test_language::in_language("en", || {
+            for restore in [false, true] {
+                let scratch = crate::test_dir::new("tracker-file-");
+                let root = scratch.path().to_owned();
+                let path = root.join("Reports");
+                let file = Entry { path: path.clone(), ..item("Reports", false, 1) };
+                let built = root.clone();
+                let (send, receive) = mpsc::channel();
+                let mut lint = olo_kit::lint::Lint::new();
+                lint.tree_after(
+                    &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                    move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                    move |view, _| {
+                        view.listed(&root, view.root_generation, Ok(vec![file]), None, None, None);
+                        let selected = [path.join("January")];
+                        view.restore_columns(restore.then_some(path.as_path()), &selected);
+                        send.send((view.panes.len(), view.pending_select.len())).unwrap();
+                    },
+                );
+                assert_eq!(receive.try_recv().unwrap(), (0, 0));
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_child_listing_forgets_its_route_only_if_it_is_current() {
+        crate::test_language::in_language("en", || {
+            let scratch = crate::test_dir::new("tracker-route-");
+            let root = scratch.path().to_owned();
+            let child = root.join("Reports");
+            let (send, receive) = mpsc::channel();
+            let mut lint = olo_kit::lint::Lint::new();
+            lint.tree_after(
+                &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                move |cx| FolderWin::new(1, root.clone(), ViewMode::Columns, false, cx),
+                move |view, _| {
+                    view.select_paths(&[child.join("January")]);
+                    let prior = view.panes[0].generation;
+                    view.request(Some(0));
+                    let current = view.panes[0].generation;
+                    view.listed(&child, prior, Err("Moved".into()), None, None, None);
+                    let waiting = view.pending_select.len();
+                    view.listed(&child, current, Err("Moved".into()), None, None, None);
+                    send.send((waiting, view.panes.len(), view.pending_select.len())).unwrap();
+                },
+            );
+            assert_eq!(receive.try_recv().unwrap(), (2, 0, 0));
+        });
+    }
+
+    #[test]
+    fn refreshing_an_item_or_its_parent_cancels_a_stale_rename() {
+        crate::test_language::in_language("en", || {
+            for change_parent in [false, true] {
+                let scratch = crate::test_dir::new("tracker-edit-");
+                let root = scratch.path().to_owned();
+                let child = root.join("Reports");
+                let dir = Entry { path: child.clone(), ident: Some((1, 2)), ..item("Reports", true, 1) };
+                let note = Entry { path: child.join("Notes"), ident: Some((1, 3)), ..item("Notes", false, 1) };
+                let built = root.clone();
+                let (send, receive) = mpsc::channel();
+                let mut lint = olo_kit::lint::Lint::new();
+                lint.tree_after(
+                    &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                    move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                    move |view, cx| {
+                        view.listed(&root, view.root_generation, Ok(vec![dir.clone()]), None, None, None);
+                        view.choose(0, 0);
+                        let generation = view.panes[0].generation;
+                        view.listed(&child, generation, Ok(vec![note.clone()]), None, None, None);
+                        view.select_paths(std::slice::from_ref(&note.path));
+                        view.edit_name(&note.path, cx);
+                        view.listed(&child, generation, Ok(vec![note.clone()]), None, None, None);
+                        let kept = view.editing.is_some();
+                        let (path, generation, mut replacement) = if change_parent { (root, view.root_generation, dir) } else { (child, generation, note) };
+                        replacement.ident = Some((1, 4));
+                        view.listed(&path, generation, Ok(vec![replacement]), None, None, None);
+                        send.send((kept, view.editing.is_none())).unwrap();
+                    },
+                );
+                assert_eq!(receive.try_recv().unwrap(), (true, true));
+            }
+        });
+    }
+
+    #[test]
+    fn a_known_file_ends_a_folder_request_even_before_the_listing_finishes() {
+        crate::test_language::in_language("en", || {
+            for file_first in [true, false] {
+                let scratch = crate::test_dir::new("tracker-forward-");
+                let root = scratch.path().to_owned();
+                let reports = root.join("Reports");
+                let file = Entry { path: reports.clone(), ..item("Reports", false, 1) };
+                let dir = Entry { path: reports.clone(), ..item("Reports", true, 1) };
+                let built = root.clone();
+                let (send, receive) = mpsc::channel();
+                let mut lint = olo_kit::lint::Lint::new();
+                lint.tree_after(
+                    &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                    move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                    move |view, cx| {
+                        view.history.push(reports.join("January"));
+                        let initial = if file_first { vec![file.clone()] } else { Vec::new() };
+                        view.listed(&root, view.root_generation, Ok(initial), None, None, None);
+                        view.request(None);
+                        view.go(1, cx);
+                        let changed = |entry| watch::Change::Item { dir: root.clone(), path: reports.clone(), entry: Some(entry) };
+                        if !file_first {
+                            view.apply(&[changed(file)], cx);
+                        }
+                        let pending = view.pending_select.len();
+                        view.apply(&[changed(dir)], cx);
+                        send.send((pending, view.panes.len(), view.selected_paths())).unwrap();
+                    },
+                );
+                assert_eq!(receive.try_recv().unwrap(), (0, 0, Vec::new()));
+            }
+        });
+    }
+
+    #[test]
+    fn forward_never_selects_a_file_in_place_of_a_folder() {
+        crate::test_language::in_language("en", || {
+            let scratch = crate::test_dir::new("tracker-forward-file-");
+            let root = scratch.path().to_owned();
+            let path = root.join("Reports");
+            std::fs::write(&path, "Summary").unwrap();
+            let file = fs::entry(&path).unwrap();
+            let built = root.clone();
+            let (send, receive) = mpsc::channel();
+            let mut lint = olo_kit::lint::Lint::new();
+            lint.tree_after(
+                &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                move |view, cx| {
+                    view.history.push(file.path.join("January"));
+                    view.listed(&root, view.root_generation, Ok(Vec::new()), None, None, None);
+                    view.request(None);
+                    view.go(1, cx);
+                    view.listed(&root, view.root_generation, Ok(vec![file.clone()]), None, None, None);
+                    let history = view.selected_paths();
+                    view.listed(&root, view.root_generation, Ok(Vec::new()), None, None, None);
+                    view.restore_columns(None, std::slice::from_ref(&file.path));
+                    view.listed(&root, view.root_generation, Ok(vec![file]), None, None, None);
+                    send.send((history, view.selected_paths())).unwrap();
+                },
+            );
+            assert_eq!(receive.try_recv().unwrap(), (vec![], vec![path]));
+        });
+    }
+
+    #[test]
+    fn selecting_a_name_to_edit_overrides_forward_only_if_the_item_exists() {
+        crate::test_language::in_language("en", || {
+            let scratch = crate::test_dir::new("tracker-rename-");
+            let root = scratch.path().to_owned();
+            let note = root.join("Notes");
+            let folder = root.join("Reports");
+            std::fs::write(&note, "Draft").unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            let notes = fs::entry(&note).unwrap();
+            let reports = fs::entry(&folder).unwrap();
+            let built = root.clone();
+            let (send, receive) = mpsc::channel();
+            let mut lint = olo_kit::lint::Lint::new();
+            lint.tree_after(
+                &olo_kit::WindowOptions::new("Files", 820.0, 380.0),
+                move |cx| FolderWin::new(1, built.clone(), ViewMode::Columns, false, cx),
+                move |view, cx| {
+                    view.history.push(folder);
+                    view.listed(&root, view.root_generation, Ok(vec![notes.clone()]), None, None, None);
+                    view.request(None);
+                    view.go(1, cx);
+                    view.select_path(&root.join("Missing"));
+                    let waiting = !view.pending_select.is_empty();
+                    view.select_path(&notes.path);
+                    view.listed(&root, view.root_generation, Ok(vec![notes, reports]), None, None, None);
+                    send.send((waiting, view.selected_paths())).unwrap();
+                },
+            );
+            assert_eq!(receive.try_recv().unwrap(), (true, vec![note]));
+        });
     }
 }

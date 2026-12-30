@@ -23,13 +23,22 @@ const BAR_H: f32 = 6.0;
 
 type OnChange = Rc<dyn Fn(&f32, &mut WindowCx)>;
 
+fn release(cx: &mut WindowCx) {
+    if std::mem::take(cx.node_state::<bool>()) {
+        super::control::end_tracking(cx);
+        cx.repaint();
+    }
+}
+
 pub struct Slider {
     id: SharedString,
     value: f32,
     lo: f32,
     hi: f32,
     label: Option<SharedString>,
+    name: Option<SharedString>,
     value_text: Option<SharedString>,
+    external_reading: bool,
     limits: Option<(SharedString, SharedString)>,
     fill: Option<Hsla>,
     step: f32,
@@ -41,11 +50,33 @@ pub struct Slider {
 impl Slider {
     /// Its label, if it has one (an undo step's name).
     pub fn title(&self) -> Option<SharedString> {
-        self.label.clone()
+        self.name.clone().or_else(|| self.label.clone())
     }
 
     pub fn new(id: impl Into<SharedString>, value: f32, range: std::ops::RangeInclusive<f32>) -> Slider {
-        Slider { id: id.into(), value, lo: *range.start(), hi: *range.end(), label: None, value_text: None, limits: None, fill: None, step: 0.0, width: None, enabled: true, on_change: None }
+        Slider {
+            id: id.into(),
+            value,
+            lo: *range.start(),
+            hi: *range.end(),
+            label: None,
+            name: None,
+            value_text: None,
+            external_reading: false,
+            limits: None,
+            fill: None,
+            step: 0.0,
+            width: None,
+            enabled: true,
+            on_change: None,
+        }
+    }
+
+    /// Give the slider its accessible name when the enclosing row
+    /// draws a separate label and reading above the track.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(crate::words::of_name(name));
+        self
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -56,6 +87,15 @@ impl Slider {
     /// Text at the right above the bar ("75 %").
     pub fn value_text(mut self, text: impl Into<SharedString>) -> Self {
         self.value_text = Some(text.into());
+        self.external_reading = false;
+        self
+    }
+
+    /// Report the reading drawn by the enclosing row. Leave all the
+    /// slider's height available to its track and thumb.
+    pub fn external_value_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.value_text = Some(text.into());
+        self.external_reading = true;
         self
     }
 
@@ -102,11 +142,12 @@ fn track_in(b: Bounds<Pixels>, top: f32) -> Bounds<Pixels> {
 
 impl IntoElement for Slider {
     fn into_element(self) -> Element {
-        let top = if self.label.is_some() || self.value_text.is_some() { m::LABEL_ROW + m::TIGHT } else { 0.0 };
+        let top = if self.label.is_some() || self.value_text.is_some() && !self.external_reading { m::LABEL_ROW + m::TIGHT } else { 0.0 };
         let bottom = if self.limits.is_some() { m::LABEL_ROW } else { 0.0 };
         let height = top + THUMB_ROW + bottom;
-        let look = style::key((&self.label, &self.value_text, &self.limits, self.value.to_bits(), self.lo.to_bits(), self.hi.to_bits(), style::ink_key(self.fill), self.enabled));
-        let Slider { id, value, lo, hi, label, value_text, limits, fill: bar_fill, step, width, enabled, on_change } = self;
+        let look = style::key((&self.label, &self.name, &self.value_text, self.external_reading, &self.limits, self.value.to_bits(), self.lo.to_bits(), self.hi.to_bits(), style::ink_key(self.fill), self.enabled));
+        let name = self.title();
+        let Slider { id, value, lo, hi, label, name: _, value_text, external_reading, limits, fill: bar_fill, step, width, enabled, on_change } = self;
         let snap_step = move |v: f32| if step > 0.0 { (v / step).round() * step } else { v };
         let key_step = if step > 0.0 { step } else { (hi - lo) / 100.0 };
         // The value under the pointer at `x`, the slider at `b`.
@@ -120,16 +161,17 @@ impl IntoElement for Slider {
             let ink = if enabled { style::c(p.control_text) } else { style::disabled_text(&p) };
             let font = style::ui_font(FontWeight::NORMAL);
             let track = track_in(b, top);
+            let reading = value_text.as_ref().filter(|_| !external_reading);
             if let Some(l) = &label {
                 // (Cut short to leave its value whole, the whole of it in
                 // a tip: a narrow slider's two met in translation.)
-                let value_w = value_text.as_ref().map_or(px(0.0), |t| style::text_width(t.clone(), style::PLAIN_SIZE, font.clone()) + px(m::SPACING));
+                let value_w = reading.map_or(px(0.0), |t| style::text_width(t.clone(), style::PLAIN_SIZE, font.clone()) + px(m::SPACING));
                 let r = style::label_fit(g, b.left(), b.top() + px(m::LABEL_ROW / 2.0), style::Align::Left, l.clone(), style::PLAIN_SIZE, font.clone(), ink, b.size.width - value_w);
                 if state.focused {
                     style::hline_above(g, r.left(), r.right(), r.bottom(), style::c(p.keyboard_navigation));
                 }
             }
-            if let Some(t) = &value_text {
+            if let Some(t) = reading {
                 style::label(g, b.right(), b.top() + px(m::LABEL_ROW / 2.0), style::Align::Right, t.clone(), style::PLAIN_SIZE, font.clone(), ink);
             }
             g.with_element_opacity((!enabled).then_some(olo_interface::DISABLED_OPACITY), |g| {
@@ -206,10 +248,10 @@ impl IntoElement for Slider {
                 style::label(g, b.right(), y, style::Align::Right, max.clone(), style::SMALL_SIZE, font.clone(), ink);
             }
             // Agents get the value text a person sees, since a stepped
-            // slider's position is only an index (Security's "Lock after"
+            // slider's position is only an index (the screen lock's delay
             // said "0" while it showed "1 minute").
             let shown = value_text.clone().unwrap_or_else(|| format!("{value}").into());
-            g.agent(agent::Node { role: "Slider", name: label.clone(), value: Some(shown), bounds: b, enabled, clickable: enabled, focused: state.focused, ..Default::default() });
+            g.agent(agent::Node { role: "Slider", name: name.clone(), value: Some(shown), bounds: b, enabled, clickable: enabled, focused: state.focused, ..Default::default() });
         })
         .paint_key(look)
         .id(SharedString::from(format!("slider-{id}")))
@@ -219,6 +261,12 @@ impl IntoElement for Slider {
             Some(w) => el.w(px(w)),
             None => el.w_full(),
         };
+        // The slider can become disabled while its thumb is down.
+        el = el.on_window_mouse_up(|e, cx| {
+            if e.button == MouseButton::Left {
+                release(cx);
+            }
+        });
         if !enabled {
             return el;
         }
@@ -227,6 +275,7 @@ impl IntoElement for Slider {
             .tab_stop()
             .on_mouse_down(MouseButton::Left, move |e, cx| {
                 *cx.node_state::<bool>() = true;
+                super::control::track_pointer(cx, release);
                 cx.repaint();
                 let v = to_value(cx.listener_bounds(), e.position.x);
                 if let Some(f) = &pressed
@@ -244,11 +293,6 @@ impl IntoElement for Slider {
                     && v != value
                 {
                     f(&v, cx);
-                }
-            })
-            .on_window_mouse_up(|e, cx| {
-                if e.button == MouseButton::Left && std::mem::take(cx.node_state::<bool>()) {
-                    cx.repaint();
                 }
             })
             .on_key_down(move |e: &KeyDownEvent, cx| {

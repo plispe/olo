@@ -84,14 +84,20 @@ fn tablet_switch(devices: &str) -> bool {
 impl Sensors {
     /// Empty paths advertise controls to headless Preferences without
     /// starting a reader. Only an explicit test folder supplies samples.
+    /// The one `OLO_SENSORS` names is a tablet's, folded: nothing else
+    /// here has the switch that says so.
     pub(crate) fn stand_in() -> Sensors {
-        let on = std::env::var_os("OLO_SENSORS").is_some_and(|v| !v.is_empty());
-        let light = std::env::var_os("OLO_LIGHT_SENSOR").map(PathBuf::from).filter(|path| path.is_absolute() && path.is_dir());
-        Sensors { tilt: on.then(PathBuf::new), light: light.or_else(|| on.then(PathBuf::new)), ..Default::default() }
+        let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute() && path.is_dir());
+        let samples = folder("OLO_SENSORS");
+        let tablet = samples.is_some();
+        let tilt = samples.or_else(|| std::env::var_os("OLO_SENSORS").filter(|v| !v.is_empty()).map(|_| PathBuf::new()));
+        // A tablet's test folder can supply light samples too.
+        let light = folder("OLO_LIGHT_SENSOR").or_else(|| tilt.clone().filter(|p| p.as_os_str().is_empty() || p.join("in_illuminance_raw").is_file()));
+        Sensors { light, tilt, tablet, ..Default::default() }
     }
 
     pub(crate) fn reads(&self) -> bool {
-        self.light.as_ref().is_some_and(|path| !path.as_os_str().is_empty())
+        [&self.tilt, &self.light].into_iter().flatten().any(|path| !path.as_os_str().is_empty())
     }
 
     /// What this computer has.
@@ -198,7 +204,7 @@ impl<B: Backend> AnvilState<B> {
         if !follows {
             self.sensors.chosen_unread = None;
         }
-        let want_light = follows && self.power.lit() && self.sensors.lights.is_some();
+        let want_light = follows && self.power.lit() && self.sensors.lights.is_some() && self.sensors.light.as_ref().is_some_and(|p| !p.as_os_str().is_empty());
         match (&self.sensors.light, want_light, self.sensors.light_stop.is_some()) {
             (Some(sensor), true, false) => {
                 let stop = Arc::new(AtomicBool::new(false));
@@ -406,6 +412,30 @@ mod tests {
 
     #[cfg(feature = "udev")]
     #[test]
+    fn a_tablet_folder_without_light_samples_starts_only_the_tilt_reader() {
+        let dir = crate::test_panels::test_dir::new("tilt.");
+        for axis in ["x", "y", "z"] {
+            std::fs::write(dir.path().join(format!("in_accel_{axis}_raw")), "0").unwrap();
+        }
+        crate::test_panels::isolated_with_env("sensors::tests::a_tablet_folder_without_light_samples_starts_only_the_tilt_reader", &[("OLO_SENSORS", dir.path())], || {
+            let mut rig = crate::test_panels::Rig::start();
+            let state = &mut rig.state;
+            state.plug_display("DSI-2", false).unwrap();
+            state.sensors = super::Sensors::stand_in();
+            state.listen_to_sensors();
+            state.configure_output("DSI-1", olo_protocol::OutputConfig { auto_brightness: Some(true), ..Default::default() }).unwrap();
+            assert!(state.sensors.tilt_stop.is_some());
+            assert!(state.sensors.light_stop.is_none());
+            state.stop_tilt();
+
+            let tablet = state.sensors.tilt.as_ref().unwrap();
+            std::fs::write(tablet.join("in_illuminance_raw"), "40").unwrap();
+            assert_eq!(super::Sensors::stand_in().light.as_ref(), Some(tablet));
+        });
+    }
+
+    #[cfg(feature = "udev")]
+    #[test]
     fn a_dark_desktop_under_the_lid_ignores_both_sensors() {
         crate::test_panels::isolated("sensors::tests::a_dark_desktop_under_the_lid_ignores_both_sensors", || {
             let mut rig = crate::test_panels::Rig::start();
@@ -429,6 +459,14 @@ mod tests {
             state.turned(olo_system::tilt::Up::Left);
             state.lit(0.0);
             assert_ne!(rig.panels[0].current_transform(), normal);
+            let panel = state.output_infos().into_iter().find(|o| o.name == "DSI-1").unwrap();
+            let mode = rig.panels[0].current_mode().unwrap();
+            assert_eq!(panel.pixel_size(), (mode.size.h as u32, mode.size.w as u32), "a shared picture is in portrait");
+            let output = serde_json::to_value(panel).unwrap();
+            assert_eq!(output["rotation"], 0, "Preferences keeps the chosen rotation");
+            assert_eq!(output["effective_rotation"], 90, "clients need the sensor's rotation");
+            let frame = state.space.output_geometry(&rig.panels[0]).unwrap();
+            assert_eq!(output["logical_bounds"], serde_json::json!({"x": frame.loc.x, "y": frame.loc.y, "width": frame.size.w, "height": frame.size.h}));
             assert_eq!(state.sensors.lux, Some(0.0));
             state.lid_changed(true);
         });

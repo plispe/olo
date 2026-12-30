@@ -90,28 +90,71 @@ pub use hal::*;
 #[cfg(target_arch = "wasm32")]
 pub const CANVAS_ID: &str = "blade";
 
-/// Olo: the GPU device is lost (a driver reset: `VK_ERROR_DEVICE_LOST`).
-/// Set where a call says so (submitting, presenting, waiting, acquiring
-/// a frame), which then carries on as if nothing were wrong rather than
-/// panic or wait for ever; everything the device made is gone, so the
-/// program starts anew (GPUI re-executes it with its state).
+/// A driver reset invalidates everything the GPU made. Olo restarts
+/// the program with its saved state.
 static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Olo: whether the GPU device is lost ([`DEVICE_LOST`]).
+type DeviceWake = dyn Fn() + Send + Sync;
+static DEVICE_WAKES: std::sync::Mutex<Vec<std::sync::Weak<DeviceWake>>> = std::sync::Mutex::new(Vec::new());
+
+/// Wake a display loop on device loss, including a loss that happened
+/// before it started. Keep the returned handle while the loop runs.
+/// The callback can run on any thread and must never block.
+pub fn wake_on_device_loss(wake: impl Fn() + Send + Sync + 'static) -> impl Drop {
+    let wake: std::sync::Arc<DeviceWake> = std::sync::Arc::new(wake);
+    let mut waits = DEVICE_WAKES.lock().unwrap();
+    if device_lost() {
+        drop(waits);
+        wake();
+    } else {
+        waits.retain(|wait| wait.strong_count() != 0);
+        waits.push(std::sync::Arc::downgrade(&wake));
+    }
+    wake
+}
+
+/// Olo: whether the GPU device is lost ([`DEVICE_LOST`]) and the program
+/// is to start anew. It says nothing of what the GPU has finished: another
+/// window's trouble sets it too (`Context::wait` tells).
 pub fn device_lost() -> bool {
-    DEVICE_LOST.load(std::sync::atomic::Ordering::Relaxed)
+    DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Olo: marks the GPU device lost: from a call that found it so, or a
 /// test of what follows.
 pub fn lose_device() {
-    if !DEVICE_LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if !DEVICE_LOST.swap(true, std::sync::atomic::Ordering::Release) {
         log::error!("the GPU device is lost");
+        let wakes = std::mem::take(&mut *DEVICE_WAKES.lock().unwrap());
+        for wake in wakes.into_iter().filter_map(|wait| wait.upgrade()) {
+            wake();
+        }
     }
 }
 
-/// Olo: what `vkQueuePresentKHR` reported about the swapchain on the last
-/// submission (`CommandEncoder::take_present_status`).
+/// Olo: what a wait for work given to the GPU found (`Context::wait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// It's done, and what it wrote can be read.
+    Done,
+    /// It wasn't done in the time given.
+    Pending,
+    /// It was lost, with the device or by itself. The GPU uses nothing of
+    /// it any more, and what it wrote can't be read.
+    Lost,
+    /// The wait itself was refused, so nothing is known of the work.
+    Failed,
+}
+
+impl WaitStatus {
+    /// Whether the GPU is past the work: only then can what it used be
+    /// destroyed or written over.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Lost)
+    }
+}
+
+/// How the last presentation went (`CommandEncoder::take_present_status`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PresentStatus {
     #[default]
@@ -123,8 +166,12 @@ pub enum PresentStatus {
 }
 
 // These backends give the renderer a drawable without a Vulkan image
-// index or a separate swapchain result. Paint the whole drawable.
-#[cfg(any(gles, target_arch = "wasm32", all(not(vulkan), any(target_os = "ios", target_os = "macos"))))]
+// index. Paint the whole drawable.
+#[cfg(any(
+    gles,
+    target_arch = "wasm32",
+    all(not(vulkan), any(target_os = "ios", target_os = "macos"))
+))]
 mod drawable {
     use super::*;
 
@@ -144,6 +191,7 @@ mod drawable {
     }
 
     impl CommandEncoder {
+        #[cfg(not(all(gles, target_os = "linux")))]
         pub fn take_present_status(&mut self) -> PresentStatus {
             PresentStatus::Ok
         }
@@ -158,6 +206,24 @@ mod drawable {
 
     impl Context {
         pub fn release_surface(&self, _surface: &mut Surface) {}
+
+        /// Metal and GLES upload a copy of each video plane. The decoder
+        /// keeps its pages and can reuse them once the copy is made.
+        pub fn import_host_buffer(
+            &self,
+            _name: &str,
+            _ptr: *const u8,
+            _size: u64,
+        ) -> Option<Buffer> {
+            None
+        }
+
+        /// These buffers hold no separate allocation from the decoder.
+        #[must_use]
+        pub fn release_buffer(&self, buffer: Buffer) -> bool {
+            traits::ResourceDevice::destroy_buffer(self, buffer);
+            true
+        }
     }
 }
 
@@ -226,6 +292,12 @@ impl Context {
         config: SurfaceConfig,
     ) -> Result<Surface, NotSupportedError> {
         let mut surface = self.create_surface(window)?;
+        #[cfg(all(gles, target_os = "linux"))]
+        if let Err(error) = self.try_reconfigure_surface(&mut surface, config) {
+            self.destroy_surface(&mut surface);
+            return Err(error);
+        }
+        #[cfg(not(all(gles, target_os = "linux")))]
         self.reconfigure_surface(&mut surface, config);
         Ok(surface)
     }

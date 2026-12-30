@@ -13,7 +13,7 @@ pub(crate) struct Receipt {
     key: sealed::Key,
     // A second process must not read the pending key before the send
     // has finished replacing passwords.sync.
-    _lock: fs::File,
+    _lock: std::sync::Arc<migrate::Lock>,
 }
 
 impl Receipt {
@@ -34,7 +34,7 @@ impl Vault {
         let id = self.id();
         let mut key = Zeroizing::new([0; 32]);
         getrandom::fill(&mut key[..]).map_err(|e| fail(e.to_string()))?;
-        let lock = store._lock.try_clone().map_err(|e| fail(e.to_string()))?;
+        let lock = store.lock.clone();
         self.data.sync_key = Some(sealed::encrypt(&self.key, &[KEY, &id].concat(), &key[..]));
         self.save()?;
         Ok(Some(Receipt { file: self.file.with_extension("sync"), id, key, _lock: lock }))
@@ -57,12 +57,12 @@ impl Vault {
         }
     }
 
-    pub(super) fn save_sync(&mut self) -> Result<()> {
+    pub(super) fn save_sync(&mut self, renamed: impl FnOnce()) -> Result<()> {
         // Save the ids and forget the receipt together. A crash before
         // this save leaves both files intact for the next open. After
         // the save even a leftover receipt cannot be read a second time.
         let retire = self.data.sync_key.take().is_some();
-        self.save()?;
+        self.save_noting_rename(renamed)?;
         if retire {
             let _ = fs::remove_file(self.file.with_extension("sync"));
         }
