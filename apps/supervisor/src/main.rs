@@ -3693,7 +3693,7 @@ mod look_tests {
     /// The cores `pid` runs on, and its scheduling class.
     fn runs(pid: i32) -> (Vec<usize>, i32) {
         // SAFETY: sched_getscheduler only reads.
-        (cores::affinity(pid).unwrap(), unsafe { libc::sched_getscheduler(pid) } & !libc::SCHED_RESET_ON_FORK)
+        (cores::affinity(pid).unwrap(), olo_xdg::realtime::scheduler(pid) & !libc::SCHED_RESET_ON_FORK)
     }
 
     /// Whether this computer can show it: processors to choose from, all of
@@ -3809,7 +3809,7 @@ mod look_tests {
         chosen.sort_unstable();
         cores::set_affinity(script, &chosen).unwrap();
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(script, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(script, libc::SCHED_BATCH, 0), 0);
         let before = [runs(script), runs(child)];
         sup.tick();
         assert_eq!((runs(script).0, runs(child).0), (one[..1].to_vec(), one));
@@ -3842,7 +3842,7 @@ mod look_tests {
         let [_, child] = build.pids();
         let state = dir.path().join("state.json");
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(child, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(child, libc::SCHED_BATCH, 0), 0);
         let lowered = Lowered {
             pid: child,
             start: started(child as u32).unwrap(),
@@ -3960,7 +3960,7 @@ mod look_tests {
             let child = build.run(None);
             // SAFETY: on a process this test started.
             let chosen = unsafe {
-                if since { libc::syscall(libc::SYS_ioprio_set, 1, child, 2 << 13 | 7) as i32 } else { libc::sched_setscheduler(child, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }
+                if since { libc::syscall(libc::SYS_ioprio_set, 1, child, 2 << 13 | 7) as i32 } else { olo_xdg::realtime::set_scheduler(child, libc::SCHED_BATCH, 0) }
             };
             assert_eq!(chosen, 0);
             let had = if since { Scheduling { policy: libc::SCHED_OTHER, io: 2 << 13 | 7 } } else { priority::scheduling(child).unwrap() };
@@ -3994,7 +3994,7 @@ mod look_tests {
         let before = build.run_beside();
         // SAFETY: Both calls affect only this fixture's waiting processes.
         unsafe {
-            assert_eq!(libc::sched_setscheduler(before, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }), 0);
+            assert_eq!(olo_xdg::realtime::set_scheduler(before, libc::SCHED_BATCH, 0), 0);
             assert_eq!(libc::syscall(libc::SYS_ioprio_set, 1, build.pid(), 2 << 13 | 7), 0);
         }
         let (own, inherited) = (scheduling(before).unwrap(), scheduling(build.pid()).unwrap());
@@ -4606,7 +4606,7 @@ mod look_tests {
         priority::tests::while_refused(child, "io", || sup.tick());
         assert_eq!(runs(child).1, had.policy);
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(child, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(child, libc::SCHED_BATCH, 0), 0);
         after(sup).tick();
         assert_eq!(priority::scheduling(child).unwrap(), Scheduling { policy: libc::SCHED_BATCH, ..had });
     }
@@ -4664,7 +4664,7 @@ mod look_tests {
                 let had = scheduling(build.pid()).unwrap();
                 let before = build.run_beside();
                 // SAFETY: on a process this test started.
-                assert_eq!(unsafe { libc::sched_setscheduler(before, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+                assert_eq!(olo_xdg::realtime::set_scheduler(before, libc::SCHED_BATCH, 0), 0);
                 until_later();
                 let mut sup = supervisor_under(build.pid(), "my-build", &dir.path().join("state.json"));
                 sup.starts.refuse();
@@ -4846,7 +4846,7 @@ mod look_tests {
         let [child, worker] = build.run_threads();
         cores::set_affinity(child, &before.0).unwrap();
         // SAFETY: both on a process this test started.
-        let chosen = unsafe { [libc::sched_setscheduler(child, had.policy, &libc::sched_param { sched_priority: 0 }) as i64, libc::syscall(libc::SYS_ioprio_set, 1, child, had.io)] };
+        let chosen = unsafe { [olo_xdg::realtime::set_scheduler(child, had.policy, 0) as i64, libc::syscall(libc::SYS_ioprio_set, 1, child, had.io)] };
         assert_eq!(chosen, [0, 0]);
         assert_eq!((runs(child), runs(worker)), (before.clone(), runs(build.pid())));
         sup.settings.lock().unwrap().background.clear();
@@ -5033,7 +5033,7 @@ mod look_tests {
         let own = build.run(None);
         cores::set_affinity(own, &sup.limit.to).unwrap();
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(own, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(own, libc::SCHED_BATCH, 0), 0);
         sup.tick();
         sup.tick();
         assert_eq!(runs(own), (sup.limit.to.clone(), libc::SCHED_BATCH));
@@ -5091,7 +5091,7 @@ mod look_tests {
         let ended = Lowered { pid: script, start: began(script).unwrap().unwrap() - 1, ..Default::default() };
         sup.lowered.insert(script, Treated::new(ended, Did { was: Some(was), ..Default::default() }));
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(child, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(child, libc::SCHED_BATCH, 0), 0);
         sup.starts.meet(met(child, &[script], Held::default()));
         sup.tick();
         assert_eq!(priority::scheduling(child).unwrap(), Scheduling { policy: libc::SCHED_BATCH, io: 0 });
@@ -5100,7 +5100,7 @@ mod look_tests {
         let mut parent = Shell::start(dir.path(), "my-parent");
         let child = parent.run(Some(&Shell::script(dir.path(), "my-other-build")));
         // SAFETY: on a process this test started.
-        assert_eq!(unsafe { libc::sched_setscheduler(child, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+        assert_eq!(olo_xdg::realtime::set_scheduler(child, libc::SCHED_BATCH, 0), 0);
         let its = priority::scheduling(child).unwrap();
         let (by, later) = (parent.pid(), began(child).unwrap().unwrap() + 1);
         let mut sup = supervisor_under(by, "my-other-build", &dir.path().join("state.json"));
@@ -5460,7 +5460,7 @@ mod look_tests {
             let mut session = Shell::heir(dir.path(), "my-session");
             let own = session.run_beside();
             // SAFETY: both on a process this test started.
-            let chosen = unsafe { [libc::sched_setscheduler(own, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) as i64, libc::syscall(libc::SYS_ioprio_set, 1, own, 3 << 13)] };
+            let chosen = unsafe { [olo_xdg::realtime::set_scheduler(own, libc::SCHED_BATCH, 0) as i64, libc::syscall(libc::SYS_ioprio_set, 1, own, 3 << 13)] };
             assert_eq!(chosen, [0, 0]);
             let its_own = scheduling(own).unwrap();
             let job = session.run(Some(&Shell::script(dir.path(), "my-job")));
@@ -5618,7 +5618,7 @@ mod look_tests {
                 cores::set_affinity(child, &every).unwrap();
             }
             // SAFETY: on a process this test started.
-            assert_eq!(unsafe { libc::sched_setscheduler(thread, libc::SCHED_BATCH, &libc::sched_param { sched_priority: 0 }) }, 0);
+            assert_eq!(olo_xdg::realtime::set_scheduler(thread, libc::SCHED_BATCH, 0), 0);
             fixtures::end(build);
             session.told("echo $$".into());
             // (Plain files: as if the child had been born in the group.)
