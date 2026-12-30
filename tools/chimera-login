@@ -41,11 +41,11 @@ install)
     for name in $programs libpam_olo_keyring.so; do
         [ -f "$from/$name" ] || die "No $from/$name. Build it with: bash tools/dev/chimera release"
     done
-    # Our own copies, stripped as tools/chimera-session's are.
+    # Stripped as tools/chimera-session's are, where there is a strip.
     work=$(mktemp -d "${TMPDIR:-/tmp}/olo-login.XXXXXX")
     trap 'rm -rf "$work"' EXIT
     for name in $programs libpam_olo_keyring.so; do
-        strip --strip-debug -o "$work/$name" "$from/$name"
+        strip --strip-debug -o "$work/$name" "$from/$name" 2>/dev/null || cp "$from/$name" "$work/$name"
     done
     as_root install -d -m 755 "$libexec" "$share/icons" "$share/themes" "$share/wallpapers"
     # (olo-session before olo-login, which hands it a pipe. Each under a
